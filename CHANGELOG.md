@@ -7,6 +7,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-17
+
+Fixes for third-party firmware: Aerogel now finds its files on the microSD card and plays music.
+
 * microSD from a host folder (`--sd-dir`): names starting with a dot are now on the card too (only `.` and `..` are
   skipped). Aerogel keeps its add-on code and decoders in `/.rechord`; without it the card looked empty to it.
 * I2S1 raises its interrupt (line 32, TRM table 2-1): TX FIFO at or below the threshold, and underrun, each when
