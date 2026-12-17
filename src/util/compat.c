@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #include <windows.h>
 
@@ -52,6 +53,19 @@ int compat_rename_replace(const char *from, const char *to)
     return -1;
 }
 
+int compat_temp_dir(char *buf, size_t n, const char *prefix)
+{
+    char base[MAX_PATH + 1];
+    DWORD len = GetTempPathA(sizeof base, base);
+    if (!len || len > MAX_PATH) return -1;
+    for (unsigned i = 0; i < 100; i++) {
+        snprintf(buf, n, "%s%s%08lx%02u", base, prefix, (unsigned long)GetTickCount() ^ GetCurrentProcessId(), i);
+        if (CreateDirectoryA(buf, 0)) return 0;
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return -1;
+    }
+    return -1;
+}
+
 void compat_gmtime(time_t t, struct tm *tm) { gmtime_s(tm, &t); }
 void compat_localtime(time_t t, struct tm *tm) { localtime_s(tm, &t); }
 time_t compat_timegm(struct tm *tm) { return _mkgmtime(tm); }
@@ -59,6 +73,7 @@ time_t compat_timegm(struct tm *tm) { return _mkgmtime(tm); }
 #else
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -76,6 +91,14 @@ int64_t compat_file_size(int fd)
 }
 
 int compat_rename_replace(const char *from, const char *to) { return rename(from, to); }
+
+int compat_temp_dir(char *buf, size_t n, const char *prefix)
+{
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base) base = "/tmp";
+    if ((size_t)snprintf(buf, n, "%s/%sXXXXXX", base, prefix) >= n) return -1;
+    return mkdtemp(buf) ? 0 : -1;
+}
 
 void compat_gmtime(time_t t, struct tm *tm) { gmtime_r(&t, tm); }
 void compat_localtime(time_t t, struct tm *tm) { localtime_r(&t, tm); }

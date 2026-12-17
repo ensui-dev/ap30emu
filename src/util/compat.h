@@ -20,6 +20,10 @@ int     compat_truncate(int fd, uint64_t size);                   /* 0 on succes
 int64_t compat_file_size(int fd);                                 /* -1 on error */
 int     compat_rename_replace(const char *from, const char *to);  /* rename over an existing file; 0 on success */
 
+/* a new empty folder in the system's temporary folder (TMPDIR, /tmp; Windows: %TEMP%), named PREFIX + a
+ * unique suffix; its path in buf. 0 on success */
+int     compat_temp_dir(char *buf, size_t n, const char *prefix);
+
 /* gmtime_r / localtime_r / timegm (not in the Windows C runtime) */
 void    compat_gmtime(time_t t, struct tm *tm);
 void    compat_localtime(time_t t, struct tm *tm);

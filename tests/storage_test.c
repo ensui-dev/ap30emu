@@ -10,6 +10,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#define mkdir(path, mode) _mkdir(path)
+#endif
+#include "../src/util/compat.h"
 #include "../src/soc/soc.h"
 #include "../src/storage/disk.h"
 #include "../src/storage/layout.h"
@@ -54,8 +59,8 @@ static int read_words(uint32_t *buf, unsigned nwords)
 
 int main(void)
 {
-    char tmpl[] = "/tmp/ap30emu-storage-XXXXXX";
-    char *dir = mkdtemp(tmpl);
+    char dir[256];
+    if (compat_temp_dir(dir, sizeof dir, "ap30emu-storage-")) { perror("temporary folder"); return 1; }
     char backing[300], cow[300];
     snprintf(backing, sizeof backing, "%s/base.img", dir);
     snprintf(cow, sizeof cow, "%s/x.cow", dir);
@@ -206,7 +211,7 @@ int main(void)
         if (zero) fseek(f, 512, SEEK_CUR); else fwrite(sec, 512, 1, f);
     }
     fflush(f);
-    if (ftruncate(fileno(f), (off_t)((1u << 17) - 2048) * 512)) {}
+    if (compat_truncate(fileno(f), (uint64_t)((1u << 17) - 2048) * 512)) {}
     fclose(f);
     if (access("/usr/bin/fsck.fat", X_OK) == 0) {
         char cmd[600];
