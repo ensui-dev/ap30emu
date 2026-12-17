@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) the ap30emu contributors
 #
-#   make            build build/ap30emu (SDL3 window if pkg-config finds sdl3; HEADLESS=1 to leave it out)
-#   make test       unit and instruction tests
+#   make            build build/ap30emu (SDL3 window if pkg-config finds sdl3; HEADLESS=1 to leave it out;
+#                   SDL_STATIC=1 links a static SDL3, as the release builds do; CC=x86_64-w64-mingw32-gcc
+#                   builds build/ap30emu.exe for Windows)
+#   make test       unit and instruction tests (make test-c: the C unit tests only)
 #   make check MUNIX=../munix   run the built MUNIX test images headless
 #   make check-official IMAGE=...   boot your own copy of an official image to its main menu
 #   make clean
@@ -12,27 +14,52 @@ CFLAGS  ?= -O3 -g
 CFLAGS  += -fno-semantic-interposition -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Wshadow -Wno-unused-parameter
 BUILD   := build
 MUNIX   ?= ../munix
+PKG_CONFIG ?= pkg-config
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo unknown)
 
-HAVE_SDL := $(if $(HEADLESS),,$(shell pkg-config --exists sdl3 && echo 1))
+TARGET  := $(shell $(CC) -dumpmachine)
+ifneq ($(findstring mingw,$(TARGET)),)
+EXE     := .exe
+CFLAGS  += -D_FILE_OFFSET_BITS=64
+LDFLAGS += -static
+endif
+
+HAVE_SDL := $(if $(HEADLESS),,$(shell $(PKG_CONFIG) --exists sdl3 && echo 1))
 ifeq ($(HAVE_SDL),1)
-CFLAGS  += -DHAVE_SDL $(shell pkg-config --cflags sdl3)
-LDLIBS  += $(shell pkg-config --libs sdl3)
+CFLAGS  += -DHAVE_SDL $(shell $(PKG_CONFIG) --cflags sdl3)
+LDLIBS  += $(shell $(PKG_CONFIG) $(if $(SDL_STATIC),--static) --libs sdl3)
 endif
 LDLIBS  += -lm
 
 SRCS := src/main.c src/front/compose.c src/front/sdl.c src/front/input.c src/util/toml.c src/emu.c src/bus.c src/cpu/cpu.c src/cpu/exec.c src/cpu/jit_x64.c \
         src/soc/soc.c src/soc/cru.c src/soc/sysctl.c src/soc/timer.c src/soc/gpio.c \
         src/soc/uart.c src/soc/saradc.c src/soc/pwm.c src/soc/vop.c src/soc/dmac.c src/soc/accel.c src/soc/synth_window.c src/soc/mailbox.c src/soc/mshc.c src/soc/i2c.c src/soc/i2s.c src/soc/i2s0.c src/soc/acodec.c src/storage/disk.c src/storage/sdcard.c src/storage/layout.c src/board/board.c \
-        src/board/panel.c src/board/cs43198.c src/board/rtc.c src/front/audio.c src/loader/rkfw.c src/util/png.c
+        src/board/panel.c src/board/cs43198.c src/board/rtc.c src/front/audio.c src/loader/rkfw.c src/util/png.c src/util/compat.c
 OBJS := $(SRCS:%.c=$(BUILD)/%.o)
 
 LIBSRCS := $(filter-out src/main.c,$(SRCS)) tests/cputest.c
 PICOBJS := $(LIBSRCS:%.c=$(BUILD)/pic/%.o)
 
-all: $(BUILD)/ap30emu
+all: $(BUILD)/ap30emu$(EXE)
 
-$(BUILD)/ap30emu: $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/ap30emu$(EXE): $(OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+# objects built for another configuration (window / headless, static SDL, target) are rebuilt
+CONFIG_STAMP := $(BUILD)/.config-$(if $(HAVE_SDL),sdl,headless)$(if $(SDL_STATIC),-static)-$(TARGET)
+$(CONFIG_STAMP):
+	@mkdir -p $(BUILD)
+	@rm -f $(BUILD)/.config-*
+	@touch $@
+$(OBJS) $(PICOBJS): $(CONFIG_STAMP)
+
+VERSION_STAMP := $(BUILD)/.version-$(VERSION)
+$(VERSION_STAMP):
+	@mkdir -p $(BUILD)
+	@rm -f $(BUILD)/.version-*
+	@touch $@
+$(BUILD)/src/main.o: $(VERSION_STAMP)
+$(BUILD)/src/main.o: CFLAGS += -DAP30EMU_VERSION=\"$(VERSION)\"
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -46,26 +73,29 @@ $(BUILD)/pic/%.o: %.c
 $(BUILD)/libcputest.so: $(PICOBJS)
 	$(CC) $(CFLAGS) -shared -o $@ $^ $(LDLIBS)
 
-$(BUILD)/storage_test: tests/storage_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/storage_test$(EXE): tests/storage_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/audio_test: tests/audio_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/audio_test$(EXE): tests/audio_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/panel_test: tests/panel_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/panel_test$(EXE): tests/panel_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-test: $(BUILD)/ap30emu $(BUILD)/libcputest.so $(BUILD)/storage_test $(BUILD)/audio_test $(BUILD)/panel_test
-	$(BUILD)/storage_test
-	$(BUILD)/audio_test
-	$(BUILD)/panel_test
+# the C unit tests alone (no Python or binutils needed; what the macOS and Windows release builds run)
+test-c: $(BUILD)/ap30emu$(EXE) $(BUILD)/storage_test$(EXE) $(BUILD)/audio_test$(EXE) $(BUILD)/panel_test$(EXE)
+	$(BUILD)/storage_test$(EXE)
+	$(BUILD)/audio_test$(EXE)
+	$(BUILD)/panel_test$(EXE)
+
+test: test-c $(BUILD)/libcputest.so
 	python3 -I tests/run_tests.py
 
-check: $(BUILD)/ap30emu
+check: $(BUILD)/ap30emu$(EXE)
 	python3 -I tests/check_munix.py --munix $(MUNIX)
 
 # optional, with your own copy of an official image: make check-official IMAGE=/path/to/HIFIYF18.IMG
-check-official: $(BUILD)/ap30emu
+check-official: $(BUILD)/ap30emu$(EXE)
 	python3 -I tests/check_official.py $(IMAGE)
 
 -include $(OBJS:.o=.d) $(PICOBJS:.o=.d)
@@ -73,4 +103,4 @@ check-official: $(BUILD)/ap30emu
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean test check
+.PHONY: all clean test test-c check check-official

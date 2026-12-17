@@ -1,0 +1,28 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) the ap30emu contributors -->
+# Changelog
+
+Versions follow [Semantic Versioning](https://semver.org/). A tag `vX.Y.Z` builds and publishes the release; its
+notes are the section of that version below. Until 1.0.0, a minor version may change options and behaviour.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-17
+
+First release. Downloads for Linux (x86-64, AArch64), macOS (universal) and Windows (x86-64).
+
+* Hidizs AP30 (Rockchip RKNanoD) emulation: both Cortex-M3 cores (interpreter, and an x86-64 JIT on Linux and Intel
+  Macs), exceptions and NVIC, the boot loader's hand-off, clocks and PLLs, timers, watchdog, GPIO, UART, SAR-ADC, PWM,
+  the VOP and panel controller with the device's tearing, DMA, core B with its mailbox and its IMDCT36 / SYNTH /
+  HIFIACC (FLAC, ALAC) accelerators, the internal SD NAND and a microSD card built from a host folder, I2C with the
+  RTC and the CS43198 DAC, I2S out (window sound or a WAV file) and in.
+* Runs the MUNIX test images T0 to M7C, checked against values measured on a device (`make check`).
+* Runs the official firmware from your own copy: V1.8.3, V1.7.8, 5.0.0 and the July 0.0.0 build boot to their UI,
+  keep their settings with `--persist`, and play WAV, FLAC, ALAC, MP3, AAC and Ogg Vorbis from microSD (FLAC and ALAC
+  bit-exact, V1.8.3's gapless FLAC sample for sample).
+* Runs third-party firmware such as Aerogel.
+* An SDL3 window with key bindings, a config file and the glass's rounded-corner overlay; a headless mode for
+  scripted runs, frame dumps and checks.
+* Not yet: HIFIACC's APE filters (high-compression APE files), USB, Bluetooth.
+
+No firmware is included. Not affiliated with Hidizs or Rockchip.

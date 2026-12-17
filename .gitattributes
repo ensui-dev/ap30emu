@@ -1,0 +1,3 @@
+# line endings stay LF on every checkout (the build scripts run under sh on Windows too)
+* text=auto eol=lf
+*.png binary

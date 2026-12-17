@@ -11,12 +11,17 @@
 #include "board/board.h"
 #include "board/panel.h"
 #include "util/png.h"
+#include "util/compat.h"
 #include "front/front.h"
 #include "front/input.h"
 #include "front/audio.h"
 #include "storage/disk.h"
 #include "storage/layout.h"
 #include "storage/sdcard.h"
+
+#ifndef AP30EMU_VERSION
+#define AP30EMU_VERSION "unknown"
+#endif
 
 static void usage(FILE *f)
 {
@@ -63,6 +68,7 @@ static void usage(FILE *f)
         "  --strict            stop (exit 3) at the first hardware warning\n"
         "  --stop-on-reset     stop (exit 4) at the first system reset after boot\n"
         "  -h, --help          this text\n"
+        "  --version           print the version\n"
         "Exit status: 0 time limit reached, 1 usage, 2 image rejected, 3 strict warning,\n"
         "             4 reset (with --stop-on-reset), 5 core A locked up / halted, 6 powered off.\n");
 }
@@ -123,6 +129,7 @@ int main(int argc, char **argv)
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : 0;
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(stdout); return 0; }
+        if (!strcmp(a, "--version")) { printf("ap30emu %s\n", AP30EMU_VERSION); return 0; }
         else if (!strcmp(a, "--until") && v) { if (!parse_time(v, &until)) goto bad; until_set = true; i++; }
         else if (!strcmp(a, "--headless")) headless = true;
         else if (!strcmp(a, "--zoom") && v) { zoom = (unsigned)atoi(v); if (zoom < 1 || zoom > 12) goto bad; i++; }
@@ -153,7 +160,7 @@ int main(int argc, char **argv)
             if (sscanf(v, "%d-%d-%d %d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min,
                        &tm.tm_sec) != 6) goto bad;
             tm.tm_year -= 1900; tm.tm_mon -= 1;
-            rtc_secs = (long long)timegm(&tm);
+            rtc_secs = (long long)compat_timegm(&tm);
             i++;
         }
         else if (!strcmp(a, "--quantum") && v) { if (!parse_time(v, &quantum) || !quantum) goto bad; i++; }
@@ -209,6 +216,11 @@ bad:
     } else {
         char home_cfg[512] = "";
         const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+#ifdef _WIN32
+        const char *appdata = getenv("APPDATA");
+        if (appdata && *appdata) snprintf(home_cfg, sizeof home_cfg, "%s\\ap30emu\\config.toml", appdata);
+        else
+#endif
         if (xdg && *xdg) snprintf(home_cfg, sizeof home_cfg, "%s/ap30emu/config.toml", xdg);
         else if (home) snprintf(home_cfg, sizeof home_cfg, "%s/.config/ap30emu/config.toml", home);
         FILE *probe = fopen("ap30emu.toml", "r");

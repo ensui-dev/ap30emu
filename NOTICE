@@ -5,7 +5,8 @@ Licence: MIT (LICENSES/MIT.txt). See COPYING.
 
 External libraries (not included in this repository, linked at build time):
 - SDL3 (zlib licence), graphical front end and audio output only; the headless build does
-  not use it.
+  not use it. The release archives link SDL3 statically (tools/build_sdl3.sh builds the
+  unmodified upstream source release) and carry its licence as LICENSES/SDL3.txt.
 
 Third-party data included:
 - src/soc/synth_window.c: the 512 values of the MPEG-1 synthesis window (ISO/IEC 11172-3 annex B,

@@ -1,0 +1,190 @@
+# Release builds. A tag vX.Y.Z (or vX.Y.Z-rcN, a pre-release) builds every platform, runs the tests and
+# publishes a GitHub release with the archives and SHA256SUMS; the notes are the tag's CHANGELOG.md section.
+# Run by hand (Actions -> Release -> Run workflow) it only builds: the archives are on the run's page.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+    # the oldest supported Ubuntu: the binary needs this glibc (2.35) or newer
+    runs-on: ${{ matrix.runner }}
+    env:
+      SDL_STATIC: 1
+      PKG_CONFIG_PATH: ${{ github.workspace }}/sdl3/lib/pkgconfig
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config python3 binutils-arm-none-eabi \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdecor-0-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev \
+            libibus-1.0-dev
+      - uses: actions/cache@v4
+        id: sdl
+        with:
+          path: sdl3
+          key: sdl3-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('tools/build_sdl3.sh') }}
+      - name: SDL3 (static)
+        if: steps.sdl.outputs.cache-hit != 'true'
+        run: sh tools/build_sdl3.sh "$PWD/sdl3" -G Ninja
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Test
+        run: make test
+      - name: Package
+        run: |
+          ver=$(git describe --tags --always)
+          name=ap30emu-$ver-linux-${{ matrix.arch }}
+          echo "glibc needed: $(objdump -T build/ap30emu | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)"
+          mkdir -p dist/$name/LICENSES
+          cp build/ap30emu README.md COPYING NOTICE dist/$name/
+          cp LICENSES/* dist/$name/LICENSES/
+          cp sdl3/LICENSE-SDL3.txt dist/$name/LICENSES/SDL3.txt
+          tar -C dist -czf dist/$name.tar.gz $name
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  macos:
+    name: macOS (universal)
+    runs-on: macos-15
+    env:
+      SDL_STATIC: 1
+      PKG_CONFIG_PATH: ${{ github.workspace }}/sdl3/lib/pkgconfig
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Dependencies
+        run: brew install pkg-config ninja
+      - uses: actions/cache@v4
+        id: sdl
+        with:
+          path: sdl3
+          key: sdl3-${{ runner.os }}-universal-${{ hashFiles('tools/build_sdl3.sh') }}
+      - name: SDL3 (static, arm64 + x86_64)
+        if: steps.sdl.outputs.cache-hit != 'true'
+        run: sh tools/build_sdl3.sh "$PWD/sdl3" -G Ninja '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64' -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      # one build per architecture (the x86-64 one has the JIT), joined into one universal binary
+      - name: Build
+        run: |
+          for arch in arm64 x86_64; do
+            CFLAGS="-O3 -g -arch $arch -mmacosx-version-min=11.0" make -j"$(sysctl -n hw.ncpu)" BUILD=build-$arch
+          done
+          mkdir -p build
+          lipo -create build-arm64/ap30emu build-x86_64/ap30emu -output build/ap30emu
+          lipo -archs build/ap30emu
+      - name: Test
+        run: |
+          CFLAGS="-O3 -g -arch arm64 -mmacosx-version-min=11.0" make BUILD=build-arm64 test-c
+          build/ap30emu --version
+      - name: Package
+        run: |
+          ver=$(git describe --tags --always)
+          name=ap30emu-$ver-macos-universal
+          mkdir -p dist/$name/LICENSES
+          cp build/ap30emu README.md COPYING NOTICE dist/$name/
+          cp LICENSES/* dist/$name/LICENSES/
+          cp sdl3/LICENSE-SDL3.txt dist/$name/LICENSES/SDL3.txt
+          tar -C dist -czf dist/$name.tar.gz $name
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/*.tar.gz
+
+  windows:
+    name: Windows x86_64
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      SDL_STATIC: 1
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            git make zip curl tar
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+      - uses: actions/cache@v4
+        id: sdl
+        with:
+          path: sdl3
+          key: sdl3-${{ runner.os }}-ucrt64-${{ hashFiles('tools/build_sdl3.sh') }}
+      # native (MinGW) tools get Windows-style paths
+      - name: SDL3 (static)
+        if: steps.sdl.outputs.cache-hit != 'true'
+        run: sh tools/build_sdl3.sh "$(cygpath -m "$PWD")/sdl3" -G Ninja
+      - name: Build
+        run: PKG_CONFIG_PATH="$(cygpath -m "$PWD")/sdl3/lib/pkgconfig" make -j"$(nproc)"
+      - name: Test
+        run: |
+          PKG_CONFIG_PATH="$(cygpath -m "$PWD")/sdl3/lib/pkgconfig" make test-c
+          build/ap30emu.exe --version
+          echo "DLLs needed:"; objdump -p build/ap30emu.exe | grep "DLL Name"
+      - name: Package
+        run: |
+          ver=$(git describe --tags --always)
+          name=ap30emu-$ver-windows-x86_64
+          mkdir -p dist/$name/LICENSES
+          cp build/ap30emu.exe dist/$name/
+          for f in README.md COPYING NOTICE; do sed 's/$/\r/' $f > dist/$name/$f; done
+          cp LICENSES/* dist/$name/LICENSES/
+          cp sdl3/LICENSE-SDL3.txt dist/$name/LICENSES/SDL3.txt
+          (cd dist && zip -qr $name.zip $name)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*.zip
+
+  release:
+    name: Publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          # notes: the CHANGELOG.md section of this version ("## [X.Y.Z] - date")
+          awk -v v="${TAG#v}" '/^## \[/ { if (f) exit; f = index($0, "[" v "]") } f' ../CHANGELOG.md | tail -n +2 > notes.md
+          if [ ! -s notes.md ]; then echo "CHANGELOG.md has no section for ${TAG#v}" >&2; exit 1; fi
+          pre=; case "$TAG" in *-*) pre=--prerelease;; esac
+          gh release create "$TAG" --verify-tag $pre --title "ap30emu ${TAG#v}" --notes-file notes.md \
+            ap30emu-* SHA256SUMS

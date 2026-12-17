@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 #include "rtc.h"
+#include "../util/compat.h"
 
 static int bcd(int v) { return (v / 10) << 4 | (v % 10); }
 static int unbcd(int v) { return (v >> 4) * 10 + (v & 15); }
@@ -23,7 +24,7 @@ static uint8_t get(rtc_t *r, unsigned reg)
     if (reg < 2 || reg > 8) return r->reg[reg & 15];
     time_t t = now_secs(r);
     struct tm tm;
-    gmtime_r(&t, &tm);
+    compat_gmtime(t, &tm);
     switch (reg) {
     case 2: return (uint8_t)bcd(tm.tm_sec);
     case 3: return (uint8_t)bcd(tm.tm_min);
@@ -40,7 +41,7 @@ static void put(rtc_t *r, unsigned reg, uint8_t v)
     if (reg < 2 || reg > 8) { r->reg[reg & 15] = v; return; }
     time_t t = now_secs(r);
     struct tm tm;
-    gmtime_r(&t, &tm);
+    compat_gmtime(t, &tm);
     switch (reg) {
     case 2: tm.tm_sec = unbcd(v & 0x7F); break;
     case 3: tm.tm_min = unbcd(v & 0x7F); break;
@@ -50,7 +51,7 @@ static void put(rtc_t *r, unsigned reg, uint8_t v)
     case 7: tm.tm_mon = unbcd(v & 0x1F) - 1; break;
     default: tm.tm_year = 100 + unbcd(v); break;
     }
-    r->base = timegm(&tm);
+    r->base = compat_timegm(&tm);
     r->base_emu = emu_now(r->soc->emu);
 }
 
@@ -79,8 +80,8 @@ void rtc_init(rtc_t *r, soc_t *s, long long start)
     if (start < 0) {                             /* host local time, kept as "wall clock" fields */
         time_t t = time(0);
         struct tm lt;
-        localtime_r(&t, &lt);
-        r->base = timegm(&lt);
+        compat_localtime(t, &lt);
+        r->base = compat_timegm(&lt);
     } else {
         r->base = (time_t)start;
     }

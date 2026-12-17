@@ -1,12 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) the ap30emu contributors */
 #include <errno.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include "disk.h"
+#include "../util/compat.h"
 
 #define CHUNK_SECT   128u                        /* 64 KiB */
 #define CHUNK_BYTES  (CHUNK_SECT * SECTOR)
@@ -77,7 +75,7 @@ void disk_free(disk_t *d)
     if (!d) return;
     layer_free(&d->overlay);
     layer_free(&d->synth);
-    for (unsigned i = 0; i < d->next; i++) close(d->ext[i].fd);
+    for (unsigned i = 0; i < d->next; i++) compat_close(d->ext[i].fd);
     free(d->ext);
     free(d);
 }
@@ -91,11 +89,11 @@ int disk_add_file(disk_t *d, uint64_t start, const char *path, uint64_t file_off
         d->ext_cap = d->ext_cap ? 2 * d->ext_cap : 8;
         d->ext = realloc(d->ext, d->ext_cap * sizeof *d->ext);
     }
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = compat_open_read(path);
     if (fd < 0) { snprintf(err, (size_t)errlen, "%s: %s", path, strerror(errno)); return -1; }
-    struct stat st;
-    fstat(fd, &st);
-    uint64_t avail = (uint64_t)st.st_size > file_off ? ((uint64_t)st.st_size - file_off + SECTOR - 1) / SECTOR : 0;
+    int64_t fsz = compat_file_size(fd);
+    uint64_t size = fsz > 0 ? (uint64_t)fsz : 0;
+    uint64_t avail = size > file_off ? (size - file_off + SECTOR - 1) / SECTOR : 0;
     if (nsect == 0 || nsect > avail) nsect = avail;
     if (start + nsect > d->nsect) nsect = start < d->nsect ? d->nsect - start : 0;
     extent_t *e = &d->ext[d->next++];
@@ -117,8 +115,8 @@ static void base_read(disk_t *d, uint64_t lba, uint8_t *buf)
     for (int i = (int)d->next - 1; i >= 0; i--) {
         extent_t *e = &d->ext[i];
         if (lba < e->start || lba >= e->start + e->n) continue;
-        ssize_t r = pread(e->fd, buf, SECTOR, (off_t)(e->file_off + (lba - e->start) * SECTOR));
-        if (r < (ssize_t)SECTOR) memset(buf + (r > 0 ? r : 0), 0, SECTOR - (size_t)(r > 0 ? r : 0));
+        int64_t r = compat_pread(e->fd, buf, SECTOR, e->file_off + (lba - e->start) * SECTOR);
+        if (r < (int64_t)SECTOR) memset(buf + (r > 0 ? r : 0), 0, SECTOR - (size_t)(r > 0 ? r : 0));
         return;
     }
     memset(buf, 0, SECTOR);
@@ -182,21 +180,25 @@ uint64_t disk_overlay_bytes(const disk_t *d) { return d->overlay.nchunks * (uint
 
 int disk_export(disk_t *d, const char *path, char *err, int errlen)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = compat_open_write(path);
     if (fd < 0) { snprintf(err, (size_t)errlen, "%s: %s", path, strerror(errno)); return -1; }
     uint8_t sec[SECTOR];
     for (uint64_t lba = 0; lba < d->nsect; lba++) {
         disk_read(d, lba, sec, 1);
         bool zero = true;
         for (unsigned i = 0; i < SECTOR && zero; i++) zero = !sec[i];
-        if (!zero && pwrite(fd, sec, SECTOR, (off_t)(lba * SECTOR)) != (ssize_t)SECTOR) {
+        if (!zero && compat_pwrite(fd, sec, SECTOR, lba * SECTOR) != (int64_t)SECTOR) {
             snprintf(err, (size_t)errlen, "%s: write failed", path);
-            close(fd);
+            compat_close(fd);
             return -1;
         }
     }
-    if (ftruncate(fd, (off_t)(d->nsect * SECTOR))) { snprintf(err, (size_t)errlen, "%s: truncate failed", path); close(fd); return -1; }
-    close(fd);
+    if (compat_truncate(fd, d->nsect * SECTOR)) {
+        snprintf(err, (size_t)errlen, "%s: truncate failed", path);
+        compat_close(fd);
+        return -1;
+    }
+    compat_close(fd);
     return 0;
 }
 
@@ -212,12 +214,10 @@ uint64_t disk_base_id(disk_t *d)
 {
     uint64_t h = fnv(0xcbf29ce484222325ull, &d->nsect, sizeof d->nsect);
     for (unsigned i = 0; i < d->next; i++) {
-        struct stat st;
-        fstat(d->ext[i].fd, &st);
-        uint64_t v[3] = { d->ext[i].start, d->ext[i].n, (uint64_t)st.st_size };
+        uint64_t v[3] = { d->ext[i].start, d->ext[i].n, (uint64_t)compat_file_size(d->ext[i].fd) };
         h = fnv(h, v, sizeof v);
         uint8_t first[SECTOR];
-        ssize_t r = pread(d->ext[i].fd, first, SECTOR, (off_t)d->ext[i].file_off);
+        int64_t r = compat_pread(d->ext[i].fd, first, SECTOR, d->ext[i].file_off);
         if (r > 0) h = fnv(h, first, (size_t)r);
     }
     for (uint64_t c = 0; c < d->synth.nleaf * LEAF; c++) {
@@ -280,6 +280,6 @@ int disk_save_overlay(disk_t *d, const char *path, char *err, int errlen)
         fwrite(k, CHUNK_BYTES, 1, f);
     }
     if (fclose(f)) { snprintf(err, (size_t)errlen, "%s: write failed", tmp); return -1; }
-    if (rename(tmp, path)) { snprintf(err, (size_t)errlen, "%s: %s", path, strerror(errno)); return -1; }
+    if (compat_rename_replace(tmp, path)) { snprintf(err, (size_t)errlen, "%s: %s", path, strerror(errno)); return -1; }
     return 0;
 }

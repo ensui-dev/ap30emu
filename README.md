@@ -30,9 +30,23 @@ Status: **in development**, steps a-h of [docs/architecture.md](docs/architectur
 
 Not affiliated with Hidizs or Rockchip. No firmware is included: official images are your own copy.
 
+## Download
+
+Ready-made builds are on the [releases page](https://github.com/ensui-dev/ap30emu/releases): one file, nothing to
+install (SDL3 is built in). Check a download against `SHA256SUMS` from the same release.
+
+| System | File | Notes |
+|---|---|---|
+| Linux x86-64 / AArch64 | `ap30emu-VERSION-linux-ARCH.tar.gz` | glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later); X11 or Wayland |
+| macOS 11 or newer | `ap30emu-VERSION-macos-universal.tar.gz` | Apple silicon and Intel. Not signed: the first time, right-click → Open, or `xattr -d com.apple.quarantine ap30emu` |
+| Windows 10 / 11 x86-64 | `ap30emu-VERSION-windows-x86_64.zip` | Not signed: SmartScreen may ask once (More info → Run anyway). Run it from a terminal: it prints its log there |
+
+The x86-64 JIT runs on Linux x86-64 and Intel Macs; elsewhere the interpreter runs everything, about half the speed
+(still about real time for the official firmware on a 2018 laptop). `ap30emu --version` prints the version.
+
 ## Build and run
 ```
-make                         # build/ap30emu (C11, no dependencies yet)
+make                         # build/ap30emu (C11; the window and sound need SDL3, else headless only)
 make test                    # CPU program tests (needs arm-none-eabi binutils) and tool tests
 make check MUNIX=../munix    # run the built MUNIX test images headless and check their results
 build/ap30emu IMAGE.IMG                        # window (SDL3), real time
@@ -48,7 +62,7 @@ F8 microSD; F1 help, F2 glass mask (rounded corners, radius 60 px), F3 outline l
 layout circle), F9 pause, F12 screenshot, Esc quit.
 
 Bindings and start-up settings come from `ap30emu.toml` in the current directory, else
-`~/.config/ap30emu/config.toml`, else `--config FILE`; `ap30emu --print-config > ap30emu.toml` writes the defaults
+`~/.config/ap30emu/config.toml` (Windows: `%APPDATA%\ap30emu\config.toml`), else `--config FILE`; `ap30emu --print-config > ap30emu.toml` writes the defaults
 to edit (`[keys]` action = ["SDL key name", ...], `[window]`, `[board]`). Command-line options override the file.
 
 Headless runs take a timed input script (`--input FILE`), one command per line, times from the start of the run:

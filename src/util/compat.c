@@ -1,0 +1,83 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+#include "compat.h"
+
+#ifdef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+
+int compat_open_read(const char *path) { return _open(path, _O_RDONLY | _O_BINARY | _O_NOINHERIT); }
+
+int compat_open_write(const char *path)
+{
+    return _open(path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+}
+
+int compat_close(int fd) { return _close(fd); }
+
+/* ReadFile / WriteFile with an OVERLAPPED offset on a synchronous handle = pread / pwrite */
+int64_t compat_pread(int fd, void *buf, size_t n, uint64_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED o = { 0 };
+    o.Offset = (DWORD)off;
+    o.OffsetHigh = (DWORD)(off >> 32);
+    DWORD got = 0;
+    if (!ReadFile(h, buf, (DWORD)n, &got, &o)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+    return got;
+}
+
+int64_t compat_pwrite(int fd, const void *buf, size_t n, uint64_t off)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED o = { 0 };
+    o.Offset = (DWORD)off;
+    o.OffsetHigh = (DWORD)(off >> 32);
+    DWORD put = 0;
+    if (!WriteFile(h, buf, (DWORD)n, &put, &o)) return -1;
+    return put;
+}
+
+int compat_truncate(int fd, uint64_t size) { return _chsize_s(fd, (__int64)size) ? -1 : 0; }
+
+int64_t compat_file_size(int fd) { return _filelengthi64(fd); }
+
+int compat_rename_replace(const char *from, const char *to)
+{
+    if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING)) return 0;
+    errno = EACCES;
+    return -1;
+}
+
+void compat_gmtime(time_t t, struct tm *tm) { gmtime_s(tm, &t); }
+void compat_localtime(time_t t, struct tm *tm) { localtime_s(tm, &t); }
+time_t compat_timegm(struct tm *tm) { return _mkgmtime(tm); }
+
+#else
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int compat_open_read(const char *path) { return open(path, O_RDONLY | O_CLOEXEC); }
+int compat_open_write(const char *path) { return open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); }
+int compat_close(int fd) { return close(fd); }
+int64_t compat_pread(int fd, void *buf, size_t n, uint64_t off) { return pread(fd, buf, n, (off_t)off); }
+int64_t compat_pwrite(int fd, const void *buf, size_t n, uint64_t off) { return pwrite(fd, buf, n, (off_t)off); }
+int compat_truncate(int fd, uint64_t size) { return ftruncate(fd, (off_t)size); }
+
+int64_t compat_file_size(int fd)
+{
+    struct stat st;
+    return fstat(fd, &st) ? -1 : (int64_t)st.st_size;
+}
+
+int compat_rename_replace(const char *from, const char *to) { return rename(from, to); }
+
+void compat_gmtime(time_t t, struct tm *tm) { gmtime_r(&t, tm); }
+void compat_localtime(time_t t, struct tm *tm) { localtime_r(&t, tm); }
+time_t compat_timegm(struct tm *tm) { return timegm(tm); }
+#endif
