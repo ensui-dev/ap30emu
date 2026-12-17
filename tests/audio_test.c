@@ -1,0 +1,190 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * Audio chain unit test, registers driven directly (no CPU program): ACODEC PLL
+ * for the 44.1 kHz family -> CRU_CLKSEL3 -> I2S1 (64 fs), the CS43198 set up over
+ * I2C1 (power, OUT_FS, volume, rate code), samples pushed into I2S1, frames and
+ * levels checked at the audio sink; the RTC read over I2C0.
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../src/soc/soc.h"
+#include "../src/board/board.h"
+
+static emu_t *e;
+static soc_t *s;
+
+#define CHECK(cond, name) do { if (!(cond)) { printf("FAIL %s (line %d)\n", name, __LINE__); exit(1); } \
+                               printf("ok %s\n", name); } while (0)
+
+static void wr(uint32_t a, uint32_t v) { cpu_write32(&e->core[0], a, v); }
+static uint32_t rd(uint32_t a) { uint32_t v = 0; cpu_read32(&e->core[0], a, &v); return v; }
+static void run_us(unsigned us) { emu_run(e, e->now + us * PS_PER_US); }
+
+enum { I2C0 = 0x40040000u, I2C1 = 0x40050000u, I2S1 = 0x40030000u, ACODEC = 0x40090000u, GPIO2 = 0x50030000u,
+       GPIO0 = 0x40160000u, GPIO1 = 0x40170000u };
+
+static void i2c_wait(uint32_t base, uint32_t bit)
+{
+    for (int i = 0; i < 1000 && !(rd(base + 0x1C) & bit); i++) run_us(10);
+    wr(base + 0x1C, bit);
+}
+
+static void i2c_tx(uint32_t base, const uint8_t *b, unsigned n, bool start, bool stop)
+{
+    wr(base + 0x00, 1);                          /* enabled, transmit mode */
+    if (start) { wr(base + 0x00, 1 | 8); i2c_wait(base, 16); }
+    for (unsigned i = 0; i < 8; i++) {
+        uint32_t w = 0;
+        for (unsigned k = 0; k < 4; k++) if (4 * i + k < n) w |= (uint32_t)b[4 * i + k] << (8 * k);
+        wr(base + 0x100 + 4 * i, w);
+    }
+    wr(base + 0x10, n);
+    i2c_wait(base, 4);
+    if (stop) { wr(base + 0x00, 1 | 16); i2c_wait(base, 32); }
+}
+
+static void dac_write(uint32_t reg, uint8_t v)
+{
+    uint8_t b[6] = { 0x66, (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg, 0x01, v };
+    i2c_tx(I2C1, b, 6, true, true);
+}
+
+static struct { double fs; float l, r; unsigned n, audible; } got;
+static void sink(void *ctx, double fs, float l, float r)
+{
+    (void)ctx;
+    got.fs = fs;
+    got.n++;
+    if (l != 0 || r != 0) { got.audible++; got.l = l; got.r = r; }
+}
+
+int main(void)
+{
+    e = emu_new();
+    e->log_level = LOG_ERR;
+    s = soc_new(e);
+    board_set_rtc(s->board, 1795610096);         /* 2026-11-25 12:34:56 */
+    soc_reset(s, true);
+    e->stop = false;
+    e->exit_code = 0;
+    board_set_audio_sink(s->board, sink, 0);
+
+    /* RTC: pointer 0x02, then read 7 bytes */
+    uint8_t p[2] = { 0xA2, 0x02 }, a[1] = { 0xA3 };
+    i2c_tx(I2C0, p, 2, true, false);
+    i2c_tx(I2C0, a, 1, true, false);
+    wr(I2C0 + 0x00, 1 | (2 << 1));               /* receive mode */
+    wr(I2C0 + 0x14, 7);
+    i2c_wait(I2C0, 8);
+    uint32_t w0 = rd(I2C0 + 0x200), w1 = rd(I2C0 + 0x204);
+    wr(I2C0 + 0x00, 1 | 16);
+    i2c_wait(I2C0, 32);
+    CHECK((w0 & 0x7F) == 0x56 && ((w0 >> 8) & 0x7F) == 0x34 && ((w0 >> 16) & 0x3F) == 0x12 && (w0 >> 24) == 0x25,
+          "RTC seconds / minutes / hours / day (BCD)");
+    CHECK(((w1 >> 8) & 0x1F) == 0x11 && ((w1 >> 16) & 0xFF) == 0x26, "RTC month / year");
+
+    /* ACODEC PLL: 24 MHz * 294 / 25 = 282.24 MHz VCO, code 3 (/5) -> 56.448 MHz */
+    wr(ACODEC + 0x214, 5);                       /* power down, reset */
+    wr(ACODEC + 0x204, 294 & 7);
+    wr(ACODEC + 0x208, 294 >> 3);
+    wr(ACODEC + 0x20C, 25);
+    wr(ACODEC + 0x210, 0x35);
+    wr(ACODEC + 0x214, 0);
+    run_us(300);
+    wr(ACODEC + 0x200, 0x14);                    /* 24 MHz input, output divider on */
+    wr(0x40180000u + 0x20, 0xFFFF0000u | 0x8004u);   /* CLKSEL3: acodec PLL, /5 -> MCLK 11.2896 MHz */
+
+    /* DAC supply off (GPIO2_2 input): the address NAKs, then the controller completes nothing until the CRU
+     * block reset (MUNIX M7a R1 / R2) */
+    wr(I2C1 + 0x00, 1 | 8);
+    i2c_wait(I2C1, 16);
+    wr(I2C1 + 0x100, 0x66);
+    wr(I2C1 + 0x10, 1);
+    run_us(300);
+    CHECK(rd(I2C1 + 0x1C) & 64, "unpowered DAC: NAK");
+    wr(I2C1 + 0x1C, 0x7F);
+    wr(I2C1 + 0x00, 1 | 16);
+    run_us(300);
+    CHECK(!(rd(I2C1 + 0x1C) & 32), "after a NAK: the controller does not complete a STOP");
+    wr(0x40180000u + 0xC4, (1u << 27) | (1u << 11));    /* SOFTRST1: I2C1 block reset */
+    wr(0x40180000u + 0xC4, 1u << 27);
+    CHECK(rd(I2C1 + 0x00) == 0 && rd(I2C1 + 0x1C) == 0, "block reset clears the controller");
+    wr(GPIO2 + 0x04, rd(GPIO2 + 0x04) | 4);      /* GPIO2_2 output high: DAC supply on */
+    wr(GPIO2 + 0x00, rd(GPIO2 + 0x00) | 4);
+
+    /* DAC: rate code, full scale, volume -6 dB, then power up */
+    dac_write(0x01000B, 1);
+    dac_write(0x080000, 0x31);
+    dac_write(0x090001, 12);
+    dac_write(0x090002, 12);
+    dac_write(0x020000, 0x00);
+    wr(GPIO2 + 0x04, rd(GPIO2 + 0x04) | 2);      /* GPIO2_1 output, low = not muted */
+    wr(GPIO2 + 0x00, rd(GPIO2 + 0x00) & ~2u);
+    wr(GPIO1 + 0x04, rd(GPIO1 + 0x04) | 0x10);  /* GPIO1_4 output high: amp on (M7b) */
+    wr(GPIO1 + 0x00, rd(GPIO1 + 0x00) | 0x10);
+    wr(GPIO0 + 0x04, rd(GPIO0 + 0x04) | 0x1000);    /* GPIO0_12 output low: source = the CS43198 (M7b) */
+    wr(GPIO0 + 0x00, rd(GPIO0 + 0x00) & ~0x1000u);
+
+    /* I2S1: 32-bit, MDIV 3 (/4) -> SCLK 2.8224 MHz, 64 SCLK per frame -> 44.1 kHz */
+    wr(I2S1 + 0x00, 0x1F);
+    wr(I2S1 + 0x08, (3u << 16) | (63u << 8) | 63u);
+    for (int i = 0; i < 16; i++) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
+    wr(I2S1 + 0x1C, 1);
+    for (int t = 0; t < 200; t++) {              /* 20 ms, topping the FIFO up */
+        run_us(100);
+        unsigned lvl = rd(I2S1 + 0x0C) & 0x3F;
+        for (; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
+    }
+    CHECK(fabs(got.fs - 44100.0) < 0.5, "I2S1 frame rate 44.1 kHz from the ACODEC PLL");
+    CHECK(got.n > 860 && got.n < 900, "about 882 frames in 20 ms");
+    double g = pow(10.0, -6.0 / 20.0) * 0.5;
+    CHECK(fabs(got.l - g) < 1e-3 && fabs(got.r + g) < 1e-3, "DAC level: half scale at -6 dB, both channels");
+    CHECK(got.audible > 800, "no underrun gaps while topped up");
+
+    wr(GPIO2 + 0x00, rd(GPIO2 + 0x00) | 2);      /* mute line */
+    got.audible = 0;
+    for (int t = 0; t < 50; t++) {
+        run_us(100);
+        unsigned lvl = rd(I2S1 + 0x0C) & 0x3F;
+        for (; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
+    }
+    CHECK(got.audible == 0, "GPIO2_1 high mutes the output");
+    wr(GPIO2 + 0x00, rd(GPIO2 + 0x00) & ~2u);
+    wr(GPIO1 + 0x00, rd(GPIO1 + 0x00) & ~0x10u);    /* amp off */
+    got.audible = 0;
+    for (int t = 0; t < 50; t++) {
+        run_us(100);
+        unsigned lvl = rd(I2S1 + 0x0C) & 0x3F;
+        for (; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
+    }
+    CHECK(got.audible == 0, "GPIO1_4 low (amp off) silences the output");
+
+    /* PDN_HP on: PDN_DONE (INT_STATUS1 bit 0) about 48 ms later (M7b R1) */
+    dac_write(0x020000, 0x10);
+    run_us(40000);
+    uint8_t rp[5] = { 0x66, 0x0F, 0x00, 0x00, 0x00 };
+    i2c_tx(I2C1, rp, 5, true, false);
+    wr(I2C1 + 0x08, (1u << 24) | 0x66);          /* MRXADDR: 0x66, valid */
+    wr(I2C1 + 0x00, 1 | (2 << 1) | 8);           /* receive with a repeated START */
+    i2c_wait(I2C1, 16);
+    wr(I2C1 + 0x14, 1);
+    i2c_wait(I2C1, 8);
+    unsigned st40 = rd(I2C1 + 0x200) & 0xFF;
+    wr(I2C1 + 0x00, 1 | 16);
+    i2c_wait(I2C1, 32);
+    run_us(10000);
+    i2c_tx(I2C1, rp, 5, true, false);
+    wr(I2C1 + 0x00, 1 | (2 << 1) | 8);
+    i2c_wait(I2C1, 16);
+    wr(I2C1 + 0x14, 1);
+    i2c_wait(I2C1, 8);
+    unsigned st50 = rd(I2C1 + 0x200) & 0xFF;
+    wr(I2C1 + 0x00, 1 | 16);
+    i2c_wait(I2C1, 32);
+    CHECK(!(st40 & 1) && (st50 & 1), "PDN_DONE between 40 and 50 ms after PDN_HP");
+    printf("all audio checks passed\n");
+    return 0;
+}

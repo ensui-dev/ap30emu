@@ -1,0 +1,11 @@
+ap30emu licensing
+
+Copyright (c) the ap30emu contributors
+
+ap30emu is free software under the MIT License (LICENSES/MIT.txt). Each source file states
+its licence in an SPDX-License-Identifier line. The MIT License is compatible with
+GPL-2.0-only, so code can be shared with GPL-2.0 projects such as MUNIX (a combined work is
+then distributed under the GPL).
+
+ap30emu contains no vendor code and no vendor firmware. Firmware images are runtime input
+supplied by the user.

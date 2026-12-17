@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+#ifndef AP30EMU_CS43198_H
+#define AP30EMU_CS43198_H
+
+#include "../soc/soc.h"
+
+#define DAC_REGS 64
+
+typedef struct cs43198 {
+    soc_t *soc;
+    i2c_slave_t slave;
+    uint32_t addr[DAC_REGS];                     /* sparse register file: 24-bit address -> value */
+    uint8_t val[DAC_REGS];
+    unsigned nregs;
+    uint8_t hdr[4];                              /* MAP high/mid/low, control */
+    unsigned nhdr;
+    uint32_t ptr;                                /* register pointer */
+    bool autoinc;
+    uint8_t int_status;                          /* sticky, read clears (0x0F0000) */
+    emu_time_t xtal_on_at;
+    bool powered;                                /* supply on (board switch) */
+    bool hp_pin;                                 /* HP_DETECT level: true = high (no plug) */
+    uint8_t hp_status;                           /* 0x0D0001: PLUG_DBC (6) / UNPLUG_DBC (5) */
+    event_t hp_ev;
+    event_t pdn_ev;                              /* PDN_DONE after PDN_HP */                               /* debounce */
+    bool warned_outfs, warned_reserved, warned_rate;
+} cs43198_t;
+
+void cs43198_init(cs43198_t *d, soc_t *s);
+void cs43198_reset(cs43198_t *d);
+/* supply switched on / off; off -> NAK, on -> reset values */
+void cs43198_power(cs43198_t *d, bool on);
+/* HP_DETECT pin level (true = high: floating or no plug) */
+void cs43198_hp_pin(cs43198_t *d, bool high);
+uint8_t cs43198_get(const cs43198_t *d, uint32_t reg);
+/* one frame from the serial port (left-aligned 32-bit samples) -> output gain applied, or false when silent */
+bool cs43198_output(cs43198_t *d, double fs, int32_t l, int32_t r, float *ol, float *or_);
+
+#endif

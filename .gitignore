@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) the ap30emu contributors
+/build/
+__pycache__/
+*.pyc
+# local configuration and runtime state
+/ap30emu.local.toml
+/persist/
+/.venv/
+# never commit firmware, flash dumps, disk images, frame dumps or audio captures
+*.IMG
+*.img
+*.bin
+*.png
+*.wav

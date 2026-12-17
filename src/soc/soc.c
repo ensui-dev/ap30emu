@@ -1,0 +1,348 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * RKNanoD SoC assembly: memories (TRM fig 2-1, AP30 memory_map.md), the two
+ * per-core address maps, peripheral placement, clocks, resets and the boot
+ * loader's hand-off (AP30 platform.md § Boot handoff; hidizs-ap30-docs firmware/boot_loader.md).
+ */
+#include <stdlib.h>
+#include <string.h>
+#include "soc.h"
+#include "../loader/rkfw.h"
+#include "../board/board.h"
+
+static device_t *new_dev(soc_t *s)
+{
+    if (s->ndevs >= sizeof s->devs / sizeof s->devs[0]) abort();
+    device_t *d = &s->devs[s->ndevs++];
+    memset(d, 0, sizeof *d);
+    d->trace_id = s->ndevs;
+    return d;
+}
+
+static void map_all(soc_t *s, device_t *d)
+{
+    for (int i = 0; i < 2; i++)
+        bus_map_dev(s->emu->map[i], d);
+}
+
+void soc_trace(soc_t *s, const char *dev, bool write, uint32_t off, uint32_t val, int size)
+{
+    (void)size;
+    emu_log(s->emu, LOG_DEBUG, "trace %-7s %s +0x%03x %s 0x%08x", dev, write ? "W" : "R", off, write ? "<-" : "->", val);
+}
+
+/* ---- generic register file -------------------------------------------------------------------- */
+static uint32_t stub_read(void *ctx, core_t *c, uint32_t off, int size)
+{
+    stub_t *st = ctx;
+    (void)c;
+    if (!st->warned) {
+        st->warned = true;
+        emu_log(st->soc->emu, LOG_WARN, "%s: block not modelled yet (first access: read +0x%x by %s, pc 0x%08x)",
+                st->name, off, c->name, c->insn_pc);
+    }
+    uint32_t w = off < sizeof st->reg ? st->reg[off >> 2] : 0;
+    return size == 4 ? w : (w >> ((off & 3) * 8)) & (size == 2 ? 0xFFFFu : 0xFFu);
+}
+
+static void stub_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
+{
+    stub_t *st = ctx;
+    if (!st->warned) {
+        st->warned = true;
+        emu_log(st->soc->emu, LOG_WARN, "%s: block not modelled yet (first access: write +0x%x = 0x%x by %s, pc 0x%08x)",
+                st->name, off, v, c->name, c->insn_pc);
+    }
+    if (off < sizeof st->reg && size == 4)
+        st->reg[off >> 2] = v;
+}
+
+void stub_init(soc_t *s, device_t *d, const char *name, uint32_t base, uint32_t size)
+{
+    stub_t *st = &s->stubs[s->nstubs++];
+    memset(st, 0, sizeof *st);
+    st->name = name;
+    st->soc = s;
+    d->name = name;
+    d->base = base;
+    d->size = size;
+    d->ctx = st;
+    d->read = stub_read;
+    d->write = stub_write;
+}
+
+/* ---- construction -------------------------------------------------------------------------------- */
+soc_t *soc_new(emu_t *e)
+{
+    soc_t *s = calloc(1, sizeof *s);
+    s->emu = e;
+    e->soc = s;
+    s->rom = ram_new("bootrom", 0x4000);
+    s->highram0 = ram_new("highram0", 0x20000);
+    s->highram1 = ram_new("highram1", 0x40000);
+    s->sysram0 = ram_new("sysram0", 0x50000);
+    s->sysram1 = ram_new("sysram1", 0x40000);
+    s->pmusram = ram_new("pmusram", 0x10000);
+
+    for (int i = 0; i < 2; i++) {
+        bus_map_t *m = e->map[i] = bus_new();
+        if (i == 0)
+            bus_map_ram(m, 0x00000000u, s->rom, 0, 0x4000, true, true);
+        else
+            bus_map_ram(m, 0x00000000u, s->highram0, 0, 0x20000, false, true);   /* core B: HIGHRAM0 at 0 */
+        bus_map_ram(m, 0x01000000u, s->highram0, 0, 0x20000, false, true);
+        bus_map_ram(m, 0x01020000u, s->highram1, 0, 0x40000, false, true);
+        bus_map_ram(m, 0x03000000u, s->sysram0, 0, 0x50000, false, true);
+        bus_map_ram(m, 0x03050000u, s->sysram1, 0, 0x40000, false, true);
+        bus_map_ram(m, 0x03090000u, s->pmusram, 0, 0x10000, false, true);
+        bus_map_bitband(m, 0x42000000u, 0x2000000u, 0x40000000u);           /* peripheral bit-band only */
+    }
+    cpu_init(&e->core[0], e, 0, "coreA", e->map[0]);
+    cpu_init(&e->core[1], e, 1, "coreB", e->map[1]);
+    bus_map_dev(e->map[0], scs_device(&e->core[0]));
+    bus_map_dev(e->map[1], scs_device(&e->core[1]));
+
+    device_t *d;
+    d = new_dev(s); cru_init(s, d); map_all(s, d);
+    d = new_dev(s); grf_init(s, d); map_all(s, d);
+    d = new_dev(s); pmu_init(s, d); map_all(s, d);
+    d = new_dev(s); timer_init(s, d); map_all(s, d);
+    d = new_dev(s); wdt_init(s, d); map_all(s, d);
+    d = new_dev(s); gpio_init(s, d, 0, 0x40160000u, 38); map_all(s, d);
+    d = new_dev(s); gpio_init(s, d, 1, 0x40170000u, 37); map_all(s, d);
+    d = new_dev(s); gpio_init(s, d, 2, 0x50030000u, 36); map_all(s, d);
+    static const uint32_t ubase[6] = { 0x400A0000u, 0x400B0000u, 0x400C0000u, 0x40130000u, 0x40140000u, 0x40150000u };
+    for (unsigned i = 0; i < 6; i++) { d = new_dev(s); uart_init(s, d, i, ubase[i]); map_all(s, d); }
+    d = new_dev(s); saradc_init(s, d); map_all(s, d);
+    d = new_dev(s); pwm_init(s, d, 0, 0x400F0000u); map_all(s, d);
+    d = new_dev(s); pwm_init(s, d, 1, 0x40100000u); map_all(s, d);
+    d = new_dev(s); vop_init(s, d); map_all(s, d);
+    d = new_dev(s); mailbox_init(s, d); map_all(s, d);
+    d = new_dev(s); i2s_init(s, d); map_all(s, d);
+    d = new_dev(s); i2s0_init(s, d); map_all(s, d);
+    d = new_dev(s); acodec_init(s, d); map_all(s, d);
+    for (unsigned n = 0; n < 3; n++) { d = new_dev(s); i2c_init(s, d, n); map_all(s, d); }
+    d = new_dev(s); mshc_init(s, d, 0); map_all(s, d);
+    d = new_dev(s); mshc_init(s, d, 1); map_all(s, d);
+    d = new_dev(s); dmac_init(s, d, 0); map_all(s, d);
+    d = new_dev(s); dmac_init(s, d, 1); map_all(s, d);
+    {
+        device_t *im = new_dev(s), *sy = new_dev(s), *hf = new_dev(s);
+        accel_init(s, im, sy, hf);
+        map_all(s, im); map_all(s, sy); map_all(s, hf);
+    }
+
+    static const struct { const char *n; uint32_t base, size; } stubs[] = {
+        { "spi0", 0x40070000u, 0x10000 },
+        { "spi1", 0x40080000u, 0x10000 },
+        { "ebc", 0x60040000u, 0x10000 }, { "sfc", 0x60060000u, 0x10000 },
+        { "usb", 0x60080000u, 0x40000 },
+    };
+    for (unsigned i = 0; i < sizeof stubs / sizeof stubs[0]; i++) {
+        d = new_dev(s);
+        stub_init(s, d, stubs[i].n, stubs[i].base, stubs[i].size);
+        map_all(s, d);
+    }
+    s->board = board_new(s);
+    return s;
+}
+
+void soc_free(soc_t *s)
+{
+    if (!s) return;
+    board_free(s->board);
+    ram_free(s->rom); ram_free(s->highram0); ram_free(s->highram1);
+    ram_free(s->sysram0); ram_free(s->sysram1); ram_free(s->pmusram);
+    free(s->image);
+    free(s);
+}
+
+/* ---- clocks ------------------------------------------------------------------------------------------ */
+uint64_t soc_stclk_hz(soc_t *s, unsigned core)
+{
+    uint32_t sel0 = s->cru.clksel[0];
+    if (core == 0) return s->cru.sys_hz / (((sel0 >> 4) & 7) + 1);
+    return s->cru.coreb_hz / (((sel0 >> 8) & 7) + 1);
+}
+
+void soc_clocks_changed(soc_t *s)
+{
+    cru_t *r = &s->cru;
+    uint32_t mode = r->mode_con, con0 = r->apll_con[0], con1 = r->apll_con[1], sel0 = r->clksel[0];
+    uint64_t pll = 0;
+    if (!(con1 & (1u << 14))) {
+        uint32_t refdiv = con1 & 0x3F, pd2 = (con1 >> 6) & 7, pd1 = (con0 >> 12) & 7, fb = con0 & 0xFFF;
+        if (con0 & (1u << 15)) pll = 24000000u;
+        else if (refdiv && pd1 && pd2) {
+            /* TRM ch3: integer mode (DSMPD = CON1 bit 12 set) or fractional: FBDIV + FRAC / 2^24 (CON2 23:0) */
+            uint64_t num = (con1 & (1u << 12)) ? (uint64_t)fb << 24 : ((uint64_t)fb << 24) + (r->apll_con[2] & 0xFFFFFF);
+            pll = (uint64_t)(((unsigned __int128)24000000u * num >> 24) / refdiv / pd1 / pd2);
+        }
+    }
+    r->pll_hz = pll;
+    uint64_t src = (mode & 1) ? pll : 24000000u / (((mode >> 8) & 0x3F) + 1);
+    r->sys_hz = src / ((sel0 & 7) + 1);
+    uint64_t bsrc = (sel0 & (1u << 15)) ? 480000000u : src;
+    r->coreb_hz = bsrc / (((sel0 >> 12) & 7) + 1);
+    r->pclk_hz = r->sys_hz >> ((r->clksel[1] >> 8) & 3);
+    if (!r->sys_hz) r->sys_hz = 1;
+    if (!r->coreb_hz) r->coreb_hz = 1;
+    /* above ~150 MHz the SRAMs need one more response cycle (GRF_INTER_CON0 bits 12 / 13 / 6 for the system
+     * side; stock sets them at >= 180 MHz before raising the clock): TRM ch12.3.1, AP30 memory_map.md */
+    if (r->sys_hz > 150000000u && (s->grf.reg[0xC4 / 4] & 0x3000u) != 0x3000u)
+        emu_hwwarn(s->emu, "sram-response-cycle", "system clock %llu MHz without the SRAM response-cycle bits "
+                   "(GRF_INTER_CON0 12/13): SRAM accesses are unreliable on the device",
+                   (unsigned long long)(r->sys_hz / 1000000u));
+    /* HIGHRAM: the stock firmware sets bits 15:14 only at >= 300 MHz and plays fine at 200 MHz without them;
+     * the Echo Mini saw imprecise bus faults at 200 MHz single-cycle when core A wrote HIGHRAM1 [EM 18.2]; the
+     * TRM puts the limit at ~150 MHz. Hard warning above the stock threshold, a note in between. */
+    if ((s->grf.reg[0xC4 / 4] & 0xC000u) != 0xC000u && s->emu->core[1].state != CORE_HELD) {
+        if (r->coreb_hz >= 300000000u)
+            emu_hwwarn(s->emu, "sram-response-cycle-b", "core B at %llu MHz without the HIGHRAM response-cycle bits "
+                       "(GRF_INTER_CON0 14/15)", (unsigned long long)(r->coreb_hz / 1000000u));
+        else if (r->coreb_hz > 150000000u && !s->noted_coreb_cycle) {
+            s->noted_coreb_cycle = true;
+            emu_log(s->emu, LOG_WARN, "core B at %llu MHz with single-cycle HIGHRAM: the stock firmware does this; "
+                    "the TRM (~150 MHz) and an Echo Mini observation (bus faults at 200 MHz) say it is marginal",
+                    (unsigned long long)(r->coreb_hz / 1000000u));
+        }
+    }
+    if (r->sys_hz != s->emu->core[0].hz || r->coreb_hz != s->emu->core[1].hz)
+        emu_log(s->emu, LOG_DEBUG, "clocks: core A %llu MHz, core B %llu MHz, PLL %llu MHz (APLL_CON0 0x%08x "
+                "CON1 0x%08x CON2 0x%08x MODE 0x%08x CLKSEL0 0x%08x)",
+                (unsigned long long)(r->sys_hz / 1000000u), (unsigned long long)(r->coreb_hz / 1000000u),
+                (unsigned long long)(r->pll_hz / 1000000u), r->apll_con[0], r->apll_con[1], r->apll_con[2],
+                r->mode_con, r->clksel[0]);
+    cpu_set_hz(&s->emu->core[0], r->sys_hz);
+    cpu_set_hz(&s->emu->core[1], r->coreb_hz);
+    wdt_clock_changed(s);
+}
+
+/* ---- HIGHRAM reachability ---------------------------------------------------------------------- */
+/* HIGHRAM needs its interface gate, hclk_high, the high matrix, the async bridge and hclk_cal_core on and the
+ * infrastructure resets released (AP30 dualcore.md § Behaviour 1; with hclk_cal_core gated every core-A access
+ * hung in the M3 runs). Bank gates: hdram0-7 (ids 0x30-0x37) = HIGHRAM1 banks, hiram0-3 (0x40-0x43) = HIGHRAM0. */
+static bool gated(const cru_t *r, unsigned id) { return (r->gate[id >> 4] >> (id & 15)) & 1; }
+static bool held(const cru_t *r, unsigned id) { return (r->softrst[id >> 4] >> (id & 15)) & 1; }
+
+void soc_highram_access(soc_t *s)
+{
+    const cru_t *r = &s->cru;
+    bool infra = !gated(r, 0x02) && !gated(r, 0x49) && !gated(r, 0x4A) && !gated(r, 0x4C) &&
+                 !held(r, 0x20) && !held(r, 0x36);
+    s->highram0->unclocked = !infra || gated(r, 0x48) || held(r, 0x22);
+    s->highram1->unclocked = !infra || gated(r, 0x38) || held(r, 0x21);
+    s->highram0->gated_banks = (r->gate[4] & 0x0F);
+    s->highram1->gated_banks = (r->gate[3] & 0xFF);
+    for (int i = 0; i < 2; i++)
+        s->emu->core[i].fetch_size = s->emu->core[i].data_size = s->emu->core[i].data2_size = 0;
+}
+
+/* ---- core B ------------------------------------------------------------------------------------------- */
+void soc_coreb_reset(soc_t *s, bool hold)
+{
+    core_t *b = &s->emu->core[1];
+    if (hold) {
+        if (b->state != CORE_HELD)
+            emu_log(s->emu, LOG_INFO, "coreB: held in reset");
+        b->state = CORE_HELD;
+        return;
+    }
+    if (b->state != CORE_HELD) return;
+    emu_log(s->emu, LOG_INFO, "coreB: released from reset");
+    cpu_reset(b, 0);
+    /* two cores run from now on: interleave at the quantum from this point, not at the end of a long
+     * single-core step */
+    emu_shrink_step(s->emu, core_now(&s->emu->core[0]) + s->emu->quantum);
+}
+
+/* ---- reset and boot -------------------------------------------------------------------------------------- */
+void soc_reset(soc_t *s, bool power_on)
+{
+    emu_t *e = s->emu;
+    if (power_on) {
+        memset(s->pmusram->data, 0, s->pmusram->size);
+        ram_code_invalidate(s->pmusram, 0, s->pmusram->size);
+    }
+    /* RAM keeps its contents across a system reset; the loader reloads the image */
+    cru_reset(s);
+    soc_highram_access(s);
+    grf_reset(s);
+    pmu_reset(s, power_on);
+    timer_reset(s);
+    wdt_reset(s);
+    for (int i = 0; i < 3; i++) gpio_reset(&s->gpio[i]);
+    saradc_reset(s);
+    pwm_reset(s);
+    vop_reset(s);
+    mailbox_reset(s);
+    i2s_reset(s);
+    i2s0_reset(s);
+    acodec_reset(s);
+    for (unsigned n = 0; n < 3; n++) i2c_reset(s, n);
+    mshc_reset(s, 0);
+    mshc_reset(s, 1);
+    dmac_reset(s, 0);
+    dmac_reset(s, 1);
+    accel_reset(s);
+    for (unsigned i = 0; i < s->nstubs; i++) memset(s->stubs[i].reg, 0, sizeof s->stubs[i].reg);
+    e->core[1].state = CORE_HELD;
+    board_reset(s->board);
+    soc_clocks_changed(s);
+    soc_boot(s);
+}
+
+bool soc_boot(soc_t *s)
+{
+    emu_t *e = s->emu;
+    rkfw_t f;
+    char err[160];
+    if (!s->image) { emu_log(e, LOG_ERR, "no image to boot"); e->stop = true; return false; }
+    if (rkfw_parse(&f, s->image, s->image_size, err, sizeof err)) {
+        emu_log(e, LOG_ERR, "loader: %s", err);
+        e->stop = true;
+        e->exit_code = 2;
+        return false;
+    }
+    /* loader marker in PMU_SYS_REG3 (low half): 0x18AF = stay in loader USB mode */
+    uint32_t mark = s->pmu.reg[0x4C / 4] & 0xFFFF;
+    if (mark == 0x18AF || mark == 0x18BF) {
+        emu_log(e, LOG_INFO, "loader: reboot-to-%s requested (PMU_SYS_REG3 0x%04x): stopping (USB modes not emulated)",
+                mark == 0x18AF ? "loader" : "MaskROM", mark);
+        e->stop = true;
+        return false;
+    }
+    core_t *a = &e->core[0];
+    unsigned nload = f.nsections < 3 ? f.nsections : 3;     /* the loader copies sections 0..2 */
+    for (unsigned i = 0; i < nload; i++) {
+        rkfw_section_t sec;
+        rkfw_section(&f, i, &sec);
+        const uint8_t *code = rkfw_va(&f, sec.code_va, sec.code_sz), *data = rkfw_va(&f, sec.data_va, sec.data_sz);
+        if ((sec.code_sz && !code) || (sec.data_sz && !data)) {
+            emu_log(e, LOG_ERR, "loader: section %u lies outside the code stage", i);
+            e->stop = true;
+            return false;
+        }
+        for (uint32_t k = 0; k < sec.code_sz; k += 4) {
+            uint32_t w = 0;
+            memcpy(&w, code + k, sec.code_sz - k < 4 ? sec.code_sz - k : 4);
+            cpu_write32(a, sec.code_pa + k, w);
+        }
+        for (uint32_t k = 0; k < sec.data_sz; k += 4) {
+            uint32_t w = 0;
+            memcpy(&w, data + k, sec.data_sz - k < 4 ? sec.data_sz - k : 4);
+            cpu_write32(a, sec.data_pa + k, w);
+        }
+        for (uint32_t k = 0; k < sec.bss_sz; k += 4)
+            cpu_write32(a, sec.bss_pa + k, 0);
+    }
+    rkfw_section_t s0;
+    rkfw_section(&f, 0, &s0);
+    s->pmu.reg[0x4C / 4] = (s->pmu.reg[0x4C / 4] & 0xFFFF0000u) | (s->boot_slot == 2 ? 0x18CFu : 0x18DFu);
+    emu_log(e, LOG_INFO, "loader: %s %s %u.%u.%u (%04u-%02u-%02u), %u sections, vector table 0x%08x, booting FW%u",
+            f.vendor, f.model, f.major, f.minor, f.rev, f.year, f.month, f.day, f.nsections, s0.data_pa,
+            s->boot_slot == 2 ? 2 : 1);
+    cpu_reset(a, s0.data_pa);
+    return a->state == CORE_RUN;
+}

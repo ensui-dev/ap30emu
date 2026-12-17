@@ -1,0 +1,844 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * x86-64 JIT over the decoded-instruction cache (own code). A block is a straight run of decoded entries
+ * from a branch target: register-only instructions (DC_SIMPLE) become inline x86 working on the guest
+ * registers and flag bytes in core_t, direct branches are inline (a not-taken conditional branch falls
+ * through, a taken one leaves the block), everything else calls its handler with the same flush and checks
+ * as the interpreter's chained run loop (exec.c). Exactness rules, the same as the interpreter's:
+ *   - time and the instruction count are exact after every instruction that may look at them; a straight
+ *     run of register-only instructions is entered only if the cycle target cannot fall inside it, else the
+ *     run goes back to the interpreter (status 1);
+ *   - a block is keyed by RAM offset and checked against the mapping it was compiled for (address, region,
+ *     wait states); any write to its code drops it (jit_invalidate), and a running block leaves after the
+ *     instruction that caused such a write (epoch check).
+ * Register use inside blocks: rbx = core, r12 = cycles, r13 = instructions not yet added to insn_count,
+ * r14 = cycle target, rbp = &jit_epoch, r15d = epoch at entry; eax / ecx / edx / rdi / rsi scratch.
+ * Elsewhere (other hosts, mmap refused) jit_run() returns -1 and the interpreter runs everything.
+ */
+#include <stddef.h>
+#include <stdlib.h>
+#include "cpu_int.h"
+#include "../emu_int.h"
+
+#define BIT(v, n)       (((v) >> (n)) & 1u)
+#define BITS(v, hi, lo) (((v) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1u))
+
+#if defined(__x86_64__) && (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__))
+#include <sys/mman.h>
+
+#define JIT_HOT 8                                /* arrivals before a block is compiled */
+#define JIT_MAX_INSNS 48
+#define JIT_MAX_GUEST ((JIT_MAX_INSNS + 5) * 4)  /* bytes of guest code a block can cover (+ an IT block) */
+#define JIT_BUF_SIZE (32u << 20)
+#define JIT_BLOCK_ROOM 65536                     /* worst case for one block's host code */
+#define JIT_NOHOT 255                            /* dc_entry.hits: compiling here failed */
+
+struct jit_block {
+    uint32_t pc, fbase, fsz;                     /* compiled for this mapping */
+    uint32_t ro, bytes;                          /* RAM offset and length of the guest code covered */
+    uint8_t fw;                                  /* fetch wait states baked into the cycle counts */
+    uint8_t code[] __attribute__((aligned(16)));
+};
+
+typedef int (*enter_fn)(core_t *c, uint64_t target, const void *code, uint32_t *epoch);
+
+static uint8_t *buf, *bp, *bstart;
+static enter_fn enter;
+static const uint8_t *exit_code;
+static uint32_t jit_epoch;
+static int jit_state;                            /* 0 = not set up, 1 = ready, -1 = unavailable */
+static ram_t *rams[32];
+static unsigned nrams;
+
+/* ---- emitter ---- */
+#define OFF(f) ((int32_t)offsetof(core_t, f))
+#define R(n) (OFF(r) + 4 * (int32_t)(n))
+
+static void b1(unsigned v) { *bp++ = (uint8_t)v; }
+static void b4(uint32_t v) { memcpy(bp, &v, 4); bp += 4; }
+static void b8(uint64_t v) { memcpy(bp, &v, 8); bp += 8; }
+/* opcode bytes, then ModRM [rbx + disp32] with the given reg field */
+static void mrm(unsigned reg, int32_t d) { b1(0x80 | (reg << 3) | 3); b4((uint32_t)d); }
+static void op1(unsigned o, unsigned reg, int32_t d) { b1(o); mrm(reg, d); }
+static void op2(unsigned o1, unsigned o2, unsigned reg, int32_t d) { b1(o1); b1(o2); mrm(reg, d); }
+
+static void ld_eax(unsigned n) { op1(0x8B, 0, R(n)); }
+static void ld_ecx(unsigned n) { op1(0x8B, 1, R(n)); }
+static void st_eax(unsigned n) { op1(0x89, 0, R(n)); }
+enum { ADD = 0x03, OR = 0x0B, AND = 0x23, SUB = 0x2B, XOR = 0x33, CMP = 0x3B };
+static void alu_mem(unsigned op, unsigned n) { op1(op, 0, R(n)); }              /* op eax, [r n] */
+static void alu_imm(unsigned op, uint32_t imm) { b1(op + 2); b4(imm); }         /* op eax, imm32 */
+static void mov_mem_imm(int32_t d, uint32_t v) { op1(0xC7, 0, d); b4(v); }
+static void mov_mem8(int32_t d, unsigned v) { op1(0xC6, 0, d); b1(v); }
+static void setcc(unsigned cc, int32_t d) { op2(0x0F, 0x90 | cc, 0, d); }
+enum { CC_O = 0, CC_C = 2, CC_NC = 3, CC_Z = 4, CC_NZ = 5, CC_NB = 3, CC_S = 8 };
+static void flags_nz(void) { setcc(CC_S, OFF(fn)); setcc(CC_Z, OFF(fz)); }
+static void flags_add(void) { flags_nz(); setcc(CC_C, OFF(fc)); setcc(CC_O, OFF(fv)); }
+static void flags_sub(void) { flags_nz(); setcc(CC_NC, OFF(fc)); setcc(CC_O, OFF(fv)); }  /* ARM C = !borrow */
+static void test_eax(void) { b1(0x85); b1(0xC0); }
+
+static void add_r12(uint32_t v) { if (v) { b1(0x49); b1(0x81); b1(0xC4); b4(v); } }
+static void add_r13(uint32_t v) { if (v) { b1(0x49); b1(0x81); b1(0xC5); b4(v); } }
+static void cmp_r12_r14(void) { b1(0x4D); b1(0x39); b1(0xF4); }
+
+/* jcc / jmp rel32; returns the field to patch */
+static uint8_t *jcc(unsigned cc) { b1(0x0F); b1(0x80 | cc); uint8_t *f = bp; b4(0); return f; }
+enum { J_O = 0, J_B = 2, J_AE = 3, J_E = 4, J_NE = 5, J_A = 7 };
+static void patch(uint8_t *f, const uint8_t *to) { int32_t rel = (int32_t)(to - (f + 4)); memcpy(f, &rel, 4); }
+static void jmp_to(const uint8_t *to) { b1(0xE9); uint8_t *f = bp; b4(0); patch(f, to); }
+static uint8_t *jmp_fwd(void) { b1(0xE9); uint8_t *f = bp; b4(0); return f; }
+
+/* leave with PC = pc and status st */
+static void exit_pc(uint32_t pc, int st) { mov_mem_imm(R(15), pc); b1(0xB8); b4((uint32_t)st); jmp_to(exit_code); }
+
+static void call_handler(exec_fn fn, uint32_t h1, uint32_t h2)
+{
+    b1(0x48); b1(0x89); b1(0xDF);                /* mov rdi, rbx */
+    b1(0xBE); b4(h1);                            /* mov esi, h1 */
+    b1(0xBA); b4(h2);                            /* mov edx, h2 */
+    b1(0x48); b1(0xB8); b8((uint64_t)(uintptr_t)fn);   /* mov rax, fn */
+    b1(0xFF); b1(0xD0);                          /* call rax */
+}
+
+/* ---- trampolines ---- */
+static void emit_trampolines(void)
+{
+    enter = (enter_fn)(void *)bp;
+    b1(0x53); b1(0x55); b1(0x41); b1(0x54); b1(0x41); b1(0x55); b1(0x41); b1(0x56); b1(0x41); b1(0x57);
+    b1(0x48); b1(0x83); b1(0xEC); b1(0x08);      /* sub rsp, 8: calls from blocks see rsp % 16 == 0 */
+    b1(0x48); b1(0x89); b1(0xFB);                /* mov rbx, rdi */
+    b1(0x49); b1(0x89); b1(0xF6);                /* mov r14, rsi */
+    b1(0x48); b1(0x89); b1(0xCD);                /* mov rbp, rcx */
+    b1(0x44); b1(0x8B); b1(0x7D); b1(0x00);      /* mov r15d, [rbp] */
+    b1(0x4C); op1(0x8B, 4, OFF(cycles));         /* mov r12, [rbx + cycles] */
+    b1(0x45); b1(0x31); b1(0xED);                /* xor r13d, r13d */
+    b1(0xFF); b1(0xE2);                          /* jmp rdx */
+    while ((uintptr_t)bp & 15) b1(0xCC);
+    exit_code = bp;
+    b1(0x4C); op1(0x89, 4, OFF(cycles));         /* mov [rbx + cycles], r12 */
+    b1(0x4C); op1(0x01, 5, OFF(insn_count));     /* add [rbx + insn_count], r13 */
+    b1(0x48); b1(0x83); b1(0xC4); b1(0x08);      /* add rsp, 8 */
+    b1(0x41); b1(0x5F); b1(0x41); b1(0x5E); b1(0x41); b1(0x5D); b1(0x41); b1(0x5C); b1(0x5D); b1(0x5B);
+    b1(0xC3);
+    while ((uintptr_t)bp & 15) b1(0xCC);
+    bstart = bp;
+}
+
+static bool setup(void)
+{
+    void *m = mmap(0, JIT_BUF_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return false;
+    buf = bp = m;
+    emit_trampolines();
+    return true;
+}
+
+static void flush_all(void)
+{
+    for (unsigned i = 0; i < nrams; i++)
+        if (rams[i]->jit) memset(rams[i]->jit, 0, (rams[i]->size / 2) * sizeof *rams[i]->jit);
+    bp = bstart;
+    jit_epoch++;
+}
+
+/* ---- inline register-only instructions; false: call the handler instead ---- */
+static bool emit_simple(unsigned jop, uint32_t h1, uint32_t h2)
+{
+    unsigned d, n, m, sh;
+    uint32_t imm;
+    switch (jop) {
+    case JOP_NOP: return true;
+    case JOP_MOVS8:
+        d = BITS(h1, 10, 8); imm = h1 & 0xFF;
+        mov_mem_imm(R(d), imm); mov_mem8(OFF(fn), 0); mov_mem8(OFF(fz), imm == 0);
+        return true;
+    case JOP_CMP8: ld_eax(BITS(h1, 10, 8)); alu_imm(CMP, h1 & 0xFF); flags_sub(); return true;
+    case JOP_ADDS8: d = BITS(h1, 10, 8); ld_eax(d); alu_imm(ADD, h1 & 0xFF); st_eax(d); flags_add(); return true;
+    case JOP_SUBS8: d = BITS(h1, 10, 8); ld_eax(d); alu_imm(SUB, h1 & 0xFF); st_eax(d); flags_sub(); return true;
+    case JOP_ADDSUB3:                            /* ADDS / SUBS Rd, Rn, Rm | #imm3 */
+        d = h1 & 7; n = (h1 >> 3) & 7; m = (h1 >> 6) & 7;
+        ld_eax(n);
+        if (BIT(h1, 10)) alu_imm(BIT(h1, 9) ? SUB : ADD, m);
+        else alu_mem(BIT(h1, 9) ? SUB : ADD, m);
+        st_eax(d);
+        if (BIT(h1, 9)) flags_sub(); else flags_add();
+        return true;
+    case JOP_SHIFT: {                            /* LSLS / LSRS / ASRS #imm5 (MOVS Rd, Rm for LSL #0) */
+        unsigned type = (h1 >> 11) & 3, k = BITS(h1, 10, 6);
+        d = h1 & 7; m = (h1 >> 3) & 7;
+        if (!k && type) return false;            /* shift by 32 */
+        ld_eax(m);
+        if (!k) { st_eax(d); test_eax(); flags_nz(); return true; }
+        b1(0xC1); b1(type == 0 ? 0xE0 : type == 1 ? 0xE8 : 0xF8); b1(k);
+        setcc(CC_C, OFF(fc)); flags_nz(); st_eax(d);
+        return true;
+    }
+    case JOP_DP16:                               /* data processing, register (low registers) */
+        d = h1 & 7; n = (h1 >> 3) & 7;
+        switch (BITS(h1, 9, 6)) {
+        case 0x0: ld_eax(d); alu_mem(AND, n); st_eax(d); flags_nz(); return true;
+        case 0x1: ld_eax(d); alu_mem(XOR, n); st_eax(d); flags_nz(); return true;
+        case 0xC: ld_eax(d); alu_mem(OR, n); st_eax(d); flags_nz(); return true;
+        case 0xE: ld_ecx(n); b1(0xF7); b1(0xD1); ld_eax(d); b1(0x21); b1(0xC8); st_eax(d); flags_nz(); return true;
+        case 0x8: ld_eax(d); alu_mem(AND, n); flags_nz(); return true;                       /* TST */
+        case 0xA: ld_eax(d); alu_mem(CMP, n); flags_sub(); return true;                      /* CMP */
+        case 0xB: ld_eax(d); alu_mem(ADD, n); flags_add(); return true;                      /* CMN */
+        case 0xF: ld_eax(n); b1(0xF7); b1(0xD0); st_eax(d); test_eax(); flags_nz(); return true;   /* MVN */
+        case 0x9: b1(0x31); b1(0xC0); alu_mem(SUB, n); st_eax(d); flags_sub(); return true;  /* RSB #0 */
+        case 0xD: ld_eax(d); op2(0x0F, 0xAF, 0, R(n)); st_eax(d); test_eax(); flags_nz(); return true;   /* MUL */
+        default: return false;                   /* shifts by register, ADC, SBC, ROR */
+        }
+    case JOP_MOVHI: ld_eax(BITS(h1, 6, 3)); st_eax((h1 & 7) | (BIT(h1, 7) << 3)); return true;
+    case JOP_ADDHI: ld_eax(BITS(h1, 6, 3)); op1(0x01, 0, R((h1 & 7) | (BIT(h1, 7) << 3))); return true;
+    case JOP_CMPHI: ld_eax((h1 & 7) | (BIT(h1, 7) << 3)); alu_mem(CMP, BITS(h1, 6, 3)); flags_sub(); return true;
+    case JOP_SXTH: op2(0x0F, 0xBF, 0, R((h1 >> 3) & 7)); st_eax(h1 & 7); return true;
+    case JOP_SXTB: op2(0x0F, 0xBE, 0, R((h1 >> 3) & 7)); st_eax(h1 & 7); return true;
+    case JOP_UXTH: op2(0x0F, 0xB7, 0, R((h1 >> 3) & 7)); st_eax(h1 & 7); return true;
+    case JOP_UXTB: op2(0x0F, 0xB6, 0, R((h1 >> 3) & 7)); st_eax(h1 & 7); return true;
+    case JOP_ADDSP: op1(0x81, 0, R(13)); b4((h1 & 0x7F) * 4u); return true;
+    case JOP_SUBSP: op1(0x81, 5, R(13)); b4((h1 & 0x7F) * 4u); return true;
+    case JOP_ADDRSP: ld_eax(13); alu_imm(ADD, (h1 & 0xFF) * 4u); st_eax(BITS(h1, 10, 8)); return true;
+    case JOP_AND_LSL: case JOP_BIC_LSL: case JOP_ORR_LSL: case JOP_EOR_LSL: case JOP_ADD_LSL: case JOP_SUB_LSL:
+        d = BITS(h2, 11, 8); n = h1 & 0xF; m = h2 & 0xF; sh = (BITS(h2, 14, 12) << 2) | BITS(h2, 7, 6);
+        ld_eax(m);
+        if (sh) { b1(0xC1); b1(0xE0); b1(sh); }
+        switch (jop) {
+        case JOP_AND_LSL: alu_mem(AND, n); break;
+        case JOP_BIC_LSL: b1(0xF7); b1(0xD0); alu_mem(AND, n); break;
+        case JOP_ORR_LSL: alu_mem(OR, n); break;
+        case JOP_EOR_LSL: alu_mem(XOR, n); break;
+        case JOP_ADD_LSL: alu_mem(ADD, n); break;
+        default: b1(0xF7); b1(0xD8); alu_mem(ADD, n); break;                  /* n - m = -m + n */
+        }
+        st_eax(d);
+        return true;
+    case JOP_MOV_W: ld_eax(h2 & 0xF); st_eax(BITS(h2, 11, 8)); return true;
+    case JOP_MOV_IMM: mov_mem_imm(R(BITS(h2, 11, 8)), dc_expand_imm(h1, h2)); return true;
+    case JOP_MVN_IMM: mov_mem_imm(R(BITS(h2, 11, 8)), ~dc_expand_imm(h1, h2)); return true;
+    case JOP_AND_IMM: case JOP_BIC_IMM: case JOP_ORR_IMM: case JOP_EOR_IMM: case JOP_ADD_IMM: case JOP_SUB_IMM: {
+        static const unsigned ops[] = { AND, AND, OR, XOR, ADD, SUB };
+        imm = dc_expand_imm(h1, h2);
+        if (jop == JOP_BIC_IMM) imm = ~imm;
+        ld_eax(h1 & 0xF); alu_imm(ops[jop - JOP_AND_IMM], imm); st_eax(BITS(h2, 11, 8));
+        return true;
+    }
+    case JOP_CMP_IMM: ld_eax(h1 & 0xF); alu_imm(CMP, dc_expand_imm(h1, h2)); flags_sub(); return true;
+    default: return false;
+    }
+}
+
+/* condition (0..13) into al, then test al, al: jnz = condition passed */
+static void emit_cond(unsigned cond)
+{
+    static const int32_t base[] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    (void)base;
+    int32_t fz = OFF(fz), fc = OFF(fc), fnf = OFF(fn), fv = OFF(fv);
+    switch (cond >> 1) {
+    case 0: op1(0x8A, 0, fz); break;
+    case 1: op1(0x8A, 0, fc); break;
+    case 2: op1(0x8A, 0, fnf); break;
+    case 3: op1(0x8A, 0, fv); break;
+    case 4: op1(0x8A, 0, fz); b1(0x34); b1(1); op1(0x22, 0, fc); break;             /* HI = C & !Z */
+    case 5: op1(0x8A, 0, fnf); op1(0x32, 0, fv); b1(0x34); b1(1); break;            /* GE = N == V */
+    default: op1(0x8A, 0, fnf); op1(0x32, 0, fv); op1(0x0A, 0, fz); b1(0x34); b1(1); break;   /* GT */
+    }
+    if (cond & 1) { b1(0x34); b1(1); }           /* odd conditions are the inverses */
+    b1(0x84); b1(0xC0);
+}
+
+struct fix { uint8_t *field; uint32_t pc; uint32_t cost; };   /* cost 1: dispatcher exit, 2: indirect exit */
+static void exit_indirect(void);
+
+/* ---- single loads / stores: inline RAM fast path over the core's two data-region entries (mem_read /
+ * mem_write in cpu_int.h), the handler with the full flush and checks otherwise (out of line) ---- */
+struct slow {                                    /* out-of-line handler call for one load / store */
+    uint8_t *field[8]; unsigned nfield;
+    exec_fn fn; uint32_t h1, h2, pc, next, fst;
+    uint8_t *back;                               /* where the fast path continues */
+};
+struct inval { uint8_t *field[2]; uint32_t size, next; uint8_t *back; };   /* store hit decoded code */
+
+struct ldst {                                   /* mode 0 n+imm, 1 n+m, 2 imm; size = bytes covered */
+    bool load, sx; unsigned size, t, n, m; int mode; uint32_t imm;
+    bool multi, wb, db; uint32_t list; unsigned cnt;   /* LDM / STM / PUSH / POP: words of list, base n */
+};
+
+static bool ldst_decode(unsigned jop, uint32_t h1, uint32_t h2, uint32_t pc, struct ldst *d)
+{
+    memset(d, 0, sizeof *d);
+    if (jop == JOP_LDST12) {
+        d->size = 1u << BITS(h1, 6, 5); d->load = BIT(h1, 4); d->sx = BIT(h1, 8);
+        d->n = h1 & 0xF; d->t = h2 >> 12; d->imm = h2 & 0xFFF;
+        return d->size <= 4;
+    }
+    unsigned rd = h1 & 7, rn = (h1 >> 3) & 7, k = BITS(h1, 10, 6);
+    switch (h1 >> 11) {
+    case 0x09: d->load = true; d->size = 4; d->t = BITS(h1, 10, 8); d->mode = 2;
+               d->imm = ((pc + 4) & ~3u) + (h1 & 0xFF) * 4u; return true;
+    case 0x0A: case 0x0B: {
+        static const uint8_t sz[8] = { 4, 2, 1, 1, 4, 2, 1, 2 };
+        unsigned op = BITS(h1, 11, 9);
+        d->size = sz[op]; d->load = op >= 3; d->sx = op == 3 || op == 7;
+        d->t = rd; d->n = rn; d->m = (h1 >> 6) & 7; d->mode = 1;
+        return true;
+    }
+    case 0x0C: case 0x0D: d->size = 4; d->imm = k * 4u; break;
+    case 0x0E: case 0x0F: d->size = 1; d->imm = k; break;
+    case 0x10: case 0x11: d->size = 2; d->imm = k * 2u; break;
+    case 0x12: case 0x13:
+        d->size = 4; d->load = BIT(h1, 11); d->t = BITS(h1, 10, 8); d->n = 13; d->imm = (h1 & 0xFF) * 4u;
+        return true;
+    default: return false;
+    }
+    d->load = BIT(h1, 11); d->t = rd; d->n = rn;
+    return true;
+}
+
+/* rcx = offset into the matching data entry, rsi = its host pointer, edx = its wait (loads) or
+ * r8 = its ram_t, r9d = its RAM offset (stores); address in eax; jumps to the slow stub on a miss */
+static void emit_region(const struct ldst *d, struct slow *sl)
+{
+    struct { int32_t base, size, ptr, wait, wr, ram, ramoff; } e[2] = {
+        { OFF(data_base), OFF(data_size), OFF(data_ptr), OFF(data_wait), OFF(data_writable), OFF(data_ram), OFF(data_ramoff) },
+        { OFF(data2_base), OFF(data2_size), OFF(data2_ptr), OFF(data2_wait), OFF(data2_writable), OFF(data2_ram), OFF(data2_ramoff) },
+    };
+    uint8_t *done = 0;
+    unsigned amask = d->multi ? 3 : d->size - 1;   /* LDM / STM: word aligned, else the trap-free fast path */
+    if (amask) { b1(0xA8); b1(amask); sl->field[sl->nfield++] = jcc(J_NE); }   /* misaligned: the handler */
+    for (int i = 0; i < 2; i++) {
+        uint8_t *miss[3]; unsigned nm = 0;
+        b1(0x89); b1(0xC1);                      /* mov ecx, eax */
+        op1(0x2B, 1, e[i].base);                 /* sub ecx, [base] */
+        op1(0x8B, 2, e[i].size);                 /* mov edx, [size] */
+        b1(0x83); b1(0xEA); b1(d->size);         /* sub edx, size */
+        miss[nm++] = jcc(J_B);                   /* size < access (or no region) */
+        b1(0x39); b1(0xD1);                      /* cmp ecx, edx */
+        miss[nm++] = jcc(J_A);
+        if (!d->load) { op1(0x80, 7, e[i].wr); b1(0); miss[nm++] = jcc(J_E); }   /* cmp byte [writable], 0 */
+        b1(0x48); op1(0x8B, 6, e[i].ptr);        /* mov rsi, [ptr] */
+        if (d->load) op2(0x0F, 0xB6, 2, e[i].wait);                              /* movzx edx, byte [wait] */
+        else { b1(0x4C); op1(0x8B, 0, e[i].ram); b1(0x44); op1(0x8B, 1, e[i].ramoff); }   /* r8, r9d */
+        if (i == 0) {
+            done = jmp_fwd();
+            for (unsigned j = 0; j < nm; j++) patch(miss[j], bp);
+        } else {
+            for (unsigned j = 0; j < nm; j++) sl->field[sl->nfield++] = miss[j];
+        }
+    }
+    patch(done, bp);
+}
+
+/* LDM / STM / PUSH / POP (the handler's rules: ascending addresses, write-back unless a load's list holds the
+ * base, a loaded PC goes through BXWritePC); false: not a form handled inline */
+static bool multi_decode(unsigned jop, uint32_t h1, uint32_t h2, struct ldst *d)
+{
+    memset(d, 0, sizeof *d);
+    d->multi = d->wb = true;
+    switch (jop) {
+    case JOP_PUSH: d->n = 13; d->list = (h1 & 0xFF) | (BIT(h1, 8) << 14); d->db = true; break;
+    case JOP_POP: d->n = 13; d->list = (h1 & 0xFF) | (BIT(h1, 8) << 15); d->load = true; break;
+    case JOP_STM16: d->n = BITS(h1, 10, 8); d->list = h1 & 0xFF; break;
+    case JOP_LDM16: d->n = BITS(h1, 10, 8); d->list = h1 & 0xFF; d->load = true; break;
+    case JOP_LDM32: {
+        unsigned op = BITS(h1, 8, 7);
+        if (op == 0 || op == 3) return false;
+        d->n = h1 & 0xF; d->list = h2; d->db = op == 2; d->load = BIT(h1, 4); d->wb = BIT(h1, 5);
+        if (d->n == 15 || (d->list & 0x2000) || (!d->load && (d->list & 0x8000))) return false;
+        break;
+    }
+    default: return false;
+    }
+    d->cnt = (unsigned)__builtin_popcount(d->list);
+    if (!d->cnt) return false;
+    if (d->load && (d->list & (1u << d->n))) d->wb = false;
+    d->size = 4 * d->cnt;
+    return true;
+}
+
+/* returns true when the instruction ends the block (a loaded PC) */
+static bool emit_multi(const struct ldst *d, uint32_t fst, uint32_t next, struct slow *sl, struct inval *iv,
+                       struct fix *keep, unsigned *nkeep)
+{
+    ld_eax(d->n);
+    if (d->db) alu_imm(SUB, d->size);
+    emit_region(d, sl);
+    bool pc = d->load && (d->list & 0x8000);
+    iv->field[0] = 0;
+    if (d->load) {
+        if (pc) {                                /* the new PC first: a value the fast path cannot take -> handler */
+            b1(0x44); b1(0x8B); b1(0x54); b1(0x0E); b1(4 * (d->cnt - 1));   /* mov r10d, [rsi + rcx + off] */
+            b1(0x41); b1(0xF6); b1(0xC2); b1(1);                            /* test r10b, 1: Thumb bit */
+            sl->field[sl->nfield++] = jcc(J_E);
+            op1(0x83, 7, OFF(ipsr)); b1(0);                                 /* cmp dword [ipsr], 0 */
+            uint8_t *thread = jcc(J_E);
+            b1(0x45); b1(0x89); b1(0xD3);                                   /* mov r11d, r10d */
+            b1(0x41); b1(0xC1); b1(0xEB); b1(28);                           /* shr r11d, 28 */
+            b1(0x41); b1(0x83); b1(0xFB); b1(15);                           /* cmp r11d, 15: EXC_RETURN */
+            sl->field[sl->nfield++] = jcc(J_E);
+            patch(thread, bp);
+        }
+        unsigned k = 0;
+        for (unsigned i = 0; i < 15; i++) {
+            if (!(d->list & (1u << i))) continue;
+            b1(0x8B); b1(0x44); b1(0x0E); b1(4 * k++);                      /* mov eax, [rsi + rcx + off] */
+            st_eax(i);
+        }
+        if (d->cnt > 1) { b1(0x6B); b1(0xD2); b1(d->cnt); }                 /* imul edx, edx, cnt: wait per word */
+        b1(0x49); b1(0x01); b1(0xD4);                                       /* add r12, rdx */
+    } else {
+        unsigned k = 0;
+        for (unsigned i = 0; i < 15; i++) {
+            if (!(d->list & (1u << i))) continue;
+            op1(0x8B, 7, R(i));                                             /* mov edi, [r i] */
+            b1(0x89); b1(0x7C); b1(0x0E); b1(4 * k++);                      /* mov [rsi + rcx + off], edi */
+        }
+    }
+    if (d->wb) { op1(0x81, d->db ? 5 : 0, R(d->n)); b4(d->size); }          /* add / sub dword [r n], size */
+    if (pc) {
+        b1(0x44); b1(0x89); b1(0xD0);                                       /* mov eax, r10d */
+        b1(0x83); b1(0xE0); b1(0xFE);                                       /* and eax, ~1 */
+        st_eax(15);
+        add_r12(4 + d->cnt + fst);
+        add_r13(1);
+        sl->back = bp;                           /* the handler path comes back here too: PC is in the core */
+        exit_indirect();
+        return true;
+    }
+    add_r12(1 + d->cnt + fst);
+    add_r13(1);
+    if (!d->load) {                              /* ram_written over the stored words */
+        b1(0x49); b1(0x8B); b1(0x80); b4((uint32_t)offsetof(ram_t, codepg));   /* mov rax, [r8 + codepg] */
+        b1(0x48); b1(0x85); b1(0xC0);
+        uint8_t *nocode = jcc(J_E);
+        b1(0x41); b1(0x8D); b1(0x14); b1(0x09);  /* lea edx, [r9 + rcx] */
+        b1(0x89); b1(0xD7); b1(0x83); b1(0xEF); b1(2); b1(0x73); b1(2); b1(0x31); b1(0xFF);
+        b1(0xC1); b1(0xEF); b1(8); b1(0x80); b1(0x3C); b1(0x38); b1(0);
+        iv->field[0] = jcc(J_NE);
+        b1(0x8D); b1(0x7A); b1(d->size - 1);     /* lea edi, [rdx + size - 1] */
+        b1(0xC1); b1(0xEF); b1(8); b1(0x80); b1(0x3C); b1(0x38); b1(0);
+        iv->field[1] = jcc(J_NE);
+        patch(nocode, bp);
+        iv->size = d->size; iv->next = next;
+    }
+    iv->back = bp;
+    cmp_r12_r14();
+    keep[(*nkeep)++] = (struct fix){ jcc(J_AE), next, 0 };
+    sl->back = bp;
+    return false;
+}
+
+static void emit_ldst(const struct ldst *d, uint32_t fst, uint32_t next, struct slow *sl, struct inval *iv,
+                      struct fix *keep, unsigned *nkeep)
+{
+    if (d->mode == 2) { b1(0xB8); b4(d->imm); }
+    else { ld_eax(d->n); if (d->mode == 1) alu_mem(ADD, d->m); else if (d->imm) alu_imm(ADD, d->imm); }
+    emit_region(d, sl);
+    if (d->load) {
+        switch (d->size) {
+        case 4: b1(0x8B); break;
+        case 2: b1(0x0F); b1(d->sx ? 0xBF : 0xB7); break;
+        default: b1(0x0F); b1(d->sx ? 0xBE : 0xB6); break;
+        }
+        b1(0x04); b1(0x0E);                      /* eax, [rsi + rcx] */
+        st_eax(d->t);
+        b1(0x49); b1(0x01); b1(0xD4);            /* add r12, rdx: the region's wait */
+        add_r12(2 + fst);
+        add_r13(1);
+        iv->field[0] = 0;
+    } else {
+        op1(0x8B, 7, R(d->t));                   /* mov edi, [r t] */
+        if (d->size == 2) b1(0x66);              /* operand size 16 */
+        if (d->size == 1) b1(0x40);              /* REX: dil */
+        b1(d->size == 1 ? 0x88 : 0x89); b1(0x3C); b1(0x0E);   /* mov [rsi + rcx], edi / di / dil */
+        add_r12(2 + fst);
+        add_r13(1);
+        /* ram_written(): decoded entries on the pages of ro - 2 or ro + size - 1 */
+        b1(0x49); b1(0x8B); b1(0x80); b4((uint32_t)offsetof(ram_t, codepg));   /* mov rax, [r8 + codepg] */
+        b1(0x48); b1(0x85); b1(0xC0);            /* test rax, rax */
+        uint8_t *nocode = jcc(J_E);
+        b1(0x41); b1(0x8D); b1(0x14); b1(0x09);  /* lea edx, [r9 + rcx]: RAM offset */
+        b1(0x89); b1(0xD7);                      /* mov edi, edx */
+        b1(0x83); b1(0xEF); b1(2);               /* sub edi, 2 */
+        b1(0x73); b1(2);                         /* jae +2 */
+        b1(0x31); b1(0xFF);                      /* xor edi, edi */
+        b1(0xC1); b1(0xEF); b1(8);               /* shr edi, 8 */
+        b1(0x80); b1(0x3C); b1(0x38); b1(0);     /* cmp byte [rax + rdi], 0 */
+        iv->field[0] = jcc(J_NE);
+        b1(0x8D); b1(0x7A); b1(d->size - 1);     /* lea edi, [rdx + size - 1] */
+        b1(0xC1); b1(0xEF); b1(8);
+        b1(0x80); b1(0x3C); b1(0x38); b1(0);
+        iv->field[1] = jcc(J_NE);
+        patch(nocode, bp);
+        iv->size = d->size; iv->next = next;
+    }
+    iv->back = bp;                               /* the invalidation stub comes back to the cycle check */
+    cmp_r12_r14();
+    keep[(*nkeep)++] = (struct fix){ jcc(J_AE), next, 0 };
+    sl->back = bp;
+}
+
+enum { CK_NORMAL, CK_IT, CK_IT_STEP, CK_IT_LAST };
+
+/* the block being compiled */
+static struct {
+    ram_t *r; struct dc_entry *base; uint32_t fbase, olim, fsz, fw;
+    uint8_t *ind[64]; unsigned nind;             /* jumps to the block's indirect exit (PC already in the core) */
+} cx;
+
+/* leave for the PC in the core after an indirect branch (BX, POP / LDM with PC, any handler that moved the PC),
+ * once every check of a normal exit has passed: the same lookup as exit_chain, at run time */
+static void exit_indirect(void)
+{
+    if (cx.nind < sizeof cx.ind / sizeof cx.ind[0]) cx.ind[cx.nind++] = jmp_fwd();
+    else { b1(0xB8); b4(0); jmp_to(exit_code); }
+}
+
+static void emit_indirect_stub(void)
+{
+    uint8_t *f[8];
+    op1(0x8B, 0, R(15));                         /* mov eax, [rbx + r15] */
+    b1(0x89); b1(0xC1);                          /* mov ecx, eax */
+    b1(0x2D); b4(cx.fbase);                      /* sub eax, fbase */
+    b1(0x3D); b4(cx.olim);                       /* cmp eax, olim */
+    f[0] = jcc(J_AE);
+    b1(0xD1); b1(0xE8);                          /* shr eax, 1 */
+    b1(0x48); b1(0xBA); b8((uint64_t)(uintptr_t)&cx.r->jit[(uint32_t)(cx.base - cx.r->dc)]);   /* mov rdx, table */
+    b1(0x48); b1(0x8B); b1(0x04); b1(0xC2);      /* mov rax, [rdx + rax * 8] */
+    b1(0x48); b1(0x85); b1(0xC0);                /* test rax, rax */
+    f[1] = jcc(J_E);
+    b1(0x39); b1(0x88); b4((uint32_t)offsetof(struct jit_block, pc));          /* cmp [rax + pc], ecx */
+    f[2] = jcc(J_NE);
+    b1(0x81); b1(0xB8); b4((uint32_t)offsetof(struct jit_block, fbase)); b4(cx.fbase);
+    f[3] = jcc(J_NE);
+    b1(0x81); b1(0xB8); b4((uint32_t)offsetof(struct jit_block, fsz)); b4(cx.fsz);
+    f[4] = jcc(J_NE);
+    b1(0x80); b1(0xB8); b4((uint32_t)offsetof(struct jit_block, fw)); b1(cx.fw);
+    f[5] = jcc(J_NE);
+    cmp_r12_r14();
+    f[6] = jcc(J_AE);
+    b1(0x48); b1(0x05); b4((uint32_t)offsetof(struct jit_block, code));     /* add rax, code */
+    b1(0xFF); b1(0xE0);                          /* jmp rax */
+    for (int i = 0; i < 7; i++) patch(f[i], bp);   /* falls into the dispatcher exit that follows */
+}
+
+/* leave for a known PC after a branch (state, arbitration and the Thumb / IT state cannot have changed): jump
+ * straight into the target's block when there is one for this mapping and the cycle target is not reached,
+ * else return to the dispatcher. The jump goes through the block table, so a dropped block is never entered. */
+static void exit_chain(uint32_t target)
+{
+    uint32_t to = target - cx.fbase;
+    if (to < cx.olim) {
+        uint8_t *f[6];
+        b1(0x48); b1(0xB8); b8((uint64_t)(uintptr_t)&cx.r->jit[(uint32_t)(cx.base - cx.r->dc) + to / 2]);
+        b1(0x48); b1(0x8B); b1(0x00);            /* mov rax, [rax] */
+        b1(0x48); b1(0x85); b1(0xC0);            /* test rax, rax */
+        f[0] = jcc(J_E);
+        b1(0x81); b1(0xB8); b4((uint32_t)offsetof(struct jit_block, pc)); b4(target);
+        f[1] = jcc(J_NE);
+        b1(0x81); b1(0xB8); b4((uint32_t)offsetof(struct jit_block, fbase)); b4(cx.fbase);
+        f[2] = jcc(J_NE);
+        b1(0x81); b1(0xB8); b4((uint32_t)offsetof(struct jit_block, fsz)); b4(cx.fsz);
+        f[3] = jcc(J_NE);
+        b1(0x80); b1(0xB8); b4((uint32_t)offsetof(struct jit_block, fw)); b1(cx.fw);
+        f[4] = jcc(J_NE);
+        cmp_r12_r14();
+        f[5] = jcc(J_AE);
+        b1(0x48); b1(0x05); b4((uint32_t)offsetof(struct jit_block, code));   /* add rax, code */
+        b1(0xFF); b1(0xE0);                      /* jmp rax */
+        for (int i = 0; i < 6; i++) patch(f[i], bp);
+    }
+    exit_pc(target, 0);
+}
+
+/* call a handler with the interpreter's flush, then its checks; exits that keep the core's PC go to keep[].
+ * CK_IT: the IT instruction (ITSTATE is set afterwards); CK_IT_STEP / CK_IT_LAST: dc_it_step, which counts
+ * the instruction itself; ITSTATE must be clear after the last one. */
+static void emit_checked(exec_fn fn, uint32_t h1, uint32_t h2, uint32_t pc, uint32_t next, uint32_t fst,
+                         uint32_t fsz, int mode, struct fix *keep, unsigned *nkeep)
+{
+    b1(0x4C); op1(0x89, 4, OFF(cycles));     /* mov [rbx + cycles], r12 */
+    if (mode == CK_NORMAL || mode == CK_IT) { b1(0x49); b1(0x83); b1(0xC5); b1(1); }   /* add r13, 1 */
+    b1(0x4C); op1(0x01, 5, OFF(insn_count)); /* add [rbx + insn_count], r13 */
+    b1(0x45); b1(0x31); b1(0xED);            /* xor r13d, r13d */
+    mov_mem_imm(OFF(insn_pc), pc);
+    mov_mem_imm(R(15), next);
+    mov_mem_imm(OFF(stall), fst);
+    call_handler(fn, h1, h2);
+    b1(0x89); b1(0xC1);                      /* mov ecx, eax */
+    b1(0x83); b1(0xF8); b1(1); b1(0x83); b1(0xD0); b1(0);   /* eax = max(eax, 1) */
+    b1(0x4C); op1(0x8B, 4, OFF(cycles));     /* mov r12, [rbx + cycles] */
+    b1(0x49); b1(0x01); b1(0xC4);            /* add r12, rax */
+    op1(0x8B, 0, OFF(stall));                /* mov eax, [rbx + stall] */
+    b1(0x49); b1(0x01); b1(0xC4);            /* add r12, rax */
+    b1(0x4C); op1(0x89, 4, OFF(cycles));     /* mov [rbx + cycles], r12 */
+    b1(0x85); b1(0xC9);                      /* test ecx, ecx: faulted */
+    keep[(*nkeep)++] = (struct fix){ jcc(J_E), 0, 1 };
+    op1(0x80, 7, OFF(tbit)); b1(0);
+    keep[(*nkeep)++] = (struct fix){ jcc(J_E), 0, 1 };
+    op1(0x80, 7, OFF(arb)); b1(0);
+    keep[(*nkeep)++] = (struct fix){ jcc(J_NE), 0, 1 };
+    op1(0x83, 7, OFF(state)); b1(CORE_RUN);
+    keep[(*nkeep)++] = (struct fix){ jcc(J_NE), 0, 1 };
+    op1(0x81, 7, OFF(fetch_size)); b4(fsz);
+    keep[(*nkeep)++] = (struct fix){ jcc(J_NE), 0, 1 };
+    if (mode == CK_NORMAL || mode == CK_IT_LAST) {
+        op1(0xF6, 0, OFF(itstate)); b1(0x0F);
+        keep[(*nkeep)++] = (struct fix){ jcc(J_NE), 0, 1 };
+    }
+    b1(0x44); b1(0x39); b1(0x7D); b1(0x00);  /* cmp [rbp], r15d: code written */
+    keep[(*nkeep)++] = (struct fix){ jcc(J_NE), 0, 1 };
+    cmp_r12_r14();
+    keep[(*nkeep)++] = (struct fix){ jcc(J_AE), 0, 1 };
+    op1(0x81, 7, R(15)); b4(next);           /* the PC moved, every other check passed: indirect exit */
+    keep[(*nkeep)++] = (struct fix){ jcc(J_NE), 0, 2 };
+}
+
+static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
+{
+    if ((size_t)(bp - buf) + JIT_BLOCK_ROOM > JIT_BUF_SIZE) flush_all();
+    ram_t *r = c->fetch_ram;
+    struct dc_entry *const base = c->fetch_dc;
+    const uint32_t fsz = c->fetch_size, olim = fsz - 3, fw = c->fetch_wait;
+    uint32_t o = (uint32_t)(e0 - base) * 2, pc = c->r[15];
+    if (!r->jit) {
+        r->jit = calloc(r->size / 2, sizeof *r->jit);
+        if (!r->jit) return 0;
+        if (nrams < sizeof rams / sizeof rams[0]) rams[nrams++] = r;
+        else { free(r->jit); r->jit = 0; return 0; }
+    }
+    cx.r = r; cx.base = base; cx.fbase = c->fetch_base; cx.olim = olim; cx.fsz = fsz; cx.fw = fw; cx.nind = 0;
+    while ((uintptr_t)bp & 15) b1(0xCC);
+    struct jit_block *b = (struct jit_block *)bp;
+    bp = b->code;
+    b->pc = pc; b->fbase = c->fetch_base; b->fsz = fsz; b->fw = (uint8_t)fw;
+    b->ro = (uint32_t)(e0 - r->dc) * 2;
+
+    struct fix taken[JIT_MAX_INSNS], keep[JIT_MAX_INSNS * 12];
+    struct slow slow[JIT_MAX_INSNS];
+    struct inval inv[JIT_MAX_INSNS];
+    unsigned ntaken = 0, nkeep = 0, ninsn = 0, nslow = 0, ninv = 0;
+    bool ended = false;
+    while (!ended && ninsn < JIT_MAX_INSNS && o < olim) {
+        struct dc_entry *e = base + (o >> 1);
+        if (!e->fn) dc_fill(c, e, o);
+        unsigned len = e->wide ? 4 : 2, fst = e->fstall ? fw : 0;
+        if (e->kind == DC_SIMPLE) {
+            /* a straight run of register-only instructions, entered only if the target cannot fall inside */
+            uint32_t o2 = o, sum = 0, last = 0, k = 0;
+            while (k < JIT_MAX_INSNS - ninsn && o2 < olim) {
+                struct dc_entry *x = base + (o2 >> 1);
+                if (!x->fn) dc_fill(c, x, o2);
+                if (x->kind != DC_SIMPLE) break;
+                last = 1 + (x->fstall ? fw : 0);
+                sum += last;
+                k++;
+                o2 += x->wide ? 4 : 2;
+            }
+            if (k > 1) {                         /* lea rax, [r12 + sum - last]; cmp rax, r14; jae -> interpreter */
+                b1(0x49); b1(0x8D); b1(0x84); b1(0x24); b4(sum - last);
+                b1(0x4C); b1(0x39); b1(0xF0);
+                uint8_t *f = jcc(J_AE);
+                uint8_t *skip = bp;
+                (void)skip;
+                /* out of line would be shorter; inline keeps the code simple */
+                b1(0xEB); b1(0);                 /* jmp over the exit (patched below) */
+                uint8_t *over = bp - 1;
+                uint8_t *ex = bp;
+                exit_pc(pc, 1);
+                *over = (uint8_t)(bp - (over + 1));
+                patch(f, ex);
+            }
+            for (uint32_t i = 0; i < k; i++) {
+                struct dc_entry *x = base + (o >> 1);
+                if (!emit_simple(dc_jop(x->fn), x->h1, x->h2))
+                    call_handler(x->fn, x->h1, x->h2);
+                pc += x->wide ? 4 : 2;
+                o += x->wide ? 4 : 2;
+            }
+            add_r12(sum);
+            add_r13(k);
+            ninsn += k;
+            cmp_r12_r14();
+            keep[nkeep++] = (struct fix){ jcc(J_AE), pc, 0 };   /* reached the target: leave at pc */
+            continue;
+        }
+        unsigned jop = dc_jop(e->fn);
+        uint32_t next = pc + len;
+        if (e->kind == DC_BRANCH) {
+            uint32_t h1 = e->h1, h2 = e->h2;
+            ninsn++;
+            if (jop == JOP_B16 || jop == JOP_BL) {
+                uint32_t target;
+                if (jop == JOP_B16) {
+                    target = pc + 4 + (uint32_t)(((int32_t)((h1 & 0x7FF) << 21)) >> 20);
+                } else {
+                    uint32_t s = BIT(h1, 10), i1 = !(BIT(h2, 13) ^ s), i2 = !(BIT(h2, 11) ^ s);
+                    uint32_t v = (s << 24) | (i1 << 23) | (i2 << 22) | (BITS(h1, 9, 0) << 12) | ((h2 & 0x7FF) << 1);
+                    target = pc + 4 + (uint32_t)(((int32_t)(v << 7)) >> 7);
+                    if (BIT(h2, 14)) mov_mem_imm(R(14), (pc + 4) | 1u);
+                }
+                add_r12(3 + fst);
+                add_r13(1);
+                exit_chain(target & ~1u);
+                o += len;                        /* the block covers the branch too (invalidation) */
+                ended = true;
+                break;
+            }
+            uint32_t target;
+            if (jop == JOP_CBZ) {
+                unsigned rn = h1 & 7;
+                target = pc + 4 + ((BIT(h1, 9) << 6) | (BITS(h1, 7, 3) << 1));
+                op1(0x83, 7, R(rn)); b1(0);      /* cmp dword [r n], 0 */
+                taken[ntaken++] = (struct fix){ jcc(BIT(h1, 11) ? J_NE : J_E), target & ~1u, 3 + fst };
+            } else {                             /* B<c> */
+                target = pc + 4 + (uint32_t)(((int32_t)((h1 & 0xFF) << 24)) >> 23);
+                emit_cond(BITS(h1, 11, 8));
+                taken[ntaken++] = (struct fix){ jcc(J_NE), target & ~1u, 3 + fst };
+            }
+            add_r12(1 + fst);                    /* not taken */
+            add_r13(1);
+            cmp_r12_r14();
+            keep[nkeep++] = (struct fix){ jcc(J_AE), next, 0 };
+            pc = next;
+            o += len;
+            continue;
+        }
+        /* everything else: the handler, with the interpreter's flush and checks */
+        uint32_t h1 = e->h1, h2 = e->h2;
+        struct ldst d;
+        if (jop >= JOP_PUSH && jop <= JOP_LDM32 && multi_decode(jop, h1, h2, &d)) {
+            struct slow *sl = &slow[nslow++];
+            *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next, .fst = fst };
+            ended = emit_multi(&d, fst, next, sl, &inv[ninv], keep, &nkeep);
+            if (inv[ninv].field[0]) ninv++;
+            ninsn++;
+            pc = next;
+            o += len;
+            continue;
+        }
+        if ((jop == JOP_LDST16 || jop == JOP_LDST12) && ldst_decode(jop, h1, h2, pc, &d)) {
+            struct slow *sl = &slow[nslow++];
+            *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next, .fst = fst };
+            emit_ldst(&d, fst, next, sl, &inv[ninv], keep, &nkeep);
+            if (inv[ninv].field[0]) ninv++;
+            ninsn++;
+            pc = next;
+            o += len;
+            continue;
+        }
+        bool is_it = (h1 & 0xFF00) == 0xBF00 && (h1 & 0xF);
+        ninsn++;
+        emit_checked(e->fn, h1, h2, pc, next, fst, fsz, is_it ? CK_IT : CK_NORMAL, keep, &nkeep);
+        pc = next;
+        o += len;
+        if (is_it) {                             /* the IT block: generic handlers through dc_it_step */
+            unsigned mask = h1 & 0xF, cnt = 4 - (unsigned)__builtin_ctz(mask);
+            for (unsigned k = 0; k < cnt; k++) {
+                if (o >= olim) break;            /* the region ends inside the IT block: leave at pc */
+                struct dc_entry *x = base + (o >> 1);
+                if (!x->fn) dc_fill(c, x, o);
+                unsigned xl = x->wide ? 4 : 2;
+                emit_checked(dc_it_step, x->h1, x->wide ? x->h2 : 0, pc, pc + xl, x->fstall ? fw : 0, fsz,
+                             k + 1 == cnt ? CK_IT_LAST : CK_IT_STEP, keep, &nkeep);
+                pc += xl;
+                o += xl;
+                ninsn++;
+            }
+            continue;
+        }
+        if ((h1 & 0xFF00) == 0x4700 || (h1 & 0xFF00) == 0xBD00 || (h1 & 0xFE00) == 0xDE00) ended = true;
+    }
+    if (!ninsn) { bp = (uint8_t *)b; return 0; }
+    if (!ended) exit_chain(pc);                  /* block length or region end */
+    /* loads / stores that missed the fast path: the handler, then back */
+    for (unsigned i = 0; i < nslow; i++) {
+        struct slow *sl = &slow[i];
+        for (unsigned j = 0; j < sl->nfield; j++) patch(sl->field[j], bp);
+        emit_checked(sl->fn, sl->h1, sl->h2, sl->pc, sl->next, sl->fst, fsz, CK_NORMAL, keep, &nkeep);
+        jmp_to(sl->back);
+    }
+    /* stores that hit decoded code: ram_code_invalidate(ram, offset, size); leave if a block was dropped */
+    for (unsigned i = 0; i < ninv; i++) {
+        patch(inv[i].field[0], bp);
+        patch(inv[i].field[1], bp);
+        b1(0x4C); b1(0x89); b1(0xC7);            /* mov rdi, r8 */
+        b1(0x89); b1(0xD6);                      /* mov esi, edx */
+        b1(0xBA); b4(inv[i].size);               /* mov edx, size */
+        b1(0x48); b1(0xB8); b8((uint64_t)(uintptr_t)ram_code_invalidate);
+        b1(0xFF); b1(0xD0);                      /* call rax */
+        b1(0x44); b1(0x39); b1(0x7D); b1(0x00);  /* cmp [rbp], r15d */
+        keep[nkeep++] = (struct fix){ jcc(J_NE), inv[i].next, 0 };
+        jmp_to(inv[i].back);
+    }
+    /* out-of-line exits */
+    uint8_t *ind_exit = bp;                      /* PC in the core, all checks passed: chain to its block */
+    emit_indirect_stub();
+    for (unsigned i = 0; i < cx.nind; i++) patch(cx.ind[i], ind_exit);
+    uint8_t *keep_exit = bp;                     /* PC already in the core */
+    b1(0xB8); b4(0); jmp_to(exit_code);
+    for (unsigned i = 0; i < nkeep; i++) {
+        if (keep[i].cost) { patch(keep[i].field, keep[i].cost == 2 ? ind_exit : keep_exit); continue; }
+        patch(keep[i].field, bp);
+        exit_pc(keep[i].pc, 0);
+    }
+    for (unsigned i = 0; i < ntaken; i++) {
+        patch(taken[i].field, bp);
+        add_r12(taken[i].cost);
+        add_r13(1);
+        exit_chain(taken[i].pc);
+    }
+    b->bytes = o - (uint32_t)(e0 - base) * 2;
+    r->jit[idx] = b;
+    return b;
+}
+
+int jit_run(core_t *c, uint64_t target, struct dc_entry *e)
+{
+    if (__builtin_expect(jit_state <= 0, 0)) {
+        if (jit_state < 0) return -1;
+        jit_state = setup() ? 1 : -1;
+        if (jit_state < 0) {
+            emu_log(c->emu, LOG_WARN, "JIT: no executable memory; interpreting");
+            return -1;
+        }
+    }
+    ram_t *r = c->fetch_ram;
+    uint32_t idx = (uint32_t)(e - r->dc);
+    struct jit_block *b = r->jit ? r->jit[idx] : 0;
+    if (__builtin_expect(b && b->pc == c->r[15] && b->fbase == c->fetch_base && b->fsz == c->fetch_size &&
+                         b->fw == c->fetch_wait, 1))
+        return enter(c, target, b->code, &jit_epoch);
+    if (!e->fn) dc_fill(c, e, (uint32_t)(e - c->fetch_dc) * 2);
+    if (e->hits == JIT_NOHOT) return -1;
+    if (++e->hits < (c->emu->jit_hot ? c->emu->jit_hot : JIT_HOT)) return -1;
+    b = compile(c, e, idx);
+    if (!b) { e->hits = JIT_NOHOT; return -1; }
+    return enter(c, target, b->code, &jit_epoch);
+}
+
+void jit_invalidate(ram_t *r, uint32_t off, uint32_t len)
+{
+    uint32_t lo = off > JIT_MAX_GUEST ? (off - JIT_MAX_GUEST) / 2 : 0, hi = (off + len - 1) / 2;
+    if (hi >= r->size / 2) hi = r->size / 2 - 1;
+    bool dropped = false;
+    for (uint32_t i = lo; i <= hi; i++) {
+        struct jit_block *b = r->jit[i];
+        if (b && b->ro < off + len && b->ro + b->bytes > off) { r->jit[i] = 0; dropped = true; }
+    }
+    if (dropped) jit_epoch++;                    /* a running block leaves after the writing instruction */
+}
+
+void jit_forget_ram(ram_t *r)
+{
+    for (unsigned i = 0; i < nrams; i++)
+        if (rams[i] == r) { rams[i] = rams[--nrams]; break; }
+}
+
+#else  /* no JIT on this host */
+
+int jit_run(core_t *c, uint64_t target, struct dc_entry *e) { (void)c; (void)target; (void)e; return -1; }
+void jit_invalidate(ram_t *r, uint32_t off, uint32_t len) { (void)r; (void)off; (void)len; }
+void jit_forget_ram(ram_t *r) { (void)r; }
+
+#endif

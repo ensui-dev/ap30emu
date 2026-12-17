@@ -1,0 +1,165 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * ARMv7-M (Cortex-M3 r2p0) core: registers, exception model, NVIC, SysTick,
+ * system control block. Source: ARMv7-M Architecture Reference Manual, Cortex-M3
+ * Technical Reference Manual (behaviour, not code).
+ */
+#ifndef AP30EMU_CPU_H
+#define AP30EMU_CPU_H
+
+#include "../emu.h"
+#include "../bus.h"
+
+#define EXC_RESET      1
+#define EXC_NMI        2
+#define EXC_HARDFAULT  3
+#define EXC_MEMMANAGE  4
+#define EXC_BUSFAULT   5
+#define EXC_USAGEFAULT 6
+#define EXC_SVCALL     11
+#define EXC_DEBUGMON   12
+#define EXC_PENDSV     14
+#define EXC_SYSTICK    15
+#define EXC_IRQ0       16
+#define EXC_COUNT      (EXC_IRQ0 + IRQ_LINES)
+
+/* CFSR bits */
+#define CFSR_IACCVIOL    (1u << 0)
+#define CFSR_MMARVALID   (1u << 7)
+#define CFSR_IBUSERR     (1u << 8)
+#define CFSR_PRECISERR   (1u << 9)
+#define CFSR_BFARVALID   (1u << 15)
+#define CFSR_UNDEFINSTR  (1u << 16)
+#define CFSR_INVSTATE    (1u << 17)
+#define CFSR_INVPC       (1u << 18)
+#define CFSR_NOCP        (1u << 19)
+#define CFSR_UNALIGNED   (1u << 24)
+#define CFSR_DIVBYZERO   (1u << 25)
+#define HFSR_VECTTBL     (1u << 1)
+#define HFSR_FORCED      (1u << 30)
+
+typedef enum { CORE_RUN, CORE_SLEEP, CORE_HELD, CORE_LOCKUP, CORE_STALL } core_state_t;
+
+struct core {
+    emu_t *emu;
+    unsigned id;                                 /* 0 = core A, 1 = core B */
+    const char *name;
+
+    /* registers */
+    uint32_t r[16];                              /* r13 = current SP, r15 = PC of the next instruction */
+    uint32_t msp, psp;                           /* banked SPs (the inactive one is kept here) */
+    uint8_t fn, fz, fc, fv, fq;                  /* APSR flags, one byte each (packed only when read) */
+    uint32_t ipsr;                               /* 0 = thread mode */
+    uint8_t itstate;
+    bool it_written;                             /* the current instruction wrote ITSTATE (IT, exception return) */
+    bool tbit;
+    uint32_t primask, faultmask, basepri, control;
+
+    /* exception state */
+    uint8_t pri[EXC_COUNT];                      /* configured priority byte */
+    bool pending[EXC_COUNT], active[EXC_COUNT], enabled[EXC_COUNT];
+    bool irq_level[IRQ_LINES];
+    uint32_t vtor, aircr_prigroup, scr, ccr, shcsr, cfsr, hfsr, mmfar, bfar, actlr;
+    unsigned prio_bits;                          /* implemented priority bits (5 on the RKNanoD) */
+    bool event_reg;                              /* WFE / SEV */
+    bool arb;                                    /* exception state changed: re-arbitrate before the next instruction */
+
+    /* SysTick */
+    uint32_t syst_csr, syst_rvr, syst_cvr;
+    emu_time_t syst_base_time;                   /* time when the counter was syst_cvr */
+    event_t syst_event;
+
+    /* exclusive monitor (local only: the SoC has no global monitor) */
+    bool excl_valid;
+    uint32_t excl_addr;
+
+    /* bus */
+    bus_map_t *map;
+
+    /* timing: local time = time_base + (cycles - cycles_base) * 1e12 / hz */
+    uint64_t cycles, cycles_base;
+    emu_time_t time_base;
+    uint64_t hz;
+    uint64_t ps_per_cycle_fx;                    /* picoseconds per cycle, 32.32 fixed point */
+    uint64_t cycles_per_ps_fx;                   /* cycles per picosecond, 0.64 fixed point (hz < 1 THz) */
+
+    /* fetch fast path: the last RAM/ROM region an instruction came from */
+    const uint8_t *fetch_ptr;                    /* host pointer for address fetch_base */
+    uint32_t fetch_base, fetch_size;
+    uint8_t fetch_wait;                          /* wait cycles of that region */
+    struct dc_entry *fetch_dc;                   /* decoded entries for address fetch_base (or NULL) */
+    struct ram *fetch_ram;
+    /* data fast path: the last RAM region a load / store went to */
+    uint8_t *data_ptr;                           /* data fast path: two RAM regions, most recent first */
+    uint32_t data_base, data_size;
+    uint8_t data_wait;
+    bool data_writable;
+    struct ram *data_ram;                        /* for decoded-instruction invalidation on stores */
+    uint32_t data_ramoff;
+    uint8_t *data2_ptr;
+    uint32_t data2_base, data2_size;
+    uint8_t data2_wait;
+    bool data2_writable;
+    struct ram *data2_ram;
+    uint32_t data2_ramoff;
+    bool unalign_trp;                            /* CCR.UNALIGN_TRP: misaligned accesses take the slow path */
+    unsigned ntrace;                             /* --trace-pc: addresses that log the registers when reached */
+    uint32_t trace_pc[8];
+    unsigned trace_hits;
+    uint64_t run_target;                         /* cycle target of the current exec_run (busy-loop skipping) */
+    uint64_t loops_skipped;                      /* countdown-loop passes skipped */
+    uint32_t *prof_pc;                           /* --profile: PC samples every ~1000 cycles */
+    uint64_t prof_n, prof_cap;
+    unsigned nwatch;                             /* --watch: words whose changes are logged (no RAM fast path) */
+    uint32_t watch[4];
+    uint32_t stall;                              /* extra cycles accumulated by the current instruction */
+
+    core_state_t state;
+    bool bus_err;
+    bool bus_wait;                               /* DMA master: the peripheral did not take the item (no request) */                                /* set by a device during the current access */
+    uint32_t insn_pc;                            /* address of the instruction being executed */
+    uint32_t mv;                                 /* value returned by the slow load path */
+    uint64_t insn_count;
+    uint32_t last_fault_pc;
+};
+
+static inline uint32_t apsr_get(const core_t *c)
+{
+    return (uint32_t)c->fn << 31 | (uint32_t)c->fz << 30 | (uint32_t)c->fc << 29 | (uint32_t)c->fv << 28 |
+           (uint32_t)c->fq << 27;
+}
+
+static inline void apsr_set(core_t *c, uint32_t v)
+{
+    c->fn = v >> 31 & 1; c->fz = v >> 30 & 1; c->fc = v >> 29 & 1; c->fv = v >> 28 & 1; c->fq = v >> 27 & 1;
+}
+
+void cpu_init(core_t *c, emu_t *e, unsigned id, const char *name, bus_map_t *map);
+/* Power-on reset: registers, NVIC, SCB; SP/PC from the vector table at `vtor`. */
+void cpu_reset(core_t *c, uint32_t vtor);
+/* Run until local time reaches `until` (or the core sleeps / stops). */
+void cpu_run(core_t *c, emu_time_t until);
+/* At least one whole cycle lies between the core's local time and `until` (cpu_run would execute). */
+bool cpu_can_run(const core_t *c, emu_time_t until);
+/* One step of the run loop: take a preempting exception or execute one
+ * instruction. Returns the cycles used. */
+unsigned cpu_step(core_t *c);
+void cpu_set_hz(core_t *c, uint64_t hz);
+void cpu_set_irq(core_t *c, unsigned line, bool level);
+void cpu_set_pending(core_t *c, unsigned exc);
+void cpu_sev(core_t *c);
+/* Re-evaluate whether a sleeping core should wake. */
+void cpu_check_wake(core_t *c);
+
+/* System Control Space device (0xE000E000-0xE000EFFF), one per core. */
+device_t *scs_device(core_t *c);
+
+/* memory helpers used by devices that act on a core (e.g. loaders, debuggers) */
+bool cpu_read32(core_t *c, uint32_t addr, uint32_t *v);
+bool cpu_write32(core_t *c, uint32_t addr, uint32_t v);
+
+const char *cpu_state_name(core_state_t s);
+void cpu_dump(core_t *c, int level);
+
+#endif

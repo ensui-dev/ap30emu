@@ -1,0 +1,347 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * AP30 board wiring:
+ *  - POWERHOLD GPIO2_6: output high keeps the player on; driven low = power off.
+ *  - Backlight GPIO2_4: GPIO output (high = on) or PWM0 ch0 (duty = off time).
+ *  - Key ladder on SAR-ADC channel 1 (one key at a time; codes as measured on a
+ *    device by a third party: Right ~0, Up 120, Left 241, Down 365, Function 488,
+ *    Play 610, B 733, A 855; released >= 950).
+ *  - Power (= wheel push, PLAYON) GPIO2_5: input, high = pressed.
+ *  - Battery on SAR-ADC channel 0 through a 2:1 divider (mV = code * 5000 / 1024);
+ *    the stock firmware powers off at boot at <= 3299 mV without USB power.
+ *  - VBUS: GRF_SOC_USB_STATUS bit 0 (VBUS valid) and bit 1 (B-session valid).
+ *  - Charger "full": GPIO2_3, input, high = full.
+ *  - Volume wheel (ALPS encoder): phase A = GPIO2_0, B = GPIO2_9, external pull-ups.
+ *    The firmware counts every A edge; after it, A == B means "volume up" (0x400).
+ *    One emulated step = B set to the new A level, 0.5 ms later the A edge.
+ *  - Headphone detect: GPIO0_13 = 3.5 mm, 1 = plugged; GPIO2_8 stays 1 and the
+ *    4.4 mm plug reaches neither it nor the CS43198's HP_DETECT pin [measured,
+ *    MUNIX M5, M7a R3]: the 4.4 mm plug changes no input here. dac_hp_detect wires
+ *    a jack to the DAC pin anyway (experiments; default none, as measured).
+ *  - CS43198 supply: GPIO2_2 output high = on; otherwise the DAC NAKs and comes back
+ *    at its reset values. GPIO1_4, GPIO2_14 and GPIO2_1 do not affect its control
+ *    port [measured, MUNIX M7a R2].
+ *  - Output path, while playing [measured, MUNIX M7b R1, by ear]: GPIO1_4 = amp
+ *    enable (output high = on), GPIO2_1 = mute (1 = muted), GPIO0_12 = output source
+ *    (1 = away from the CS43198 path, as stock's USB DAC mode; reads 1 as an input,
+ *    pull-up [M7a]); GPIO2_14 has no audible effect. Both jacks carry the output at
+ *    once (no switching).
+ *  - microSD card detect: GPIO0_11, active low.
+ * (AP30 peripherals.md § 1.1, § 1.3, § Pins; display_input.md § Volume wheel;
+ *  audio.md § Headphone detect; storage.md § microSD.)
+ */
+#include <stdlib.h>
+#include "board.h"
+#include "../storage/sdcard.h"
+#include "cs43198.h"
+#include "rtc.h"
+#include "panel.h"
+#include "../soc/soc.h"
+
+#define POWERHOLD_BANK 2
+#define POWERHOLD_PIN  6
+#define BACKLIGHT_PIN  4
+#define POWER_KEY_PIN  5
+#define DAC_POWER_PIN  2                          /* GPIO2_2 */
+#define LCD_RESET_PIN  15                         /* GPIO2_15 (JTAG0 TCK while force_jtag = 1) */
+#define LCD_QUEUE      1024
+#define BL_MIN_PULSE_PS (5 * PS_PER_US)           /* shorter on-pulses do not light the LEDs (M4 R10) */
+
+struct board {
+    soc_t *soc;
+    bool keys[KEY_COUNT];
+    bool powered_off;
+    bool backlight_gpio;
+    FILE *gpio_trace;
+    panel_t *panel;
+    struct { emu_time_t t; uint8_t rs, byte; } q[LCD_QUEUE];
+    unsigned qhead, qcount;
+    bool pins_warned;
+    unsigned battery_mv;
+    bool vbus;
+    bool wheel_a, wheel_b;
+    int wheel_pending;                           /* queued steps, sign = direction */
+    bool wheel_phase;                            /* false: next is the B change, true: the A edge */
+    event_t wheel_ev;
+    bool hp[2], sd;
+    int dac_hp;                                  /* jack wired to the CS43198's HP_DETECT pin, -1 = none */
+    cs43198_t dac;
+    rtc_t rtc;
+    audio_sink_fn sink;
+    void *sink_ctx;
+    uint64_t frames, audible_frames;
+};
+
+static void wheel_tick(emu_t *e, void *arg);
+static void apply_inputs(board_t *b);
+
+static const uint16_t ladder_code[8] = { 0, 120, 241, 365, 488, 610, 733, 855 };
+static const char *key_names[KEY_COUNT] = { "right", "up", "left", "down", "function", "play", "b", "a", "power" };
+
+const char *board_key_name(ap30_key_t k) { return k < KEY_COUNT ? key_names[k] : "?"; }
+
+static void update_ladder(board_t *b)
+{
+    uint16_t code = 1023;
+    for (int k = KEY_RIGHT; k <= KEY_A; k++)     /* lowest voltage wins */
+        if (b->keys[k]) { code = ladder_code[k]; break; }
+    b->soc->saradc.level[1] = code;
+}
+
+board_t *board_new(soc_t *s)
+{
+    board_t *b = calloc(1, sizeof *b);
+    b->soc = s;
+    b->panel = panel_new(s->emu);
+    b->battery_mv = 3950;
+    event_init(&b->wheel_ev, wheel_tick, b);
+    cs43198_init(&b->dac, s);
+    b->dac_hp = -1;
+    rtc_init(&b->rtc, s, -1);
+    i2c_attach(s, 1, &b->dac.slave);             /* I2C1 route C: CS43198 at 0x66 */
+    i2c_attach(s, 0, &b->rtc.slave);             /* I2C0 route A: RTC at 0xA2 */
+    return b;
+}
+
+void board_free(board_t *b)
+{
+    if (!b) return;
+    panel_free(b->panel);
+    free(b);
+}
+
+/* ---- LCD bus ------------------------------------------------------------------------- */
+static bool lcd_pins_muxed(board_t *b)
+{
+    const uint32_t *g = b->soc->grf.reg;
+    /* GPIO0_B7 (CSN), C0..C7 (D0..D7), D0/D1 (WRN, RS) in function 1 */
+    return ((g[0x04 / 4] >> 14) & 3) == 1 && (g[0x08 / 4] & 0xFFFF) == 0x5555 && (g[0x0C / 4] & 0xF) == 0x5;
+}
+
+void board_lcd_flush(board_t *b, emu_time_t t)
+{
+    while (b->qcount && b->q[b->qhead].t <= t) {
+        panel_bus(b->panel, b->q[b->qhead].rs, b->q[b->qhead].byte, b->q[b->qhead].t);
+        b->qhead = (b->qhead + 1) % LCD_QUEUE;
+        b->qcount--;
+    }
+}
+
+void board_lcd_bus(board_t *b, bool rs, uint8_t byte, emu_time_t t)
+{
+    if (!lcd_pins_muxed(b)) {
+        if (!b->pins_warned)
+            emu_hwwarn(b->soc->emu, "lcd-pins-not-muxed", "VOP output while its pins are not in the LCD function: "
+                       "nothing reaches the panel");
+        b->pins_warned = true;
+        return;
+    }
+    if (b->qcount == LCD_QUEUE)
+        board_lcd_flush(b, b->q[b->qhead].t);
+    unsigned i = (b->qhead + b->qcount) % LCD_QUEUE;
+    b->q[i].t = t; b->q[i].rs = rs; b->q[i].byte = byte;
+    b->qcount++;
+}
+
+void board_lcd_drop_after(board_t *b, emu_time_t t)
+{
+    board_lcd_flush(b, t);
+    b->qcount = 0;
+}
+
+void board_render(board_t *b, emu_time_t t, uint32_t *rgb)
+{
+    board_lcd_flush(b, t);
+    panel_render(b->panel, t, rgb);
+}
+
+void board_set_panel_scan(board_t *b, bool on) { panel_set_scan_model(b->panel, on); }
+emu_time_t board_next_pass_end(board_t *b, emu_time_t t)
+{
+    board_lcd_flush(b, t);
+    return panel_next_pass_end(b->panel, t);
+}
+
+void board_reset(board_t *b)
+{
+    b->powered_off = false;
+    b->backlight_gpio = false;
+    b->qcount = 0;
+    b->pins_warned = false;
+    for (int i = 0; i < 8; i++) b->soc->saradc.level[i] = 0;
+    b->soc->saradc.level[1] = 1023;
+    board_set_battery_mv(b, b->battery_mv);
+    board_set_vbus(b, b->vbus);
+    gpio_set_input(b->soc, 2, 3, false);          /* charger not reporting "full" */
+    gpio_set_input(b->soc, 0, 12, true);          /* output source switch: pull-up (M7a) */
+    b->wheel_pending = 0;
+    b->wheel_phase = false;
+    event_cancel(b->soc->emu, &b->wheel_ev);
+    apply_inputs(b);
+    update_ladder(b);
+    gpio_set_input(b->soc, POWERHOLD_BANK, POWER_KEY_PIN, b->keys[KEY_POWER]);
+    /* the loader drives POWERHOLD high (platform.md § Boot handoff) */
+    gpio_t *g = &b->soc->gpio[POWERHOLD_BANK];
+    g->dr |= 1u << POWERHOLD_PIN;
+    g->ddr |= 1u << POWERHOLD_PIN;
+    cs43198_power(&b->dac, g->dr & g->ddr & (1u << DAC_POWER_PIN));   /* unpowered at boot (M7a) */
+}
+
+void board_gpio_changed(board_t *b, unsigned bank, uint32_t changed, uint32_t levels, uint32_t ddr, emu_time_t t)
+{
+    if (b->gpio_trace)
+        for (unsigned i = 0; i < 32; i++)
+            if (changed & (1u << i))
+                fprintf(b->gpio_trace, "%.9f %u_%u %s\n", (double)t / (double)PS_PER_S, bank, i,
+                        !(ddr & (1u << i)) ? "in" : (levels & (1u << i)) ? "1" : "0");
+    if (bank == POWERHOLD_BANK && (changed & (1u << POWERHOLD_PIN))) {
+        bool out = ddr & (1u << POWERHOLD_PIN), lv = levels & (1u << POWERHOLD_PIN);
+        if (out && !lv && !b->powered_off) {
+            b->powered_off = true;
+            emu_log(b->soc->emu, LOG_INFO, "board: POWERHOLD driven low: the player powers off");
+        }
+    }
+    if (bank == 2 && (changed & (1u << DAC_POWER_PIN)))
+        cs43198_power(&b->dac, ddr & levels & (1u << DAC_POWER_PIN));
+    if (bank == POWERHOLD_BANK && (changed & (1u << BACKLIGHT_PIN)))
+        b->backlight_gpio = (ddr & levels) & (1u << BACKLIGHT_PIN);
+    if (bank == 2 && (changed & (1u << LCD_RESET_PIN)) && (ddr & (1u << LCD_RESET_PIN))) {
+        if (b->soc->grf.reg[0xC4 / 4] & 1) {
+            emu_hwwarn(b->soc->emu, "lcd-reset-under-jtag", "GPIO2_15 (LCD reset) driven while force_jtag = 1: "
+                       "JTAG owns the pin, the panel does not see it");
+        } else {
+            board_lcd_flush(b, t);
+            panel_reset_pin(b->panel, levels & (1u << LCD_RESET_PIN), t);
+        }
+    }
+}
+
+void board_key(board_t *b, ap30_key_t k, bool pressed)
+{
+    if (k >= KEY_COUNT) return;
+    b->keys[k] = pressed;
+    if (k == KEY_POWER)
+        gpio_set_input(b->soc, POWERHOLD_BANK, POWER_KEY_PIN, pressed);
+    else
+        update_ladder(b);
+}
+
+unsigned board_backlight(const board_t *b)
+{
+    uint32_t mux = (b->soc->grf.reg[0x00 / 4] >> 8) & 3;     /* GPIO2_A4: 0 GPIO, 1 PWM0 ch0 */
+    if (mux != 1)
+        return b->backlight_gpio ? 1000 : 0;
+    unsigned high;
+    emu_time_t pulse;
+    if (!pwm_output(b->soc, 0, 0, &high, &pulse))
+        return high ? 1000 : 0;
+    if (high < 1000 && pulse < BL_MIN_PULSE_PS)
+        return 0;
+    return high;
+}
+bool board_powered_off(const board_t *b) { return b->powered_off && !b->vbus; }
+bool board_vbus(const board_t *b) { return b->vbus; }
+bool board_headphone(const board_t *b, unsigned jack) { return jack < 2 && b->hp[jack]; }
+bool board_sd(const board_t *b) { return b->sd; }
+
+static void apply_inputs(board_t *b)
+{
+    gpio_set_input(b->soc, 2, 0, b->wheel_a);
+    gpio_set_input(b->soc, 2, 9, b->wheel_b);
+    gpio_set_input(b->soc, 0, 13, b->hp[0]);
+    gpio_set_input(b->soc, 2, 8, true);
+    cs43198_hp_pin(&b->dac, b->dac_hp < 0 || !b->hp[b->dac_hp]);   /* plug in = tip pulls the pin low (DS 4.4.1) */
+    gpio_set_input(b->soc, 0, 11, !b->sd);
+    bool present = b->sd && b->soc->card[0];
+    if (present && !b->soc->card_present[0])
+        sdcard_power_cycle(b->soc->card[0]);     /* a newly inserted card starts in idle */
+    b->soc->card_present[0] = present;
+}
+
+static void wheel_tick(emu_t *e, void *arg)
+{
+    board_t *b = arg;
+    if (!b->wheel_pending) return;
+    bool up = b->wheel_pending > 0;
+    bool new_a = !b->wheel_a;
+    if (!b->wheel_phase) {
+        b->wheel_b = up ? new_a : !new_a;       /* B first: A == B after the edge means up */
+        b->wheel_phase = true;
+    } else {
+        b->wheel_a = new_a;
+        b->wheel_phase = false;
+        b->wheel_pending += up ? -1 : 1;
+    }
+    apply_inputs(b);
+    if (b->wheel_pending)
+        event_schedule(e, &b->wheel_ev, b->wheel_ev.when + PS_PER_MS / 2);
+}
+
+void board_wheel(board_t *b, int steps)
+{
+    if ((b->wheel_pending > 0 && steps < 0) || (b->wheel_pending < 0 && steps > 0))
+        b->wheel_pending = 0;                    /* direction change: drop the backlog */
+    b->wheel_pending += steps;
+    if (b->wheel_pending && !event_queued(&b->wheel_ev))
+        event_schedule(b->soc->emu, &b->wheel_ev, emu_now(b->soc->emu) + PS_PER_MS / 2);
+}
+
+void board_set_dac_hp_detect(board_t *b, int jack)
+{
+    b->dac_hp = jack >= 0 && jack < 2 ? jack : -1;
+    apply_inputs(b);
+}
+
+void board_set_headphone(board_t *b, unsigned jack, bool plugged)
+{
+    if (jack > 1) return;
+    b->hp[jack] = plugged;
+    apply_inputs(b);
+}
+
+/* ---- audio: I2S1 -> CS43198 -> (amplifier) -> sink ---------------------------------------------- */
+void board_set_audio_sink(board_t *b, audio_sink_fn fn, void *ctx) { b->sink = fn; b->sink_ctx = ctx; }
+
+void board_audio_frame(board_t *b, double fs, int32_t l, int32_t r)
+{
+    float ol = 0, orr = 0;
+    bool is_out;
+    bool muted = gpio_output_level(b->soc, 2, 1, &is_out) && is_out;   /* GPIO2_1: 1 = muted (AP30 audio.md) */
+    bool amp = gpio_output_level(b->soc, 1, 4, &is_out) && is_out;     /* GPIO1_4: amp enable (M7b) */
+    muted |= !amp || gpio_output_level(b->soc, 0, 12, 0);              /* GPIO0_12: 1 = source away (M7b) */
+    bool on = cs43198_output(&b->dac, fs, l, r, &ol, &orr) && !muted;
+    b->frames++;
+    if (on && (ol != 0 || orr != 0)) b->audible_frames++;
+    if (!on) ol = orr = 0;
+    if (b->sink) b->sink(b->sink_ctx, fs, ol, orr);
+}
+
+uint64_t board_audio_frames(const board_t *b, uint64_t *audible)
+{
+    if (audible) *audible = b->audible_frames;
+    return b->frames;
+}
+
+void board_set_rtc(board_t *b, long long secs) { rtc_init(&b->rtc, b->soc, secs); }
+
+void board_set_sd(board_t *b, bool inserted)
+{
+    b->sd = inserted;
+    apply_inputs(b);
+}
+
+void board_set_battery_mv(board_t *b, unsigned mv)
+{
+    b->battery_mv = mv;
+    unsigned code = mv * 1024 / 5000;
+    b->soc->saradc.level[0] = (uint16_t)(code > 1023 ? 1023 : code);
+}
+
+void board_set_vbus(board_t *b, bool on)
+{
+    b->vbus = on;
+    uint32_t *st = &b->soc->grf.reg[0xE8 / 4];
+    *st = on ? (*st | 3u) : (*st & ~3u);
+}
+void board_set_gpio_trace(board_t *b, FILE *f) { b->gpio_trace = f; }

@@ -1,0 +1,107 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) the ap30emu contributors -->
+# ap30emu
+
+An emulator for the Hidizs AP30 (Rockchip RKNanoD: two Cortex-M3 cores, 296×240 panel on an
+i8080 bus, SD/MMC storage, I2S DAC). It runs RKnanoFW images: MUNIX test images and, from
+the user's own copy, the official firmware. A graphical window renders the display (with an
+optional overlay of the glass's rounded-corner cut-off) and maps host keys to the AP30's
+inputs; a headless mode runs scripted, for automated checks.
+
+Documentation: **https://ap30emu.ensui.dev** (source: [ensui-dev/ap30emu-docs](https://github.com/ensui-dev/ap30emu-docs)).
+Related: [MUNIX](https://github.com/ensui-dev/munix), the free firmware whose test images this emulator runs, and
+the public AP30 documentation [hidizs-ap30-docs](https://ap30.ensui.dev).
+
+Status: **in development**, steps a-h of [docs/architecture.md](docs/architecture.md) § 10 done.
+* Modelled: both Cortex-M3 cores (interpreter and an x86-64 JIT), exception model and NVIC, the boot loader's
+  hand-off, CRU / GRF / PMU, TIMER, WDT, GPIO, UART (to the log), SAR-ADC, PWM, the VOP and the panel controller
+  (with the device's tearing), DMAC1 / DMAC2, PLL and clock changes, core B with PD_HIGH and the mailbox, core B's
+  IMDCT36 / SYNTH / HIFIACC (FLAC, ALAC) accelerators, the SD/MMC hosts with the internal SD-NAND and a microSD card
+  built from a host folder, I2C with the RTC and the CS43198 DAC, the ACODEC PLL, I2S1 out (to a WAV file or the
+  window's sound) and I2S0 in, inputs, an SDL3 window.
+* MUNIX test images T0, M2, M3, M4, M4D, M4N, M6B, M7A, M7B and M7C pass their checks (`make check`), several
+  against values measured on a device (M4's frame times within 0.1 %, the panel's tear drift within 10 %, M7B's
+  176.4 kHz running 0.68 % fast as on the device).
+* Official firmware, from your own copy: V1.8.3, V1.7.8, the factory 5.0.0 and the July 0.0.0 build boot to their
+  UI, keep their settings (`--persist`) and play WAV, FLAC, ALAC, MP3, AAC and Ogg Vorbis from microSD; FLAC and
+  ALAC decode bit-exact, V1.8.3's gapless FLAC joins sample for sample (`make check-official`).
+* Not yet: HIFIACC's APE filters (high-compression APE files), USB, Bluetooth. Window audio can stutter in heavy
+  phases on a slow host; headless output, including `--wav`, is exact regardless of speed.
+
+Not affiliated with Hidizs or Rockchip. No firmware is included: official images are your own copy.
+
+## Build and run
+```
+make                         # build/ap30emu (C11, no dependencies yet)
+make test                    # CPU program tests (needs arm-none-eabi binutils) and tool tests
+make check MUNIX=../munix    # run the built MUNIX test images headless and check their results
+build/ap30emu IMAGE.IMG                        # window (SDL3), real time
+build/ap30emu HIFIYF18.IMG --persist ~/.local/share/ap30emu   # official firmware; keep its writes between runs
+build/ap30emu IMAGE.IMG --headless --until 30s [--dump-frame 4s:out.png] [--gpio-trace FILE] [--strict]
+python3 -I tools/blinktrace.py FILE    # decode a MUNIX blink code from a GPIO trace
+```
+
+## Inputs
+Default keys: arrows = D-pad, X = A, Z = B, Tab = Function (left pill), Space = Play (right pill), P or W = Power
+(wheel push), PageUp / PageDown or the mouse wheel = volume wheel; F5 USB power, F6 / F7 3.5 mm / 4.4 mm plug,
+F8 microSD; F1 help, F2 glass mask (rounded corners, radius 60 px), F3 outline lines (measured edge and the 62 px
+layout circle), F9 pause, F12 screenshot, Esc quit.
+
+Bindings and start-up settings come from `ap30emu.toml` in the current directory, else
+`~/.config/ap30emu/config.toml`, else `--config FILE`; `ap30emu --print-config > ap30emu.toml` writes the defaults
+to edit (`[keys]` action = ["SDL key name", ...], `[window]`, `[board]`). Command-line options override the file.
+
+Headless runs take a timed input script (`--input FILE`), one command per line, times from the start of the run:
+```
+1.5s press a          # keys: right up left down function play b a power
+1.9s release a
+2s   tap play 300ms   # press + release (default 100 ms)
+3s   wheel +5         # volume wheel steps, + = the firmware's "volume up"
+4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off
+9s   dump out.png     # panel picture
+10s  quit
+```
+
+Model notes: wheel steps are one phase-A edge each (steps per detent are not known yet); the 3.5 mm plug sets
+GPIO0_13 to 1 and the 4.4 mm plug changes no input (as measured on a device; how the AP30 detects it is open); the peripheral bit-band alias
+is modelled as wired, which is not yet tested on the device.
+
+Hardware warnings: whatever corrupts or hangs on the real device (VOP reconfigured with words queued, a command
+in a split mode, a read right after a command followed by more stores, PD_HIGH off while core B runs, ...) is
+reported as `HARDWARE:` in the log and listed at exit; `--strict` makes the first one fatal.
+Developer-only: `tests/diff_unicorn.py` compares random instructions, and with `--seq K` whole sequences run
+through the production run loop, against Unicorn (install it in a local `.venv`, see the script);
+`tests/bench.py` measures interpreter speed (MIPS), `tests/bench_ir.py` its cost in host instructions per emulated
+instruction (valgrind; deterministic); `tools/icount.c` counts the host instructions of any run with the CPU's
+counter (Linux; deterministic, native speed). See [docs/architecture.md](docs/architecture.md).
+
+## Audio
+`--wav FILE` records the DAC output (32-bit float stereo at the I2S rate; a rate change starts `FILE-2.wav`, ...);
+the window plays it through SDL3 (`--no-audio` to turn it off). The DAC model applies its digital volume, the
+full-scale setting and the mute line (GPIO2_1); filters, Class H and the amplifier are not modelled. The RTC
+starts at the host's local time (`--rtc "2026-11-25 12:00:00"` to set it).
+
+To play music with the official firmware: `--sd-dir ~/Music/some-album` (a FAT32 card holding a copy of the
+folder tree, long names kept; nothing is copied into memory), then Files -> SD Card (confirm "Update Library?"
+with a long press of A), select a file, long-press A. `--export-sd FILE` / `--export-emmc FILE` write the card or
+the internal flash as the firmware left them, as sparse raw images.
+
+## Storage
+The internal flash (SD-NAND, 983 040 sectors) is built from the image unless `--emmc DUMP` gives a raw dump: IDB
+tag sectors, the image in both firmware slots, an empty settings partition (the firmware starts from factory
+defaults and formats the user volume on its first boot), and an MBR + FAT32 user volume. The microSD card is
+`--sd IMAGE` or a blank 1 GiB FAT32 card (with `--microsd` / F8). Writes land in a copy-on-write overlay; backing
+files are opened read-only. `--persist DIR` saves the overlays as `DIR/internal.cow` and `DIR/microsd-<card>.cow` (one per card) and
+loads them next time; an overlay saved for a different base (other image, dump or emulator layout) is refused.
+A write to the boot area (physical sectors below 0x2000) raises a hardware warning: on the device it would
+destroy the loader and the recovery path.
+
+Debugging: `--profile FILE` samples where each core spends its (emulated) time; `--trace-pc ADDR[,ADDR]` logs registers, flags and ITSTATE whenever a core reaches an address;
+`--watch ADDR[,ADDR]` logs every CPU or DMA store that changes a word (both slow the emulator down).
+
+## Rules
+* Licence: MIT (COPYING), compatible with GPL-2.0-only.
+* Clean room: the emulator is written from the RKNanoD TRM, component data sheets and the
+  AP30 hardware specifications; no vendor code, SDK files or firmware-derived data.
+* No firmware, flash dumps or disk images in the repository. Official images are runtime
+  input from the user's own copy; backing files are never written (copy-on-write overlays).

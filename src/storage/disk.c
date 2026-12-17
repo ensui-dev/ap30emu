@@ -1,0 +1,285 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "disk.h"
+
+#define CHUNK_SECT   128u                        /* 64 KiB */
+#define CHUNK_BYTES  (CHUNK_SECT * SECTOR)
+#define LEAF         1024u                       /* chunks per leaf table (64 MiB) */
+
+typedef struct layer {
+    uint8_t ***leaf;                             /* leaf[i][j] = chunk i*LEAF+j or NULL */
+    uint64_t nleaf, nchunks;
+} layer_t;
+
+typedef struct extent {
+    uint64_t start, n, file_off;
+    int fd;
+    char path[256];
+} extent_t;
+
+struct disk {
+    char name[32];
+    uint64_t nsect;
+    layer_t overlay, synth;
+    extent_t *ext;
+    unsigned next, ext_cap;
+};
+
+static void layer_init(layer_t *l, uint64_t nsect)
+{
+    uint64_t chunks = (nsect + CHUNK_SECT - 1) / CHUNK_SECT;
+    l->nleaf = (chunks + LEAF - 1) / LEAF;
+    l->leaf = calloc(l->nleaf ? l->nleaf : 1, sizeof *l->leaf);
+    l->nchunks = 0;
+}
+
+static void layer_free(layer_t *l)
+{
+    for (uint64_t i = 0; i < l->nleaf; i++) {
+        if (!l->leaf[i]) continue;
+        for (unsigned j = 0; j < LEAF; j++) free(l->leaf[i][j]);
+        free(l->leaf[i]);
+    }
+    free(l->leaf);
+}
+
+static uint8_t *layer_chunk(const layer_t *l, uint64_t chunk)
+{
+    uint8_t **lf = l->leaf[chunk / LEAF];
+    return lf ? lf[chunk % LEAF] : 0;
+}
+
+static uint8_t **layer_slot(layer_t *l, uint64_t chunk)
+{
+    uint8_t ***lf = &l->leaf[chunk / LEAF];
+    if (!*lf) *lf = calloc(LEAF, sizeof **lf);
+    return &(*lf)[chunk % LEAF];
+}
+
+disk_t *disk_new(const char *name, uint64_t nsect)
+{
+    disk_t *d = calloc(1, sizeof *d);
+    snprintf(d->name, sizeof d->name, "%s", name);
+    d->nsect = nsect;
+    layer_init(&d->overlay, nsect);
+    layer_init(&d->synth, nsect);
+    return d;
+}
+
+void disk_free(disk_t *d)
+{
+    if (!d) return;
+    layer_free(&d->overlay);
+    layer_free(&d->synth);
+    for (unsigned i = 0; i < d->next; i++) close(d->ext[i].fd);
+    free(d->ext);
+    free(d);
+}
+
+uint64_t disk_sectors(const disk_t *d) { return d->nsect; }
+const char *disk_name(const disk_t *d) { return d->name; }
+
+int disk_add_file(disk_t *d, uint64_t start, const char *path, uint64_t file_off, uint64_t nsect, char *err, int errlen)
+{
+    if (d->next == d->ext_cap) {
+        d->ext_cap = d->ext_cap ? 2 * d->ext_cap : 8;
+        d->ext = realloc(d->ext, d->ext_cap * sizeof *d->ext);
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { snprintf(err, (size_t)errlen, "%s: %s", path, strerror(errno)); return -1; }
+    struct stat st;
+    fstat(fd, &st);
+    uint64_t avail = (uint64_t)st.st_size > file_off ? ((uint64_t)st.st_size - file_off + SECTOR - 1) / SECTOR : 0;
+    if (nsect == 0 || nsect > avail) nsect = avail;
+    if (start + nsect > d->nsect) nsect = start < d->nsect ? d->nsect - start : 0;
+    extent_t *e = &d->ext[d->next++];
+    e->start = start; e->n = nsect; e->file_off = file_off; e->fd = fd;
+    snprintf(e->path, sizeof e->path, "%s", path);
+    return 0;
+}
+
+/* synth chunks carry a 128-bit mask after the data: which sectors were generated (the others fall through
+ * to the file extents, which may be added later) */
+#define SYNTH_BYTES (CHUNK_BYTES + CHUNK_SECT / 8)
+static bool synth_has(const uint8_t *c, unsigned s) { return (c[CHUNK_BYTES + s / 8] >> (s % 8)) & 1; }
+
+/* one sector from the layers below the overlay */
+static void base_read(disk_t *d, uint64_t lba, uint8_t *buf)
+{
+    uint8_t *c = layer_chunk(&d->synth, lba / CHUNK_SECT);
+    if (c && synth_has(c, (unsigned)(lba % CHUNK_SECT))) { memcpy(buf, c + (lba % CHUNK_SECT) * SECTOR, SECTOR); return; }
+    for (int i = (int)d->next - 1; i >= 0; i--) {
+        extent_t *e = &d->ext[i];
+        if (lba < e->start || lba >= e->start + e->n) continue;
+        ssize_t r = pread(e->fd, buf, SECTOR, (off_t)(e->file_off + (lba - e->start) * SECTOR));
+        if (r < (ssize_t)SECTOR) memset(buf + (r > 0 ? r : 0), 0, SECTOR - (size_t)(r > 0 ? r : 0));
+        return;
+    }
+    memset(buf, 0, SECTOR);
+}
+
+static void fill_chunk(disk_t *d, uint8_t *c, uint64_t chunk, bool from_base)
+{
+    for (unsigned s = 0; s < CHUNK_SECT; s++) {
+        uint64_t lba = chunk * CHUNK_SECT + s;
+        if (lba >= d->nsect) { memset(c + s * SECTOR, 0, SECTOR); continue; }
+        if (from_base) base_read(d, lba, c + s * SECTOR);
+        else memset(c + s * SECTOR, 0, SECTOR);
+    }
+}
+
+void disk_synth_write(disk_t *d, uint64_t lba, const void *buf, unsigned n)
+{
+    const uint8_t *p = buf;
+    for (unsigned i = 0; i < n && lba + i < d->nsect; i++) {
+        uint64_t s = lba + i;
+        uint8_t **slot = layer_slot(&d->synth, s / CHUNK_SECT);
+        if (!*slot) {
+            *slot = calloc(1, SYNTH_BYTES);
+            d->synth.nchunks++;
+        }
+        unsigned k = (unsigned)(s % CHUNK_SECT);
+        memcpy(*slot + k * SECTOR, p + (size_t)i * SECTOR, SECTOR);
+        (*slot)[CHUNK_BYTES + k / 8] |= (uint8_t)(1u << (k % 8));
+    }
+}
+
+void disk_read(disk_t *d, uint64_t lba, void *buf, unsigned n)
+{
+    uint8_t *p = buf;
+    for (unsigned i = 0; i < n; i++, p += SECTOR) {
+        uint64_t s = lba + i;
+        if (s >= d->nsect) { memset(p, 0, SECTOR); continue; }
+        uint8_t *c = layer_chunk(&d->overlay, s / CHUNK_SECT);
+        if (c) memcpy(p, c + (s % CHUNK_SECT) * SECTOR, SECTOR);
+        else base_read(d, s, p);
+    }
+}
+
+void disk_write(disk_t *d, uint64_t lba, const void *buf, unsigned n)
+{
+    const uint8_t *p = buf;
+    for (unsigned i = 0; i < n; i++, p += SECTOR) {
+        uint64_t s = lba + i;
+        if (s >= d->nsect) continue;
+        uint8_t **slot = layer_slot(&d->overlay, s / CHUNK_SECT);
+        if (!*slot) {
+            *slot = malloc(CHUNK_BYTES);
+            fill_chunk(d, *slot, s / CHUNK_SECT, true);
+            d->overlay.nchunks++;
+        }
+        memcpy(*slot + (s % CHUNK_SECT) * SECTOR, p, SECTOR);
+    }
+}
+
+uint64_t disk_overlay_bytes(const disk_t *d) { return d->overlay.nchunks * (uint64_t)CHUNK_BYTES; }
+
+int disk_export(disk_t *d, const char *path, char *err, int errlen)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) { snprintf(err, (size_t)errlen, "%s: %s", path, strerror(errno)); return -1; }
+    uint8_t sec[SECTOR];
+    for (uint64_t lba = 0; lba < d->nsect; lba++) {
+        disk_read(d, lba, sec, 1);
+        bool zero = true;
+        for (unsigned i = 0; i < SECTOR && zero; i++) zero = !sec[i];
+        if (!zero && pwrite(fd, sec, SECTOR, (off_t)(lba * SECTOR)) != (ssize_t)SECTOR) {
+            snprintf(err, (size_t)errlen, "%s: write failed", path);
+            close(fd);
+            return -1;
+        }
+    }
+    if (ftruncate(fd, (off_t)(d->nsect * SECTOR))) { snprintf(err, (size_t)errlen, "%s: truncate failed", path); close(fd); return -1; }
+    close(fd);
+    return 0;
+}
+
+/* FNV-1a over the size, the extents' paths/sizes and the synthesized chunks */
+static uint64_t fnv(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
+uint64_t disk_base_id(disk_t *d)
+{
+    uint64_t h = fnv(0xcbf29ce484222325ull, &d->nsect, sizeof d->nsect);
+    for (unsigned i = 0; i < d->next; i++) {
+        struct stat st;
+        fstat(d->ext[i].fd, &st);
+        uint64_t v[3] = { d->ext[i].start, d->ext[i].n, (uint64_t)st.st_size };
+        h = fnv(h, v, sizeof v);
+        uint8_t first[SECTOR];
+        ssize_t r = pread(d->ext[i].fd, first, SECTOR, (off_t)d->ext[i].file_off);
+        if (r > 0) h = fnv(h, first, (size_t)r);
+    }
+    for (uint64_t c = 0; c < d->synth.nleaf * LEAF; c++) {
+        uint8_t *k = layer_chunk(&d->synth, c);
+        if (k) { h = fnv(h, &c, sizeof c); h = fnv(h, k, SYNTH_BYTES); }
+    }
+    return h;
+}
+
+#define COW_MAGIC "AP30COW1"
+
+int disk_load_overlay(disk_t *d, const char *path, char *err, int errlen)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char magic[8];
+    uint64_t hdr[3];
+    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, COW_MAGIC, 8) || fread(hdr, sizeof hdr, 1, f) != 1) {
+        snprintf(err, (size_t)errlen, "%s: not an ap30emu overlay file", path);
+        fclose(f);
+        return -1;
+    }
+    if (hdr[0] != d->nsect || hdr[1] != disk_base_id(d)) {
+        snprintf(err, (size_t)errlen, "%s: saved for a different %s (other image, dump or size); move it away to start fresh",
+                 path, d->name);
+        fclose(f);
+        return -1;
+    }
+    for (uint64_t i = 0; i < hdr[2]; i++) {
+        uint64_t chunk;
+        uint8_t *c = malloc(CHUNK_BYTES);
+        if (fread(&chunk, sizeof chunk, 1, f) != 1 || fread(c, CHUNK_BYTES, 1, f) != 1 ||
+            chunk >= d->overlay.nleaf * LEAF) {
+            free(c);
+            snprintf(err, (size_t)errlen, "%s: truncated or damaged", path);
+            fclose(f);
+            return -1;
+        }
+        uint8_t **slot = layer_slot(&d->overlay, chunk);
+        if (*slot) free(*slot); else d->overlay.nchunks++;
+        *slot = c;
+    }
+    fclose(f);
+    return 1;
+}
+
+int disk_save_overlay(disk_t *d, const char *path, char *err, int errlen)
+{
+    char tmp[600];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { snprintf(err, (size_t)errlen, "%s: %s", tmp, strerror(errno)); return -1; }
+    uint64_t hdr[3] = { d->nsect, disk_base_id(d), d->overlay.nchunks };
+    fwrite(COW_MAGIC, 1, 8, f);
+    fwrite(hdr, sizeof hdr, 1, f);
+    for (uint64_t c = 0; c < d->overlay.nleaf * LEAF; c++) {
+        uint8_t *k = layer_chunk(&d->overlay, c);
+        if (!k) continue;
+        fwrite(&c, sizeof c, 1, f);
+        fwrite(k, CHUNK_BYTES, 1, f);
+    }
+    if (fclose(f)) { snprintf(err, (size_t)errlen, "%s: write failed", tmp); return -1; }
+    if (rename(tmp, path)) { snprintf(err, (size_t)errlen, "%s: %s", path, strerror(errno)); return -1; }
+    return 0;
+}

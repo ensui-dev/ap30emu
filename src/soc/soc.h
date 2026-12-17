@@ -1,0 +1,216 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * RKNanoD SoC: memories, per-core address maps and the peripheral models.
+ * Register layouts: RKNanoD TRM V1.0 and the AP30 hardware specifications.
+ */
+#ifndef AP30EMU_SOC_H
+#define AP30EMU_SOC_H
+
+#include "../emu_int.h"
+
+/* ---- CRU ------------------------------------------------------------------------- */
+typedef struct cru {
+    uint32_t apll_con[3], mode_con, clksel[13], fracdiv[2], gate[10], softrst[4], stclk[2], glb_cnt_th;
+    emu_time_t lock_at;                          /* PLL lock bit rises at this time */
+    uint64_t pll_hz, sys_hz, coreb_hz, pclk_hz;
+} cru_t;
+
+/* ---- GRF / PMU ---------------------------------------------------------------------- */
+typedef struct grf {
+    uint32_t reg[0x40];                          /* 0x00..0xFC */
+} grf_t;
+
+typedef struct pmu {
+    uint32_t reg[0x14];                          /* 0x00..0x4C */
+    event_t pd_event;
+} pmu_t;
+
+/* ---- TIMER ---------------------------------------------------------------------------- */
+typedef struct timer_ch {
+    uint64_t load;
+    uint32_t ctrl, status;
+    emu_time_t start;                            /* time the counter was (re)loaded */
+    event_t ev;
+    unsigned irq;
+    struct soc *soc;
+} timer_ch_t;
+
+/* ---- WDT ---------------------------------------------------------------------------------- */
+typedef struct wdt {
+    uint32_t cr, torr, stat;
+    unsigned torr_active;
+    emu_time_t start;                            /* last restart */
+    bool irq_raised;
+    event_t ev;
+    struct soc *soc;
+} wdt_t;
+
+/* ---- GPIO ------------------------------------------------------------------------------------ */
+typedef struct gpio {
+    unsigned bank;
+    uint32_t dr, ddr, inten, intmask, inttype, intpol, rawint, debounce, ls_sync;
+    uint32_t input;                              /* levels driven from outside (board) */
+    uint32_t last_ext;
+    unsigned irq;
+    struct soc *soc;
+} gpio_t;
+
+/* ---- UART -------------------------------------------------------------------------------------- */
+typedef struct uart {
+    unsigned n;
+    uint32_t lcr, ier, mcr, dll, dlh, scr, fcr;
+    char line[256];
+    unsigned len;
+    struct soc *soc;
+} uart_t;
+
+/* ---- SAR-ADC ------------------------------------------------------------------------------------ */
+typedef struct saradc {
+    uint32_t ctrl, data;
+    emu_time_t done_at;
+    uint16_t level[8];                           /* 10-bit codes per channel, driven by the board */
+    event_t ev;
+    struct soc *soc;
+} saradc_t;
+
+/* ---- PWM --------------------------------------------------------------------------------------------- */
+typedef struct pwm {
+    uint32_t period[4], duty[4], ctrl[4];
+    struct soc *soc;
+} pwm_t;
+
+/* ---- ACODEC (PLL only) --------------------------------------------------------------------------- */
+typedef struct acodec {
+    uint32_t reg[0x400];                         /* first 4 KiB */
+    bool running, warned_vco;
+    double vco_hz, out_hz;
+    emu_time_t lock_at;
+} acodec_t;
+
+/* ---- generic register file for blocks not modelled yet ------------------------------------------------- */
+typedef struct stub {
+    const char *name;
+    uint32_t reg[0x400];                         /* first 4 KiB of the block */
+    bool warned;
+    struct soc *soc;
+} stub_t;
+
+/* a device on an I2C bus (7-bit address); callbacks return ACK */
+typedef struct i2c_slave {
+    uint8_t addr7;
+    void *ctx;
+    bool (*start)(void *ctx, bool read);         /* addressed after a (repeated) START */
+    bool (*write)(void *ctx, uint8_t byte);
+    uint8_t (*read)(void *ctx);
+    void (*stop)(void *ctx);
+} i2c_slave_t;
+
+typedef struct board board_t;
+struct sdcard;
+
+typedef struct soc {
+    emu_t *emu;
+    ram_t *rom, *sysram0, *sysram1, *pmusram, *highram0, *highram1;
+
+    cru_t cru;
+    grf_t grf;
+    pmu_t pmu;
+    timer_ch_t timer[2];
+    wdt_t wdt;
+    gpio_t gpio[3];
+    uart_t uart[6];
+    saradc_t saradc;
+    acodec_t acodec;
+    pwm_t pwm[2];
+    stub_t stubs[24];
+    unsigned nstubs;
+
+    device_t devs[48];
+    unsigned ndevs;
+
+    board_t *board;
+    struct sdcard *card[2];                      /* 0 = microSD on SDMMC, 1 = internal SD-NAND on EMMC */
+    bool card_present[2];
+    bool noted_coreb_cycle;
+
+    /* boot */
+    uint8_t *image;                              /* RKnanoFW image (whole file) */
+    size_t image_size;
+    unsigned boot_slot;                          /* 1 = FW1, 2 = FW2 */
+} soc_t;
+
+soc_t *soc_new(emu_t *e);
+void soc_free(soc_t *s);
+/* power_on: true = cold start (PMU-SRAM and PMU registers cleared); false = system reset */
+void soc_reset(soc_t *s, bool power_on);
+uint64_t soc_stclk_hz(soc_t *s, unsigned core);
+/* recompute clocks after a CRU change and push them to the cores and devices */
+void soc_clocks_changed(soc_t *s);
+/* core B reset line from CRU SOFTRST3 bit 2 */
+void soc_coreb_reset(soc_t *s, bool hold);
+/* the boot loader's job: copy the image's sections, set the handoff state, start core A */
+bool soc_boot(soc_t *s);
+
+/* device constructors (each fills a device_t) */
+void cru_init(soc_t *s, device_t *d);
+void cru_reset(soc_t *s);
+void grf_init(soc_t *s, device_t *d);
+void grf_reset(soc_t *s);
+void pmu_init(soc_t *s, device_t *d);
+void pmu_reset(soc_t *s, bool power_on);
+void pmu_sync(soc_t *s, emu_time_t now);
+void timer_init(soc_t *s, device_t *d);
+void timer_reset(soc_t *s);
+void wdt_init(soc_t *s, device_t *d);
+void wdt_reset(soc_t *s);
+void wdt_clock_changed(soc_t *s);
+void gpio_init(soc_t *s, device_t *d, unsigned bank, uint32_t base, unsigned irq);
+void gpio_reset(gpio_t *g);
+void gpio_set_input(soc_t *s, unsigned bank, unsigned pin, bool level);
+bool gpio_output_level(soc_t *s, unsigned bank, unsigned pin, bool *is_output);
+void uart_init(soc_t *s, device_t *d, unsigned n, uint32_t base);
+void saradc_init(soc_t *s, device_t *d);
+void saradc_reset(soc_t *s);
+void pwm_init(soc_t *s, device_t *d, unsigned n, uint32_t base);
+void pwm_reset(soc_t *s);
+bool pwm_output(soc_t *s, unsigned n, unsigned ch, unsigned *high_pm, emu_time_t *pulse_ps);
+void mailbox_init(soc_t *s, device_t *d);
+void mailbox_reset(soc_t *s);
+/* recompute which HIGHRAM banks are reachable from the CRU gates / resets and PD_HIGH */
+void soc_highram_access(soc_t *s);
+void accel_init(soc_t *s, device_t *imdct, device_t *synth, device_t *hifi);   /* accel.c */
+void accel_reset(soc_t *s);
+void dmac_init(soc_t *s, device_t *d, unsigned which);
+void dmac_reset(soc_t *s, unsigned which);
+/* hardware handshaking interface (TRM ch. 8, CFGx.HS_SEL_SRC / HS_SEL_DST = 0): the peripheral on `line` answers
+ * whether it requests now; a channel without a request waits until the peripheral calls dmac_hs_request */
+enum { DMA_REQ_NONE, DMA_REQ_SINGLE, DMA_REQ_BURST };
+typedef int (*dma_req_fn)(void *ctx);
+void dmac_hs_connect(unsigned which, unsigned line, dma_req_fn fn, void *ctx);
+void dmac_hs_request(soc_t *s, unsigned which, unsigned line, emu_time_t now);
+void i2c_init(soc_t *s, device_t *d, unsigned n);
+void i2c_reset(soc_t *s, unsigned n);
+void i2c_attach(soc_t *s, unsigned n, i2c_slave_t *slave);
+void acodec_init(soc_t *s, device_t *d);
+void acodec_reset(soc_t *s);
+double acodec_pll_hz(soc_t *s, emu_time_t now, bool *locked);
+void i2s_init(soc_t *s, device_t *d);
+void i2s0_init(soc_t *s, device_t *d);
+void i2s0_reset(soc_t *s);
+void i2s0_report(soc_t *s);
+void i2s_reset(soc_t *s);
+void i2s_report(soc_t *s);
+/* CRU / ACODEC clock change: I2S1 recomputes its rate */
+void soc_audio_clock_changed(soc_t *s);
+void mshc_init(soc_t *s, device_t *d, unsigned which);
+void mshc_reset(soc_t *s, unsigned which);
+static inline struct sdcard *soc_card(soc_t *s, unsigned which) { return s->card_present[which] ? s->card[which] : 0; }
+void vop_init(soc_t *s, device_t *d);
+void vop_reset(soc_t *s);
+void stub_init(soc_t *s, device_t *d, const char *name, uint32_t base, uint32_t size);
+
+/* tracing helper: log an access when the device's trace bit is set */
+void soc_trace(soc_t *s, const char *dev, bool write, uint32_t off, uint32_t val, int size);
+
+#endif

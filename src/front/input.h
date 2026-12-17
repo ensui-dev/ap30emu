@@ -1,0 +1,53 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * Inputs: named actions (the AP30's buttons, wheel and plugs, plus front-end
+ * functions), their key bindings (built-in defaults, overridden by the [keys]
+ * table of the configuration file), and timed input scripts for headless runs.
+ */
+#ifndef AP30EMU_INPUT_H
+#define AP30EMU_INPUT_H
+
+#include <stdio.h>
+#include "../soc/soc.h"
+
+typedef enum {
+    A_RIGHT, A_UP, A_LEFT, A_DOWN, A_FUNCTION, A_PLAY, A_B, A_A, A_POWER,   /* same order as ap30_key_t */
+    A_WHEEL_UP, A_WHEEL_DOWN, A_VBUS, A_HP35, A_HP44, A_MICROSD,
+    A_HELP, A_MASK, A_LINES, A_PAUSE, A_SCREENSHOT, A_QUIT,
+    A_COUNT
+} action_t;
+
+#define BIND_MAX 4
+
+typedef struct config {
+    char binds[A_COUNT][BIND_MAX][32];           /* key names (SDL names, plus MouseWheelUp / MouseWheelDown) */
+    unsigned zoom;
+    bool mask, lines;
+    double speed;
+    unsigned battery_mv;
+    bool vbus, hp35, hp44, microsd;
+    int dac_hp;                                  /* dac_hp_detect: -1 none, 0 = 3.5 mm, 1 = 4.4 mm */
+} config_t;
+
+const char *action_name(action_t a);
+int action_from_name(const char *name);         /* -1 if unknown */
+const char *action_help(action_t a);
+/* a board action (press / release); front-end actions are ignored here */
+void input_apply(soc_t *s, action_t a, bool down);
+
+void config_defaults(config_t *c);
+int config_dac_hp(const char *v);
+/* 0 on success; a missing file is not an error when `optional` */
+int config_load(config_t *c, const char *path, bool optional, char *err, int errlen);
+void config_write(const config_t *c, FILE *f);
+
+/* timed input script: "<time> <command> [arg]" per line, see input.c */
+typedef struct script script_t;
+script_t *script_load(const char *path, char *err, int errlen);
+/* schedule the script's events on the emulator's clock (relative to now) */
+void script_start(script_t *sc, soc_t *s);
+bool script_quit_requested(const script_t *sc);
+void script_free(script_t *sc);
+
+#endif

@@ -1,0 +1,13 @@
+ap30emu
+Copyright (c) the ap30emu contributors
+
+Licence: MIT (LICENSES/MIT.txt). See COPYING.
+
+External libraries (not included in this repository, linked at build time):
+- SDL3 (zlib licence), graphical front end and audio output only; the headless build does
+  not use it.
+
+Third-party data included:
+- src/soc/synth_window.c: the 512 values of the MPEG-1 synthesis window (ISO/IEC 11172-3 annex B,
+  table 3-B.3), taken from PDMP3 (github.com/technosaurus/PDMP3, pdmp3.c g_synth_dtbl), which is
+  public domain (Unlicense). Only the numeric table is used; no decoder code.

@@ -1,0 +1,451 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) the ap30emu contributors -->
+# ap30emu architecture
+
+## Scope
+Emulate an AP30 well enough to run:
+* the **MUNIX** test images (T0, M2, M3, M4, M4D, later ones) from `../munix/build/`, headless for automated checks and
+  in a window;
+* the **official firmware** (RKnanoFW `.IMG`, e.g. V1.7.8 / V1.8.3) from the user's own copy: boot to the UI, usable
+  menus, settings and file browser, and playback as far as the emulated hardware allows.
+
+The same hardware models serve both; no firmware-specific hacks in the peripheral models. Hardware knowledge comes from
+the RKNanoD TRM, component data sheets, the AP30 hardware specifications kept with MUNIX (cited as `audio.md`,
+`dualcore.md`, `platform.md`, `storage.md`, ...) and the public AP30 documentation (hidizs-ap30-docs,
+https://ap30.ensui.dev); questions the specifications don't answer go to their maintainers, and the answers go into
+the specifications first.
+
+## 1. Language and CPU core
+**C11 throughout, own ARMv7-M (Cortex-M3) interpreter; SDL3 for window and audio; Python only for the test harness.**
+
+| Option | Speed | Exception model / timing | Verdict |
+|---|---|---|---|
+| Own interpreter in C | ~150-400 MIPS per core with a decoded-instruction cache; core A at 200 MHz (with WFI idle skipping) and core B at or somewhat below real time | exact: NVIC, BASEPRI, tail-chaining, cycle accounting for VOP FIFO drain and timers | **chosen** |
+| Unicorn (QEMU JIT) | fastest raw execution | no NVIC / exception model (grafted on with hooks, fragile), slow MMIO hooks, loose cycle counts | optional developer-only differential tester |
+| Python | 1-5 MIPS | — | too slow for two cores and the official firmware |
+
+Cortex-M3 = ARMv7-M without FPU or DSP extensions: a bounded instruction set. Correctness: an assembled instruction
+test suite (`arm-none-eabi-as`) with expected register / flag states, the MUNIX test images, and optional random
+differential tests against Unicorn when it is installed.
+
+## 2. Layout
+```
+src/cpu/      decoder, executor, decode cache (invalidated on code writes: overlays and core-B modules are reloaded),
+              exceptions / NVIC / SCB / SysTick, local exclusive monitor (no global monitor, as measured)
+src/bus/      per-core address map (core B sees HIGHRAM0 aliased at 0), RAM, bit-band (peripheral window only),
+              MMIO dispatch, unmapped-access policy
+src/soc/      cru grf pmu timer wdt gpio pwm saradc mailbox vop dmac mmc i2c i2s accelerators(later) usb/uart stubs
+src/board/    ap30: panel controller, key ladder, power key, wheel encoder, VBUS / headphone / card detect,
+              CS43198, SD-NAND and microSD cards, battery
+src/loader/   high-level loader: RKnanoFW checks (magic, header copy), stage3 records, handoff state, PMU_SYS_REG3
+              slot marker, FW1 / FW2 choice; the vendor boot loader is never run
+src/storage/  block backends: read-only base + copy-on-write overlay; eMMC layout builder (.IMG + FAT volume)
+src/front/    SDL3 window (zoom, backlight, overlays, key help), audio sink; headless front end
+src/util/     TOML subset parser, PNG / WAV writers, trace log (all own code)
+tests/        C unit tests, instruction tests (.S), image checks (Python harness)
+```
+
+## 3. Timing and two-core scheduling
+* One host thread, deterministic. Emulated time is a 64-bit picosecond clock with an event queue (timer expiry, VOP
+  FIFO drain, DMA beats, panel refresh, watchdog, card latency).
+* Each core runs in quanta up to the next event (at most 250 ns while both cores run, `--quantum`; larger quanta
+  lose the stock firmware's back-to-back mailbox messages); core clocks come from the CRU model, so a PLL change
+  speeds the cores up. WFI skips to the next event.
+* Per-instruction cycle estimates plus SRAM wait states when the response-cycle bits are set.
+* Later, optional `--parallel`: core B on its own host thread with larger quanta (faster, not bit-reproducible).
+* Throttle: real time (GUI default) or as fast as possible (headless default).
+
+## 4. Hardware fidelity and warnings
+Modelled from device measurements, each with a warning when software triggers it (counted, listed at exit, fatal
+with `--strict`):
+* VOP: busy bit always 0; FIFO drains on timed beats; CON write or VOP read with words queued corrupts the transfer;
+  a split-mode CMD store sends an extra command cycle; 2/4-phase byte and half-word orders.
+* Panel: 59.95 Hz refresh (16.68 ms, device M4N; scans physical rows 0 -> 319 = screen columns right to left, ~0.9 of the period over the visible 296; scan-out model: the glass holds a copy of each row taken when the scan reaches it, so updates crossing the scan tear; `--no-tearing` shows GRAM directly); GRAM kept in sleep; 320×240 GRAM with columns 24..319 visible.
+* Backlight: PWM duty is the off time.
+* Mailbox access with PD_HIGH off stalls the core (as observed); HIGHRAM lost across a PD_HIGH power-down.
+
+## 5. Storage (official firmware)
+* SD/MMC host model (both controllers) and an SD-protocol card model for the internal SD-NAND and the microSD.
+* **Backing files are never written:** read-only base + copy-on-write overlay (in memory by default, or a sparse
+  overlay file with `--persist DIR`); this covers the firmware's own updater too.
+* Internal storage: the user's own full dump, or a layout built at run time (the `.IMG` in FW1 / FW2, a FAT32 user
+  volume made by our own formatter or from a given FAT image / host directory).
+* microSD: a FAT image or a host directory exported read-only.
+
+## 6. Audio
+I2S1 model (TX FIFO, DMA request 2, sample rate from the ACODEC PLL dividers), I2C1 controller + CS43198 register model
+(volume and mute applied), PCM to SDL audio or a WAV file (exact even when slower than real time).
+
+## 7. Inputs and configuration
+* Keys map to the SAR-ADC channel 1 ladder codes, the Power key / wheel push to GPIO levels, wheel steps to encoder
+  A/B edge sequences; toggles for VBUS, headphone plug and microSD; battery voltage setting.
+* `ap30emu.toml` (built-in defaults): keybinds, zoom, overlays, storage paths, audio sink, trace filters. `--help`
+  and the window's help panel (F1) show the active binds.
+* Default keys: arrows = D-pad, X = A, Z = B, Tab = Function, Space = Play, P = Power, mouse wheel or PgUp / PgDn =
+  volume wheel, W = wheel push; F2 glass mask, F3 outline + 62 px safe circle; F5 / F6 / F7 VBUS / headphones /
+  microSD; F12 screenshot, Pause, F10 single step.
+
+## 8. CLI and checks
+```
+ap30emu IMAGE.IMG [--emmc dump.bin | --user-fat fat.img] [--sd sd.img|DIR] [--headless] [--zoom 3]
+        [--until 30s] [--input script.txt] [--dump-frame 12s:out.png ...] [--dump-on-exit out.png]
+        [--dump-every 20ms|scan:PREFIX] [--no-tearing]
+        [--trace vop,dmac,mmc] [--wav out.wav] [--strict] [--persist DIR] [--config ap30emu.toml]
+```
+* Input script: one event per line (`1.5s press A`, `1.6s release A`, `3s wheel +5`, `4s vbus on`).
+* Exit status: 0 at `--until`; non-zero for a fault, watchdog reset (if requested), strict warning or timeout.
+* `make` builds `build/ap30emu` (headless-only build with `make HEADLESS=1`, no SDL); `make test` runs the C unit
+  and instruction tests; `make check MUNIX=../munix` runs the built MUNIX images headless (T0 / M2 / M3: blink code
+  from the backlight GPIO trace; M4 / M4D: frame dumps against reviewed reference images).
+* Official-image checks skip when no image is given, never print or store its content, and keep frame dumps local.
+
+## 9. Licences and dependencies
+MIT (user decision 2026-11-25; compatible with GPL-2.0-only). SDL3 (zlib) is a system library, linked dynamically by
+the GUI build only. Unicorn (GPL-2.0) is optional and only used by a developer test; linking it would make that test
+binary GPL-2.0 as a combined work, which MIT permits. Code taken from GPL-2.0 projects (e.g. MUNIX helpers) would turn
+the combined emulator GPL-2.0 when distributed: avoid it in the emulator proper, or keep it in a separate tool. No
+other third-party code.
+
+## 10. Build order
+a. CPU, memory, loader, TIMER, NVIC: MUNIX T0 boots.
+b. GPIO, WDT, PWM: T0 / M2 blink codes decode headless.
+c. VOP, panel, window and overlay: M4 renders.
+d. DMAC1 and clock: M4D renders.
+e. Key ladder, wheel, keybinds.
+f. Core B, PD_HIGH, mailbox: M3 passes.
+g. SD/MMC with copy-on-write backing: the official image boots to its UI.
+h. I2S, codec model, audio out: official playback.
+
+Known gaps (questions to the specifications' owner when a step reaches them): the HIFI / IMDCT / SYNTH accelerators
+used by the stock codecs; the stock firmware's handling of the reserved partition and the boot-loader area on a
+built layout; USB and the Bluetooth module protocol on UART1.
+
+## Decisions (user, 2026-11-25)
+1. CPU core: own ARMv7-M interpreter in C; SDL3 for window and audio.
+2. Official firmware storage: built at run time from the `.IMG` by default; the user's full dump via `--emmc`.
+3. Licence: MIT.
+
+## Status notes
+* 2026-11-25, steps a-b: MUNIX T0 reports the same values as on the device (CPUID, ICTR, NVIC priority bits,
+  boot marker, 48 MHz); M2 passes its criteria, watchdog reset included. M2's timings come out 8-20 % shorter
+  than on the device (IPC 670 vs 726 ticks): the per-instruction cycle estimates are a little optimistic.
+* CPU correctness: 8000 random instructions agree with Unicorn (data processing, shifts, extends, bit fields,
+  saturation, multiply / divide, all load / store forms); hand-written tests cover IT blocks, branches, SVC,
+  fault escalation, NVIC priorities / BASEPRI / PRIMASK / tail-chaining, PSP, stack alignment, exclusives.
+* Speed (first version): ~13 MIPS (about 200 host instructions per emulated one).
+* 2026-11-25, step c: VOP (FIFO, bus timing, byte / half-word order, the device's hazards as warnings), panel
+  controller (DCS subset, MADCTL addressing, scroll, idle, sleep), PWM backlight with the measured minimum
+  on-pulse, SDL3 window with glass mask and outline overlays. VOP bus timing fitted to M4's frame times:
+  csrw + rwpw + rwcs + 3 hclk per byte plus 2 per FIFO entry (all eight M4 values within 0.1 %).
+* 2026-11-25, step d: DMAC1 / DMAC2 (DesignWare: linked lists, increments, widths, memory-to-memory and
+  memory-to-peripheral with the VOP's FIFO as handshake, interrupts); one wait cycle per SRAM access while its
+  response-cycle bit is set; warnings for the clock above 150 MHz without those bits and for DMA registers written
+  while a channel runs. MUNIX M4D runs to DONE (PLL to 200 MHz included). Not modelled yet: DMA / CPU bus
+  contention (M4D's "CPU free" reads 100 %), the panel's maximum bus speed (the log notes bus timings faster than
+  the 125 ns per byte verified on the device), peripheral-to-memory DMA.
+* 2026-11-25, calibration against the device's M4D run (MUNIX tests/results/2026-11-25-m4d-ap30.toml): PLL lock
+  328 reference cycles (device 82 us at 4 MHz; the TRM's 1500 is a maximum); SRAM response cycle charged on loads
+  and instruction fetches, not on stores (write buffer): busy-loop ratio 305 vs 300 on the device; the panel took
+  every timing down to 30 ns per byte, so the "faster than verified" note starts below that; no DMA / CPU
+  contention was measurable on the device either (code in SYSRAM1, frame buffer in SYSRAM0). Remaining
+  differences: DMA full frames 0.15-0.4 % shorter than on the device, the 40-row band 0.9 %, animations within 1 %.
+  The panel scans along screen columns (native portrait rows) at 59.95 Hz (corrected by M4N; the earlier ~63 Hz was wrong) with visible tearing (device video);
+  the scan-out model followed on 2026-11-26 (below).
+* 2026-11-26, panel scan-out: GRAM -> glass copy row by row at the scan (period 16.69 ms, the M4N beat zero;
+  rows 0..319 at 16.69 x 0.9 / 296 = 50.7 us each, then blanking; restart at reset / SWRESET / SLPOUT, an
+  assumption). Lazy: the copy catches up whenever GRAM is written or the picture is rendered. Inversion, idle and
+  scrolling are still applied at render time. `--dump-every scan:PREFIX` writes the glass at the end of every
+  pass (whole passes, without the repaint front a camera also sees). Validation: `tests/panel_test.c` (row-by-row
+  appearance, a mid-scan tear at the scan position, beat drift 0.168 / 0 / 0.057 widths/s at 16.66 / 16.69 /
+  16.70 ms against the device's 0.19 / 0 / 0.09), and M4N R2 itself (`make check`: 0.17 at 16.66 ms; 16.60 / 16.76
+  ms drift 0.52 / 0.40, "too fast to track" on the device). Split shares are not comparable: they depend on the
+  phase of the updates against the scan, which the emulated run does not share with the filmed one (the R2 16.68 ms
+  segment split in 96 % of the passes here, 5 % on the device; 16.70 ms 0 % here, 43 % there). The sign of the
+  drift is not compared: the device record defines none.
+* 2026-11-25, interpreter speed-up: 203 -> 122 host instructions per emulated instruction (`tests/bench_ir.py`,
+  valgrind, deterministic); ~42 MIPS on the bench loop on this (shared, loaded) host. Changes: inline RAM fast
+  paths for loads, stores and fetches (per-core cache of the last region), APSR flags kept as separate bytes
+  (packed only for MRS, exceptions, tests), table dispatch of the 16-bit groups, rare forms out of line, the
+  run loop inlined with the executor, -fno-semantic-interposition. Unicorn differential test and all tests
+  unchanged. The pre-decoded instruction cache followed on 2026-11-26.
+* 2026-11-26, decoded-instruction cache: one entry per halfword of each executable RAM (handler, halfwords,
+  width; 16 bytes, allocated on first fetch), filled on first execution and dropped by any write that overlaps
+  it: every RAM writer calls `ram_written` (inline store path, slow store path, DMAC, power-loss fill, PMU SRAM
+  clear, the test library), filtered by a per-256-byte page "decoded" byte. Entries are independent of address
+  and core, so aliases and both cores share them. For common encodings the decoder picks a specialised handler
+  (MOVS / CMP / ADDS / SUBS imm8, Bcc per condition, B, ADD / SUB SP, CBZ / CBNZ, extends, PUSH / POP, 16-bit
+  logic and compare, hi-register MOV / ADD / CMP, LDR / STR family with imm12, S = 0 data processing with LSL
+  or a modified immediate, CMP.W imm, BL / B.W); instructions inside an IT block always take the generic
+  handlers, so the specialised ones need no IT checks. Other changes: one 32-bit fetch for both halfwords,
+  the IT path out of line. Bench: 125.5 -> 85.3 host instructions per emulated instruction; official firmware,
+  20 s emulated: 41.0 -> 25.1 s wall (1.63x). Exactness: Unicorn differential test 33,000 cases without a
+  mismatch; all unit tests, MUNIX checks (same M3 / M4 / M4N numbers) and official-firmware checks pass; with a
+  fixed `--rtc` the official firmware executes the same instruction count at 10 s and 20 s as before (without
+  `--rtc` the host clock makes runs differ from one another).
+* 2026-11-26, chained run loop (block interpreter). exec_run now runs straight through decoded entries while
+  the PC stays in the fetch region (exec_chain), following taken branches without leaving. Entries carry a
+  class: register-only one-cycle handlers (moves, ALU, compares, extends, SP adjust, shifts; DC_SIMPLE) run
+  without any per-instruction check or core update (time, instruction count and PC are kept in locals and
+  flushed before anything that may look at them); direct branches (B, Bcc, BL / B.W, CBZ / CBNZ; DC_BRANCH)
+  check only the PC; everything else is flushed and checked as before (fault, Thumb bit, arbitration, core
+  state, cycle target, fetch region). IT blocks run inside the chain through the generic handlers. A write to
+  GRF_INTER_CON0 (SRAM wait states) zeroes fetch_size; the chain leaves on that (the first version kept the
+  old wait for the rest of the run and diverged by 214 instructions after 1 s). Fixed on the way:
+  resolve_fast covered only groups 0x16 and 0x1A, so CBNZ, POP and B<c> with HI..LE always took the generic
+  handlers (the 2026-11-26 entry above claimed them). Register-list bit counts no longer call libc's
+  __popcountdi2. Result: official firmware, 20 s emulated, 134.0 G -> 122.9 G host instructions (-8.3 %,
+  tools/icount.c: hardware instruction counter, deterministic, native speed; wall time on this shared host
+  varied by 15 % between identical runs). Exactness: the same emulated instruction counts with a fixed --rtc;
+  tests/diff_unicorn.py --seq K runs K-instruction sequences (random instructions, forward branches, IT
+  blocks) through the production run loop against Unicorn: 10,000 + 4,000 + 4,000 sequences of 12 to 30
+  instructions without a mismatch (sequences that store to their own code are discarded: the core needs an
+  ISB there and Unicorn keeps its translated copy); single-instruction cases, unit tests, MUNIX and
+  official-firmware checks pass. Most of the remaining cost is per instruction in the handlers and the
+  flush/check of the complex path; the next step is a JIT built on these classes.
+* 2026-11-27, JIT (x86-64; src/cpu/jit_x64.c, own code; --no-jit for the interpreter, other hosts interpret).
+  Blocks start at branch targets reached 8 times and run straight through the decoded entries (up to 48
+  instructions): DC_SIMPLE instructions become inline x86 on the guest registers and flag bytes in core_t (ADD /
+  SUB / CMP set the bytes with SETcc; ARM C after a subtraction is NOT borrow); B, BL, B.W, B<c> and CBZ / CBNZ
+  are inline (a not-taken conditional branch falls through); IT blocks run inside the block through the
+  generic handlers; everything else calls its handler with the interpreter's flush and checks (fault, Thumb
+  bit, arbitration, core state, fetch region, ITSTATE, code written, cycle target, PC moved). Time stays exact:
+  a straight run of register-only instructions is entered only if the cycle target cannot fall inside it,
+  otherwise the interpreter runs it. Blocks jump to each other directly through the block table when the
+  target is compiled for the same mapping. Blocks are keyed by RAM offset and checked against the mapping they
+  were compiled for (address, region, wait states); ram_code_invalidate drops every block overlapping a write
+  and bumps an epoch that a running block checks after each handler call. Bug found on the way: a block
+  ending in B / BL did not count that branch in its length, so an overlay rewriting just that BL left the block
+  in place; the first official-firmware playback check failed on it (core B never started). Regression test:
+  run_tests test_jit_block_ending_in_bl_rewritten (fails without the fix). Exactness: with a fixed --rtc the
+  three-run boot / settings / microSD playback scenario gives the same instruction counts on both cores and a
+  byte-identical WAV with and without the JIT; diff_unicorn --seq runs every sequence through the
+  interpreter and the JIT (compiling at the first arrival, ct_set_jit) and requires the same registers, memory
+  and cycle count, then compares with Unicorn (8,000 sequences clean; planted errors in a flag and in a branch
+  cost were caught); unit tests, MUNIX and official-firmware checks pass. Result: official firmware, 20 s
+  emulated, 124.1 G (interpreter) -> 91.7 G host instructions (-26 %; -32 % against the decoded-instruction
+  cache commit). Loads and stores still call their handlers with a full flush: inline RAM fast paths are next.
+* 2026-11-27, JIT step 2: single loads and stores inline (LDR literal, the 16-bit register / imm5 / SP forms, the
+  32-bit imm12 forms; JOP_LDST16 / JOP_LDST12). The fast path is the interpreter's (mem_read / mem_write in
+  cpu_int.h) in x86: the core's two data-region entries, the region's wait added for loads, stores need a
+  writable entry and then do ram_written's page check (decoded entries on the pages of offset - 2 or offset +
+  size - 1); a hit calls ram_code_invalidate out of line and leaves the block if that dropped a block (epoch).
+  Misaligned addresses and misses go to the handler out of line with the full flush and checks, then back.
+  Same cost as the handler (2 cycles + fetch stall + data wait for loads), cycle target checked after each.
+  Testing note: libcputest.so is rebuilt by make test / make build/libcputest.so, not by make; mutation runs
+  against a stale library find nothing. Exactness: same instruction counts (20 s: 1395476409) and WAV hash in
+  the three-run scenario with and without the JIT; diff_unicorn --seq 16, 6,000 sequences clean; planted errors
+  in the load cost and the stored value were caught by the diff, a skipped invalidation call by the two
+  self-modifying-code tests. Result: 91.7 G -> 81.3 G host instructions for 20 s emulated (-11 %; -39 % against
+  the decoded-instruction cache commit); wall time 23 s vs 29-32 s with --no-jit (loaded host).
+* 2026-11-30, JIT step 3: PUSH / POP, 16-bit LDMIA / STMIA and the 32-bit LDM / STM forms inline (JOP_PUSH ..
+  JOP_LDM32), on the load / store fast path: one region check over the whole word-aligned range, the region's wait
+  once per loaded word, one ram_written page check over the stored bytes (the union of the handler's per-word
+  checks), write-back unless a load's list holds the base. A loaded PC is read and checked first (Thumb bit set,
+  not EXC_RETURN in handler mode); anything else goes to the handler before a register changes; the block ends
+  there and leaves with the PC in the core. Exactness: 20 s count unchanged (1395476409), three-run scenario
+  identical with and without the JIT, MP3 and FLAC playback identical (counts and WAV) with and without it;
+  diff_unicorn --seq 16, 4,000 sequences clean; planted errors in stored values and write-back caught by the diff,
+  in the per-word load wait by the firmware count (the test RAM has no wait states). Result: 81.3 G -> 69.3 G host
+  instructions for 20 s emulated (-15 %; -48 % against the decoded-instruction cache commit).
+* 2026-11-30, default quantum 1 us -> 250 ns. check_official's MP3 check failed with some RTC values, with and
+  without the JIT alike: core B sends two messages on mailbox channel 2 back to back (B->A cmd 0x66, then 0x6b)
+  without waiting, and core A, which runs first in a step and so is up to a quantum ahead, only took the doorbell
+  after the second had overwritten the first; the file never opened. With 1 us, 4 of 6 RTC values hung the MP3
+  start; with 250 ns (and 200 / 500 ns, 2 us at the first value) all played. 250 ns keeps a core's lead on the
+  other near a real interrupt latency; cost +1.2 % host instructions on a playback run (100 ns: +5.8 %), nothing
+  while only one core runs. The missing wait is confirmed in the stock code (core B sends the 0x66 handshake and
+  then the 0x6b read request on the same channel without reading the status); whether the device loses the message depends on core A's interrupt latency (not seen on a device).
+* 2026-12-05, the 250 ns quantum was never in effect, and a scheduler fault it uncovered. main.c kept its own
+  default of 1 us and wrote it over emu_new's 250 ns, so every run since the entry above used 1 us (the help text
+  said 250 ns). Found running check_official on the other official images: V1.8.3 (HIFIYF23) lost the 0x66 handshake at
+  every WAV / FLAC / ALAC start (core B sends 0x6b about 190 core-B cycles after it, core A was up to 1 us ahead)
+  and the factory 5.0.0 (HIFIYF05) failed ALAC and MP3. With 250 ns in effect, V1.7.8's WAV start then hung too:
+  during the playback clock change core A runs in slow mode at 4 MHz (24 MHz / 6, CLKSEL0 0x2005, MODE bit 0
+  clear) while it waits for the PLL, one cycle = 250 ns = one quantum; cycles_at() floors, so each step gave core
+  A no whole cycle, and the step end moved its local time up to the step end, dropping the part cycle every
+  step. Core A stood still while core B (8 MHz) ran; core B's FreqChange wait timed out ("FreqChange timeout!!!")
+  and playback never started (with 1 us core A got 4 cycles a step, so this stayed hidden). Fixes: main.c sets the
+  quantum only for --quantum; the step end moves only cores that are not running (held, asleep, stalled, locked
+  up) up to the step end, a running core keeps its part cycle; the repeat passes count a core as behind only
+  while a whole cycle is due (cpu_can_run), which also ends eight empty passes per step for a core a part cycle
+  short. A B->A mailbox doorbell now ends core B's time slice at the write, so core A, first in every step, takes
+  it before core B goes on. Result: check_official 16/16 on HIFIYF18, HIFIYF23 and HIFIYF05; HIFIYF26 (July
+  0.0.0 build) plays every format but runs the microSD clock at 75 MHz (80 MHz for some commands; later builds 50
+  MHz), a correct sd-clock-too-fast warning (confirmed in its code: the SD bus-clock routine
+  raises the 50 MHz high-speed request to 80 MHz; card clock = PLL / even divider, so 75 MHz at PLL 150 / 300 /
+  450 MHz, 80 MHz at 160 / 320). Its first-boot D-pad and second-boot failures (2026-12-06) were the test's:
+  HIFIYF26 has no first-boot language list (from its code: the version-mismatch flag that later builds' main menu
+  turns into a jump to Settings > Language is never set, the check absent) and opens in zh-CN on the 2 x 3 main
+  menu, where Down x2 wraps back to the start; check_official now presses Down once for the D-pad check and, on
+  builds dated before 2026-08-19, expects the second boot to open on the same main menu and accepts the
+  sd-clock-too-fast warning (any other warning still fails the warning checks). HIFIYF26 now passes all 16 checks. The official-firmware regression numbers (instruction counts, WAV hash) change with the quantum.
+* 2026-12-06, underruns told apart, and a gapless check. Every official image showed two I2S underruns in a WAV
+  playback run, reported as audible gaps. Debug logs of TX stop and underrun spans placed them: one in a short
+  48 kHz session before playback that the firmware feeds a few zero words and stops 0.17 s later, one at the track
+  end, 55 ms after the firmware's end-of-track fade reached zero and before it stops TX. Neither is audible, and neither
+  is an emulator fault. The I2S model now counts an underrun as audible only when the last frame played was not
+  silent, and check_official fails on an audible one (WAV run and the codec runs). New check on V1.8.3 and later
+  (header date from 2026-11-23): the mix cut into two FLAC tracks 2.5 s + 37 frames in plays sample for sample as
+  the single file does for 4 s across the join (V1.8.3's gapless, checked on a device). Forced onto
+  V1.7.8 it fails, as it should.
+* 2026-12-06, MUNIX M7c check, CS43198 PCM mute, I2S0 report. check_m7c runs the M7c image (sha256
+  95c71233...) through the pre-check of MUNIX docs/m7c.md: B mutes the tone, A steps the mic probe through its
+  six settings, Play long powers the path down (DAC supply off, then a NAK) and up (supply on, TX restarts, still
+  muted), Up / Down go to 88.2 kHz and back; no reset, warning or underrun. It showed that the CS43198 model kept
+  PCM_MUTE_A / _B (0x090003 bits 1 / 0, DS 7.5.5) without effect: B left the tone playing. Now a mute bit silences
+  its channel at once (the PCM_SZC ramp and PCM_AMUTE are not modelled). With the mute live, M7c's power-up plays
+  0.6 ms of tone 528 ms after TX restarts: the DAC comes back from its supply cut unmuted (reset values) and the
+  image wrote the mute only after releasing the output lines. MUNIX confirmed and fixed it (M7c
+  95c71233: the mute goes in right after the DAC set-up), and check_m7c now wants silence from B to the end. I2S0 now reports words read, non-zero words and words lost at the end of a run; M7c
+  loses words between its capture windows by design (it empties the FIFO before each). An I2S1 stop is logged
+  once (XFER and CLR both stop it).
+* 2026-11-30, DMAC1 hardware handshake for the SD / eMMC hosts (requested for MUNIX M6b;
+  TRM ch. 8 CFGx / CTLx, ch. 10 FIFOTH / CTRL / STATUS). DMAC: a channel whose peripheral side uses hardware
+  handshaking (HS_SEL_SRC / HS_SEL_DST = 0) asks the peripheral on SRC_PER / DEST_PER before each transaction and
+  moves SRC_MSIZE / DEST_MSIZE items per burst request (or what is left of the block), one per single request;
+  without a request it waits until the peripheral raises one (dmac_hs_connect / dmac_hs_request). Interfaces
+  nobody connects (VOP request 14, DMAC2) keep the earlier stall / bus_wait model. MSHC with CTRL bit 5: burst
+  request while the FIFO holds more than RX_WMark words (reads) or at most TX_WMark (writes), single requests at
+  the end of a read until the FIFO is empty, data transfer over only then, no RXDR / TXDR in DMA mode, STATUS
+  bit 31 = dma_req; SDMMC on request 12, EMMC on 13. M6B now runs clean with --strict: DMA 2 MiB reads at 22.4 MB/s
+  on both cards (device 19.8 internal / 18.9 microSD; PIO 11.0 / 11.0 vs 10.6 / 8.5), a 3 MB microSD file's CRC
+  equal to the host's; check_munix m6b added (strict run, >= 16 DMA transfers from each host FIFO). The emulated
+  DMA rate is ~13-18 % above the device's: the card side has no per-block read latency (N_AC) between the blocks
+  of a CMD18, and the microSD's slower PIO rate on the device points to a card-specific latency too [?].
+  Official firmware unchanged (no host DMA use): three-run scenario counts and WAV hash identical.
+* 2026-11-30, CS43198 from its public data sheet DS1156F2 (gaps found with MUNIX M7a). Every
+  register reads its DS ch. 6 reset value until written (was 0; revision IDs, "x" in the DS, read 0); writes to the
+  ID, HP status and interrupt status registers are ignored. Fixes: XTAL ready sets bit 4 (XTAL_READY_INT), not bit 7
+  (DAC_OVFL_INT); PCM volume resets to 0x78 (-60 dB), not 0. Headphone detect (DS 4.4.1, 7.5.11-12, 7.6.1):
+  HP_DETECT pulled up inside, a plug pulls it low; HPDETECT_CTRL = 11 debounces the level (after HPDETECT_INV) with
+  the rise / fall times (0 / 250 / 500 / 1000 ms) into PLUG_DBC / UNPLUG_DBC and sets the sticky, read-cleared
+  PLUG_INT / UNPLUG_INT; CTRL = 00 clears both. Enabling counts the current level as a new state [inferred]. Which
+  jack drives the pin on the AP30 is open until M7a's device run: `--dac-hp-detect none|3.5|4.4` / [board]
+  dac_hp_detect, default none (pin floating = no plug). The audio power lines (GPIO2_2 / 2_14 / 1_4 / 2_1) still do
+  not affect the DAC, also until M7a. M7A runs clean with --strict: register dump = DS reset values, plug / unplug
+  shown with the 4.4 mm wiring. Stock playback unchanged (three-run scenario identical; the stock firmware writes
+  the volume and never polls XTAL ready).
+* 2026-11-30, card read latency: a pause before each further block of a multi-block read (sdcard block_gap_ps),
+  fitted to MUNIX M6b R1's DMA rates: internal 3.0 us, microSD 4.1 us (one card measured) [measured fit].
+  Emulated M6B now: DMA 19755 / 18928 KB/s (device 19756 / 18929). PIO stays 10986 on both (device 10635 /
+  8523): the microSD's slower PIO on the device is not explained by a per-block pause (its DMA rate would drop
+  too) and is left open [?]. The official firmware reads storage a little slower, so the regression baseline
+  moves: three-run scenario coreA 1677222727 / 942730317 / 2454641282, coreB 6974290, WAV 9cbf4fd446b82670.
+* 2026-11-30, JIT indirect exits: after a handler that moved the PC (BX, POP / LDM with PC through the handler,
+  LDR PC, exception entry) once every exit check has passed, and after the inline POP / LDM with PC, the block
+  looks the new PC up in the block table at run time (same mapping, fetch-wait and cycle-target checks as a
+  direct chain) and jumps into that block instead of returning to the dispatcher. Exactness: three-run
+  scenario identical with and without the JIT; diff_unicorn --seq 16, 4,000 sequences clean; make test, MUNIX
+  and official checks pass. Result: 69.3 G -> 62.0 G host instructions for 20 s emulated (-10.5 %; -54 % against
+  the decoded-instruction cache commit); 20 s in 12-13 s of wall time (shared host, load ~4).
+* 2026-11-30, I2S0 receive from the ACODEC ADC (src/soc/i2s0.c; for MUNIX M7c's microphone probe, which
+  MUNIX specified): I2S0 as slave of the ACODEC's I2S master (I2SCKM MST + SCK_EN, GRF_IOMUX_CON
+  bit 12), rate clk_i2s0 (CLKSEL4) / (MCK_DIV + 1) / 64, 32-word FIFO, RXDR at 0x28 and 0x800-0xBFC, RFL, RXFI,
+  RXOI (lost words) with RXOIC. The ADC, when powered, unmuted, clocked and enabled, gives a small DC per channel
+  plus about -102 dBFS noise: a stand-in, nothing measured. ACODEC registers now start at the TRM reset values
+  (RTCFG2 0x07, ADCCFG0 0xD8, ...). The I2S0 stub is gone.
+* 2026-11-30, M7b device results (munix tests/results/2026-11-30-m7b-ap30.toml). ACODEC PLL:
+  the stock 176.4 kHz entry (VCO 564.48 MHz) runs +6837 ppm, modelled as that (still a hardware warning, now
+  with the measured figure; other out-of-range settings exact); the five in-range rates are exact. CS43198
+  PDN_DONE 48 ms after PDN_HP (device STOP phase 81 ms, emulated 84; it never came before, so the driver's poll
+  timed out). Output path: GPIO1_4 = amp enable (high = on), GPIO0_12 = source (1 = away, input pull-up), with
+  GPIO2_1 mute as before; GPIO2_14 no effect. Both jacks carry the output.
+  check_munix m7b (munix 97f01b4): one WAV per rate (48 / 88.2 / 96 / 176.4 / 192 / 44.1 kHz), tone and level
+  (-49.1 dBFS) as the image plays them, 176.4 kHz at 177606 Hz, no underrun.
+* 2026-11-30, M7a device results (munix tests/results/2026-11-30-m7a-ap30.toml). DAC supply:
+  GPIO2_2 output high = on; otherwise the CS43198 NAKs its address, and powering it again starts from the reset
+  values (GPIO1_4 / 2_14 / 2_1 do not affect the control port). I2C: after a NAK the controller completes no
+  further phase until the CRU SOFTRST1 block reset (bits 10-12); a START or data phase meanwhile is a hardware
+  warning (`i2c-after-nak`), a STOP just does not complete. DAC reset values from the unit: revision A1,
+  subrevision 06, PCM filter 0x090000 = 0x0A (DS 0x02). HP detect: one PLUG_INT at enable; UNPLUG_INT reads as a
+  level while UNPLUG_DBC is set; the DAC pin sees neither jack (dac_hp_detect default none, now measured). Jacks:
+  GPIO0_13 = 3.5 mm, 1 = plugged; GPIO2_8 stays 1, the 4.4 mm plug changes no input.
+  check_munix m7a (munix d3fb45e): 2 NAKs (before the lines, GPIO2_2 low), a block reset after each, the stock
+  line order and gaps from the GPIO trace, the headphone-detect part reached; --strict.
+* 2026-11-29, core B's accelerators (src/soc/accel.c, own code, from AP30 dualcore.md § Accelerator behaviour;
+  nothing measured on an AP30 yet). IMDCT36: 36-point transform on the store of the 18th input, x 2^-12 in mode 3,
+  IRQ 7 1 us later until +0x80c is written. SYNTH: MPEG-1 subband synthesis on the store of the 32nd input
+  (matrixing, per-channel 16-slot history, 512-tap window, sat16(round(y x 2^-13))), outputs in place, +0x80c
+  status and IRQ 1 after 3 us; a store into SRAM1 (stock only zeroes it) clears the history. The window is a ROM
+  in the block (TRM ch27; the stock MP3 module was checked and the
+  firmware never loads one), so the model carries the standard D[512] (ISO 11172-3 table 3-B.3; values from the
+  public-domain PDMP3, src/soc/synth_window.c, NOTICE). HIFIACC: FLAC (function 5) and ALAC (function 3) filters in
+  exact integer maths behind the FIFOs at +0x40 / +0xa0, done bit +0x08[15] gated by +0x04[15]; an empty output
+  FIFO makes the DMA channel wait. APE (0 / 1), FFT (2) and MAC (4): pass-through with a hardware warning. DMAC
+  fixes: a channel whose source is not ready (bus_wait on the read) no longer writes the destination; DMAC2 uses
+  core B's address map: stock passes HIGHRAM addresses at 0x0100xxxx (dualcore.md § DMA transfer), and the
+  HIGHRAM0 alias at 0 is accepted as well [inferred]. Results (official V1.7.8, tests/check_official.py): a noisy
+  three-tone signal decodes identically as WAV, FLAC (flac -8) and ALAC (ffmpeg), 352,800 samples compared; planted
+  errors in either filter break that. MP3 (lame 192 kbit/s) against ffmpeg's float decoder: residual median 0.8 LSB,
+  max 5.6 LSB at a fitted gain of 0.9995 (the spec quotes 1-2 LSB for the device; the firmware's fixed-point
+  layer III adds its own error).
+* 2026-11-25, step e: named input actions with configurable bindings (TOML subset parser, own code), timed
+  input scripts for headless runs, the volume-wheel encoder (one phase-A edge per step, direction by the
+  firmware's A == B rule), headphone and microSD detect pins, USB power toggle. MUNIX T0's keys work end to end
+  (Function -> bit-band test, Up -> SYSRESETREQ, the action survives in PMU_SYS_REG0 across the reset).
+  Assumptions to confirm on the device: steps per detent, headphone pin roles and polarity, bit-band alias wired.
+* 2026-11-25, step f: core B with the mailbox (4 channels per direction, DAT write = doorbell [EM], IRQ 9+ch to
+  the receiving core only), HIGHRAM reachability from the CRU gates / resets and PD_HIGH (gated bank or
+  interface = bus stall), and the rules measured in the M3 device run: no status bit rises while core B is held
+  in reset or hclk_cal_core is gated; any mailbox access with PD_HIGH down hangs the bus (hwwarn, core stalls);
+  GRF core status reads 2 for core B idling in WFI. Scheduler: a newly scheduled event or core B's release ends
+  the running step early, so a single-core step no longer runs up to 1 ms past them.
+  MUNIX M3 passes; probe bits, HIGHRAM retention, exclusives and core status match the device. Timing gaps:
+  READY 13.4 us (device 36.2), restart 170 us (295), echo 38.8 / 39.0 us (42.2 / 42.9), PD_HIGH down / up
+  46 / 115 ticks (33 / 121). Core-B start-up cost is not calibrated yet.
+* 2026-11-25, step g: storage. SD/MMC hosts (DesignWare MSHC layout from TRM ch. 10: registers, RINTSTS bits,
+  STATUS fields, 32-word FIFO, PIO with watermarks, card clock from CRU_CLKSEL7 and CLKDIV, the clock stops on a
+  full/empty FIFO), an SD 2.0 SDHC card model (simplified physical layer spec), a three-layer disk (overlay /
+  synthesized / read-only file extents) with saved overlays, an MBR + FAT32 formatter, and the AP30 flash layout
+  from AP30 storage.md. The IDB check the stock firmware makes (sector 0 word 0xFCDC8C3B, sector 1 "NANO" at +0x0a,
+  system zone MiB at +0x02, loader version at +0x16) is documented in hidizs-ap30-docs (formats/idb_and_flash_layout.md).
+  Findings while bringing it up: the stock driver fills the FIFO before it sends a write command; with no system
+  zone in the IDB the firmware would put part 1 at physical 0x2000 and write its settings over FW1 (now a hardware
+  warning for the boot area). The official V1.7.8 image boots to the language list, takes keys, reaches the main
+  menu, and boots past the language list from a saved overlay.
+  CPU bug found through the firmware (fixed, regression test): when an exception handler returns from inside an
+  IT block whose ITSTATE equals the interrupted code's, the interpreter advanced the restored ITSTATE once more,
+  so the interrupted IT block's next instruction ran unconditionally. In V1.7.8 this hit the message check's
+  "it ne; movs r0, #1" and made the power-off service see a power-off request (WELCOME -> GOODBYE on one boot path,
+  timing-dependent). Found with --trace-pc and --watch. Same family: SVC inside an IT block stacked the SVC's own
+  ITSTATE instead of the next instruction's. Both are invisible to the Unicorn differential test (no exceptions).
+* 2026-11-25, step h: audio. I2C controllers (Rockchip layout, TRM ch. 22) with slaves: the RTC (PCF8563-class,
+  I2C0 0x51, host time) and the CS43198 (I2C1 0x33: MAP + control-byte protocol, sparse registers, power / OUT_FS /
+  volume / rate code, data-sheet rules as warnings). ACODEC PLL (TRM 9.3.1 formula, Echo Mini output-divider
+  codes, 200 us lock, VCO range warning). I2S1: 32-word FIFO drained at the rate from PLL -> CLKSEL3 -> CKR, DMA
+  handshake (a DMA write waits while the FIFO is full; a CPU write to a full FIFO is lost), underrun accounting.
+  Audio sink: WAV writer and SDL3 stream. microSD from a host folder (FAT32 with LFN, file data as read-only
+  extents).
+  Findings, all from running V1.7.8 (to the specs owner): I2S TXDR is also decoded at +0x24 (the stock DMA writes
+  there; the TRM lists only 0x400-0x7FC); TXCR.HWT = 1 means "low 16 bits valid, one sample per word" and applies
+  to 16-bit data only (TRM text; audio.md has it inverted); the stock playback uses VDW 32 with 16-bit audio in
+  the upper half. The core-B start's first mailbox write comes 37.9 us after PD_HIGH power-up without polling.
+  Emulator bugs found on the way: power-domain transitions applied only at step boundaries (a core running ahead
+  saw PD_HIGH still off: now applied lazily at the core's time, like the VOP), synthesized disk chunks shadowing
+  file extents added later (per-sector mask now), one RCA for every CMD3 (the firmware asks again until it
+  changes), and a panel MADCTL model that mirrored native-order writes (fixed from M4N: MV first, then MY on
+  physical rows, MX on physical columns; physical row 0 at the right edge).
+  Checks: tests/audio_test.c (rate from the PLL chain, DAC level, mute, RTC); check_official plays a generated
+  tone from microSD and checks 440 / 660 Hz at -43 dB (the stock volume curve at the default volume 30).
+* 2026-11-25, speed step 1. Exact countdown-loop skipping: "subs rX, rX, #1; bne/bhi <subs>" (the
+  firmware's delay loops on both cores) runs in whole passes within the cycle budget; registers, flags, cycles and the
+  instruction count equal single-stepping (test). 14 % of core A's and 49 % of core B's instructions in a boot +
+  playback run. Two-entry data fast path (SYSRAM0 stack/data and SYSRAM1 literal pools alternate). Scheduler:
+  a core asleep in WFI/WFE no longer forces 1 us interleaving; a wake-up brings it in at the waker's time and
+  cuts the step to one quantum; passes repeat so a core woken by the other one still runs within the step (M3
+  timings unchanged within 1 us). CRU: PLL fractional mode (DSMPD = 0: FBDIV + FRAC / 2^24).
+  --profile FILE samples core PCs every ~1000 cycles (guest time).
+  Finding: the stock firmware runs core A at 200-225 MHz (PLL 1350 MHz fractional / 6) and core B at up to
+  450 MHz during operation, and its main loop polls messages without WFI. Real time therefore needs ~200-225
+  million emulated core-A instructions per second; the interpreter does ~55 million (122 host instructions per
+  emulated instruction). Headless results (frames, WAV) do not depend on host speed; the window paces to real
+  time when it can and otherwise runs as fast as it can (audio then stutters).
+* 2026-11-25, codec survey (official V1.7.8, tone files from ffmpeg / lame / flac on a microSD card):
+  WAV, AAC (M4A) and Ogg Vorbis decode correctly in core B software (440 / 660 Hz at the expected -43 dB);
+  FLAC decodes a pure tone (subframes that do not use the accelerator) but not a "flac -8" signal: its LPC
+  frames go through HIFIACC (stub); MP3 waits on IMDCT36 / SYNTH (stubs). The TRM (ch26-28) has only overviews of
+  these three blocks; behaviour specs were requested from the specs owner (dualcore.md / audio.md) and the models
+  wait for them (clean room: no SDK driver code). DMAC: transfer types 2 and 3 (peripheral to memory /
+  peripheral) with DMAC flow control are now modelled; a non-requesting peripheral makes the channel wait.
+  Note for scripts: on the file list, the first long press on a file reads its tags (core B starts briefly);
+  playback starts with the next press.

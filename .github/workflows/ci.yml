@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) the ap30emu contributors
+# Builds the emulator (headless, and with SDL3 where the runner has it) and runs the unit and instruction tests.
+# The MUNIX and official-firmware checks need images that are not in this repository; run them locally.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binutils-arm-none-eabi
+      - run: make HEADLESS=1 -j"$(nproc)"
+      - run: make HEADLESS=1 test

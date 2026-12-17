@@ -1,0 +1,1003 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * Cortex-M3 core: memory access, exception model (priorities, preemption,
+ * stacking, EXC_RETURN, fault escalation, lockup), special registers, sleep,
+ * SysTick, and the System Control Space (NVIC / SCB / SysTick registers).
+ * Behaviour from the ARMv7-M Architecture Reference Manual and the Cortex-M3
+ * Technical Reference Manual.
+ */
+#include <stdio.h>
+#include <string.h>
+#include "cpu_int.h"
+#include "../emu_int.h"
+
+#define CCR_UNALIGN_TRP (1u << 3)
+#define CCR_DIV0_TRP    (1u << 4)
+#define CCR_STKALIGN    (1u << 9)
+#define SHCSR_MEMFAULTENA (1u << 16)
+#define SHCSR_BUSFAULTENA (1u << 17)
+#define SHCSR_USGFAULTENA (1u << 18)
+#define SCR_SEVONPEND   (1u << 4)
+
+static void arb_dirty(core_t *c);
+
+/* ---- timing ----------------------------------------------------------------------------- */
+/* fixed-point conversions: multiplications only, no 128-bit division on the hot path */
+emu_time_t core_now(const core_t *c)
+{
+    unsigned __int128 d = (unsigned __int128)(c->cycles - c->cycles_base) * c->ps_per_cycle_fx;
+    return c->time_base + (emu_time_t)(d >> 32);
+}
+
+static uint64_t cycles_at(const core_t *c, emu_time_t t)
+{
+    if (t <= c->time_base)
+        return c->cycles_base;
+    unsigned __int128 d = (unsigned __int128)(t - c->time_base) * c->cycles_per_ps_fx;
+    return c->cycles_base + (uint64_t)(d >> 64);
+}
+
+static void set_rate(core_t *c, uint64_t hz)
+{
+    c->hz = hz;
+    c->ps_per_cycle_fx = (uint64_t)(((unsigned __int128)PS_PER_S << 32) / hz);
+    c->cycles_per_ps_fx = (uint64_t)(((unsigned __int128)hz << 64) / PS_PER_S);
+}
+
+static void systick_resched(core_t *c);
+
+void cpu_set_hz(core_t *c, uint64_t hz)
+{
+    if (!hz || hz == c->hz)
+        return;
+    emu_time_t now = core_now(c);
+    c->time_base = now;
+    c->cycles_base = c->cycles;
+    set_rate(c, hz);
+    systick_resched(c);
+}
+
+/* ---- memory --------------------------------------------------------------------------------- */
+static uint32_t ram_get(const uint8_t *p, int size)
+{
+    switch (size) {
+    case 1: return p[0];
+    case 2: { uint16_t v; memcpy(&v, p, 2); return v; }
+    default: { uint32_t v; memcpy(&v, p, 4); return v; }
+    }
+}
+
+static void ram_put(uint8_t *p, int size, uint32_t v)
+{
+    switch (size) {
+    case 1: p[0] = (uint8_t)v; break;
+    case 2: { uint16_t x = (uint16_t)v; memcpy(p, &x, 2); break; }
+    default: memcpy(p, &v, 4); break;
+    }
+}
+
+static void stall(core_t *c, uint32_t addr, const char *what)
+{
+    emu_hwwarn(c->emu, "unreachable-ram-access", "%s: %s 0x%08x while its power domain is off or its clocks are "
+               "gated: the bus stalls (M3 device runs)", c->name, what, addr);
+    c->state = CORE_STALL;
+}
+
+static bool data_fault(core_t *c, uint32_t addr)
+{
+    c->bfar = addr;
+    cpu_fault(c, EXC_BUSFAULT, CFSR_PRECISERR | CFSR_BFARVALID);
+    return false;
+}
+
+static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool write)
+{
+    region_t *r = bus_lookup(c->map, addr);
+    if (!r || addr + (uint32_t)size - 1 - r->base >= r->size) {
+        emu_log(c->emu, LOG_WARN, "%s: %s of unmapped 0x%08x (pc 0x%08x)", c->name, write ? "write" : "read",
+                addr, c->insn_pc);
+        return data_fault(c, addr);
+    }
+    switch (r->kind) {
+    case REG_RAM:
+    case REG_ROM: {
+        if (!ram_reachable(r->ram, r->ram_off + (addr - r->base)) && c->emu->ram_sync)
+            c->emu->ram_sync(c->emu, core_now(c));
+        if (!ram_reachable(r->ram, r->ram_off + (addr - r->base))) {
+            stall(c, addr, write ? "write" : "read");
+            return false;
+        }
+        if (!write)                              /* stores go through the write buffer without waiting */
+            c->stall += r->ram->wait;
+        if (r->ram->gated_banks || c->nwatch) c->data_size = c->data2_size = 0;  /* bank gating / watchpoints */
+        else {
+        if (c->data_base != r->base || !c->data_size) {   /* keep the previous region as the second entry */
+            c->data2_ptr = c->data_ptr; c->data2_base = c->data_base; c->data2_size = c->data_size;
+            c->data2_wait = c->data_wait; c->data2_writable = c->data_writable;
+            c->data2_ram = c->data_ram; c->data2_ramoff = c->data_ramoff;
+        }
+        c->data_ram = r->ram;
+        c->data_ramoff = r->ram_off;
+        c->data_ptr = r->ram->data + r->ram_off;   /* remember the region for the inline fast path */
+        c->data_base = r->base;
+        c->data_size = r->size;
+        c->data_wait = r->ram->wait;
+        c->data_writable = r->kind == REG_RAM;
+        }
+        uint8_t *p = r->ram->data + r->ram_off + (addr - r->base);
+        if (write) {
+            if (r->kind == REG_ROM) return data_fault(c, addr);
+            if (c->nwatch) {
+                for (unsigned i = 0; i < c->nwatch; i++) {
+                    uint32_t w = c->watch[i];
+                    if (addr > w + 3 || addr + (uint32_t)size <= w) continue;
+                    uint8_t *wp = p - (addr - w);
+                    uint32_t old = ram_get(wp, 4);
+                    ram_put(p, size, *v);
+                    ram_written(r->ram, r->ram_off + (addr - r->base), (uint32_t)size);
+                    uint32_t now = ram_get(wp, 4);
+                    if (now != old)
+                        emu_log(c->emu, LOG_INFO, "%s: watch 0x%08x: 0x%08x -> 0x%08x by pc 0x%08x lr 0x%08x",
+                                c->name, w, old, now, c->insn_pc, c->r[14]);
+                }
+            }
+            ram_put(p, size, *v);
+            ram_written(r->ram, r->ram_off + (addr - r->base), (uint32_t)size);
+        } else {
+            *v = ram_get(p, size);
+        }
+        return true;
+    }
+    case REG_DEV: {
+        device_t *d = r->dev;
+        c->bus_err = false;
+        uint32_t off = addr - d->base;
+        if (write) {
+            if (d->write) d->write(d->ctx, c, off, *v, size);
+        } else {
+            *v = d->read ? d->read(d->ctx, c, off, size) : 0;
+        }
+        if (c->state == CORE_STALL) return false;
+        if (c->bus_err) return data_fault(c, addr);
+        return true;
+    }
+    case REG_BITBAND: {
+        uint32_t n = (addr - r->base) >> 2;
+        uint32_t byte = r->bb_target + (n >> 3), bit = n & 7, b;
+        if (!bus_access(c, byte, 1, &b, false)) return false;
+        if (write) {
+            b = (*v & 1) ? (b | (1u << bit)) : (b & ~(1u << bit));
+            return bus_access(c, byte, 1, &b, true);
+        }
+        *v = (b >> bit) & 1;
+        return true;
+    }
+    default:
+        return data_fault(c, addr);
+    }
+}
+
+bool mem_read_slow(core_t *c, uint32_t addr, int size)
+{
+    uint32_t *v = &c->mv;
+    if ((addr & (uint32_t)(size - 1)) && (c->ccr & CCR_UNALIGN_TRP)) {
+        cpu_fault(c, EXC_USAGEFAULT, CFSR_UNALIGNED);
+        return false;
+    }
+    return bus_access(c, addr, size, v, false);
+}
+
+bool mem_write_slow(core_t *c, uint32_t addr, int size, uint32_t v)
+{
+    if ((addr & (uint32_t)(size - 1)) && (c->ccr & CCR_UNALIGN_TRP)) {
+        cpu_fault(c, EXC_USAGEFAULT, CFSR_UNALIGNED);
+        return false;
+    }
+    if (c->excl_valid && addr == c->excl_addr) {
+        /* a store by this core to the monitored address does not clear the
+         * local monitor on the M3; nothing to do */
+    }
+    return bus_access(c, addr, size, &v, true);
+}
+
+int32_t mem_fetch16_slow(core_t *c, uint32_t addr)
+{
+    uint16_t hwv = 0, *hw = &hwv;
+    region_t *r = bus_lookup(c->map, addr);
+    if (r && (r->kind == REG_RAM || r->kind == REG_ROM) && addr + 1 - r->base < r->size) {
+        if (!r->exec) {
+            c->mmfar = addr;
+            cpu_fault(c, EXC_MEMMANAGE, CFSR_IACCVIOL);
+            return -1;
+        }
+        if (!ram_reachable(r->ram, r->ram_off + (addr - r->base)) && c->emu->ram_sync)
+            c->emu->ram_sync(c->emu, core_now(c));
+        if (!ram_reachable(r->ram, r->ram_off + (addr - r->base))) { stall(c, addr, "instruction fetch from"); return -1; }
+        uint16_t v;
+        memcpy(&v, r->ram->data + r->ram_off + (addr - r->base), 2);
+        *hw = v;
+        c->fetch_base = r->base;
+        c->fetch_size = r->size;
+        c->fetch_ptr = r->ram->data + r->ram_off;
+        c->fetch_wait = r->ram->wait;
+        c->fetch_ram = r->ram;
+        c->fetch_dc = dc_for_region(r->ram, r->ram_off);
+        return hwv;
+    }
+    if (addr >= 0x40000000u && addr < 0x60000000u) {          /* XN in the default memory map */
+        cpu_fault(c, EXC_MEMMANAGE, CFSR_IACCVIOL);
+        return -1;
+    }
+    if (addr >= 0xE0000000u) {
+        cpu_fault(c, EXC_MEMMANAGE, CFSR_IACCVIOL);
+        return -1;
+    }
+    emu_log(c->emu, LOG_WARN, "%s: instruction fetch from unmapped 0x%08x", c->name, addr);
+    cpu_fault(c, EXC_BUSFAULT, CFSR_IBUSERR);
+    return -1;
+}
+
+bool cpu_read32(core_t *c, uint32_t addr, uint32_t *v) { return bus_access(c, addr, 4, v, false); }
+bool cpu_write32(core_t *c, uint32_t addr, uint32_t v) { return bus_access(c, addr, 4, &v, true); }
+
+/* ---- priorities ------------------------------------------------------------------------------ */
+static int group_mask(const core_t *c)
+{
+    unsigned sub_bits = c->aircr_prigroup + 1;   /* PRIGROUP n: bits [n:0] are subpriority */
+    return (int)(0xFFu << sub_bits) & 0xFF;
+}
+
+static int exc_group(const core_t *c, unsigned exc)
+{
+    if (exc == EXC_RESET) return -3;
+    if (exc == EXC_NMI) return -2;
+    if (exc == EXC_HARDFAULT) return -1;
+    return c->pri[exc] & group_mask(c);
+}
+
+static int exec_priority(const core_t *c, bool ignore_primask)
+{
+    int ep = 256;
+    for (unsigned e = 1; e < EXC_COUNT; e++)
+        if (c->active[e]) {
+            int g = exc_group(c, e);
+            if (g < ep) ep = g;
+        }
+    if (c->basepri) {
+        int b = (int)c->basepri & group_mask(c);
+        if (b < ep) ep = b;
+    }
+    if (c->primask && !ignore_primask && ep > 0) ep = 0;
+    if (c->faultmask) ep = -1;
+    return ep;
+}
+
+static bool exc_enabled(const core_t *c, unsigned e)
+{
+    if (e >= EXC_IRQ0) return c->enabled[e];
+    return true;
+}
+
+/* highest-priority pending exception, or 0 */
+static unsigned pending_best(const core_t *c, int *grp)
+{
+    unsigned best = 0;
+    int bg = 1000, bs = 1000;
+    for (unsigned e = 2; e < EXC_COUNT; e++) {
+        if (!c->pending[e] || !exc_enabled(c, e)) continue;
+        int g = exc_group(c, e), s = e <= EXC_HARDFAULT ? 0 : (c->pri[e] & ~group_mask(c) & 0xFF);
+        if (g < bg || (g == bg && s < bs)) { best = e; bg = g; bs = s; }
+    }
+    *grp = bg;
+    return best;
+}
+
+static uint8_t pri_mask(const core_t *c)
+{
+    return (uint8_t)(0xFFu << (8 - c->prio_bits));
+}
+
+/* ---- stack pointer banking ----------------------------------------------------------------- */
+static bool using_psp(const core_t *c) { return c->ipsr == 0 && (c->control & 2); }
+static void sp_out(core_t *c) { if (using_psp(c)) c->psp = c->r[13]; else c->msp = c->r[13]; }
+static void sp_in(core_t *c) { c->r[13] = using_psp(c) ? c->psp : c->msp; }
+
+static uint32_t xpsr(const core_t *c)
+{
+    uint32_t it = c->itstate;
+    return apsr_get(c) | (c->ipsr & 0x1FF) | ((uint32_t)c->tbit << 24) | ((it & 3) << 25) |
+           ((it >> 2) << 10);
+}
+
+/* ---- exception entry / return --------------------------------------------------------------------- */
+static void lockup(core_t *c, const char *why)
+{
+    emu_log(c->emu, LOG_ERR, "%s: LOCKUP (%s) at pc 0x%08x", c->name, why, c->insn_pc);
+    cpu_dump(c, LOG_ERR);
+    c->state = CORE_LOCKUP;
+}
+
+static void exc_entry(core_t *c, unsigned exc, uint32_t ret)
+{
+    sp_out(c);
+    uint32_t sp = using_psp(c) ? c->psp : c->msp;
+    bool align = (c->ccr & CCR_STKALIGN) && (sp & 4);
+    uint32_t frame = (sp - 0x20) & ~(align ? 4u : 0u);
+    uint32_t xp = xpsr(c) | (align ? (1u << 9) : 0);
+    uint32_t vals[8] = { c->r[0], c->r[1], c->r[2], c->r[3], c->r[12], c->r[14], ret, xp };
+    for (int i = 0; i < 8; i++)
+        if (!bus_access(c, frame + 4u * (unsigned)i, 4, &vals[i], true)) {
+            if (c->state == CORE_STALL) return;
+            lockup(c, "fault while stacking");
+            return;
+        }
+    if (using_psp(c)) c->psp = frame; else c->msp = frame;
+    uint32_t excret = c->ipsr ? 0xFFFFFFF1u : (using_psp(c) ? 0xFFFFFFFDu : 0xFFFFFFF9u);
+
+    uint32_t vec;
+    if (!bus_access(c, (c->vtor & ~0x7Fu) + 4u * exc, 4, &vec, false)) {
+        if (c->state == CORE_STALL) return;
+        lockup(c, "vector fetch failed");
+        return;
+    }
+    c->ipsr = exc;
+    c->control &= ~2u;                           /* handler mode always uses MSP */
+    sp_in(c);
+    c->r[14] = excret;
+    c->r[15] = vec & ~1u;
+    c->tbit = vec & 1;
+    c->itstate = 0;
+    c->pending[exc] = false;
+    c->active[exc] = true;
+    c->excl_valid = false;
+    arb_dirty(c);
+}
+
+static void exc_return(core_t *c, uint32_t excret)
+{
+    unsigned low = excret & 0xF;
+    unsigned exc = c->ipsr;
+    if ((excret & 0x0FFFFFF0u) != 0x0FFFFFF0u || (low != 1 && low != 9 && low != 0xD) || !c->active[exc]) {
+        c->r[15] = excret & ~1u;
+        cpu_fault(c, EXC_USAGEFAULT, CFSR_INVPC);
+        return;
+    }
+    c->active[exc] = false;
+    if (exc != EXC_NMI)
+        c->faultmask = 0;                        /* FAULTMASK clears on return from anything but NMI */
+    sp_out(c);
+    bool to_psp = low == 0xD;
+    uint32_t frame = to_psp ? c->psp : c->msp;
+    uint32_t v[8];
+    for (int i = 0; i < 8; i++)
+        if (!bus_access(c, frame + 4u * (unsigned)i, 4, &v[i], false)) {
+            if (c->state == CORE_STALL) return;
+            lockup(c, "fault while unstacking");
+            return;
+        }
+    frame += 0x20 + (((v[7] >> 9) & 1) && (c->ccr & CCR_STKALIGN) ? 4u : 0u);
+    if (to_psp) c->psp = frame; else c->msp = frame;
+    c->r[0] = v[0]; c->r[1] = v[1]; c->r[2] = v[2]; c->r[3] = v[3];
+    c->r[12] = v[4]; c->r[14] = v[5]; c->r[15] = v[6] & ~1u;
+    apsr_set(c, v[7]);
+    c->tbit = (v[7] >> 24) & 1;
+    c->itstate = (uint8_t)(((v[7] >> 25) & 3) | (((v[7] >> 10) & 0x3F) << 2));
+    c->it_written = true;
+    if (low == 1) {
+        c->ipsr = v[7] & 0x1FF;
+        if (!c->ipsr) { cpu_fault(c, EXC_USAGEFAULT, CFSR_INVPC); return; }
+    } else {
+        c->ipsr = 0;
+        c->control = (c->control & ~2u) | (to_psp ? 2u : 0u);
+    }
+    sp_in(c);
+    c->excl_valid = false;
+    /* level-sensitive lines still asserted pend again */
+    for (unsigned i = 0; i < IRQ_LINES; i++)
+        if (c->irq_level[i] && !c->active[EXC_IRQ0 + i])
+            c->pending[EXC_IRQ0 + i] = true;
+    arb_dirty(c);
+}
+
+void cpu_bx_write_pc(core_t *c, uint32_t v)
+{
+    if (c->ipsr && (v & 0xF0000000u) == 0xF0000000u) {
+        exc_return(c, v);
+        return;
+    }
+    c->tbit = v & 1;
+    c->r[15] = v & ~1u;
+}
+
+/* configurable faults escalate to HardFault when disabled or masked */
+void cpu_fault(core_t *c, unsigned exc, uint32_t bits)
+{
+    c->last_fault_pc = c->insn_pc;
+    if (exc == EXC_BUSFAULT || exc == EXC_MEMMANAGE || exc == EXC_USAGEFAULT)
+        c->cfsr |= bits;
+    uint32_t ena = exc == EXC_MEMMANAGE ? SHCSR_MEMFAULTENA : exc == EXC_BUSFAULT ? SHCSR_BUSFAULTENA :
+                   exc == EXC_USAGEFAULT ? SHCSR_USGFAULTENA : 0;
+    int ep = exec_priority(c, false);
+    if (exc != EXC_HARDFAULT && (!(c->shcsr & ena) || exc_group(c, exc) >= ep)) {
+        c->hfsr |= HFSR_FORCED;
+        exc = EXC_HARDFAULT;
+    }
+    if (exc == EXC_HARDFAULT && ep <= -1) {
+        lockup(c, "fault at priority -1 or above");
+        return;
+    }
+    emu_log(c->emu, LOG_DEBUG, "%s: fault -> exception %u at pc 0x%08x (CFSR 0x%08x)", c->name, exc,
+            c->insn_pc, c->cfsr);
+    exc_entry(c, exc, c->insn_pc);
+}
+
+void cpu_svc(core_t *c)
+{
+    int ep = exec_priority(c, false);
+    if (exc_group(c, EXC_SVCALL) >= ep) {        /* SVC while masked: HardFault */
+        c->hfsr |= HFSR_FORCED;
+        if (ep <= -1) { lockup(c, "SVC at priority -1"); return; }
+        exc_entry(c, EXC_HARDFAULT, c->insn_pc);
+        return;
+    }
+    /* SVC returns to the next instruction: the stacked ITSTATE is the one for that instruction */
+    if (c->itstate & 0xF)
+        c->itstate = (c->itstate & 7) ? (uint8_t)((c->itstate & 0xE0) | ((c->itstate << 1) & 0x1F)) : 0;
+    exc_entry(c, EXC_SVCALL, c->r[15]);
+    c->it_written = true;
+}
+
+void cpu_bkpt(core_t *c, unsigned imm)
+{
+    emu_log(c->emu, LOG_INFO, "%s: BKPT #%u at 0x%08x: core halted", c->name, imm, c->insn_pc);
+    c->r[15] = c->insn_pc;
+    c->state = CORE_HELD;
+}
+
+/* ---- arbitration -------------------------------------------------------------------------------------- */
+/* Arbitration runs only after something that can change its outcome: a new
+ * pending exception, an enable or priority write, a mask change, an exception
+ * entry or return. */
+static void arb_dirty(core_t *c) { c->arb = true; }
+
+/* take a pending exception if one preempts; returns true if taken */
+static bool take_pending(core_t *c)
+{
+    int g;
+    c->arb = false;
+    unsigned e = pending_best(c, &g);
+    if (!e || g >= exec_priority(c, false))
+        return false;
+    exc_entry(c, e, c->r[15]);
+    return true;
+}
+
+static bool wake_condition(core_t *c)
+{
+    int g;
+    unsigned e = pending_best(c, &g);
+    if (e && g < exec_priority(c, true))
+        return true;
+    if (c->scr & SCR_SEVONPEND)
+        for (unsigned i = EXC_IRQ0; i < EXC_COUNT; i++)
+            if (c->pending[i]) return true;
+    return false;
+}
+
+void cpu_check_wake(core_t *c)
+{
+    if (c->state == CORE_SLEEP && (wake_condition(c) || c->event_reg)) {
+        if (c->event_reg) c->event_reg = false;
+        c->state = CORE_RUN;
+        if (c->emu) emu_core_woken(c->emu, c);
+    }
+}
+
+void cpu_set_pending(core_t *c, unsigned exc)
+{
+    if (exc < EXC_COUNT) {
+        c->pending[exc] = true;
+        arb_dirty(c);
+        cpu_check_wake(c);
+    }
+}
+
+void cpu_set_irq(core_t *c, unsigned line, bool level)
+{
+    if (line >= IRQ_LINES) return;
+    c->irq_level[line] = level;
+    if (level && !c->active[EXC_IRQ0 + line])
+        cpu_set_pending(c, EXC_IRQ0 + line);
+}
+
+void cpu_sev(core_t *c)
+{
+    c->event_reg = true;
+    cpu_check_wake(c);
+}
+
+void cpu_wfi(core_t *c)
+{
+    if (!wake_condition(c))
+        c->state = CORE_SLEEP;
+}
+
+void cpu_wfe(core_t *c)
+{
+    if (c->event_reg) { c->event_reg = false; return; }
+    if (!wake_condition(c))
+        c->state = CORE_SLEEP;
+}
+
+extern void emu_sev_others(emu_t *e, core_t *from);
+void cpu_sev_all(core_t *c)
+{
+    emu_sev_others(c->emu, c);
+}
+
+/* ---- special registers ----------------------------------------------------------------------------------- */
+bool cpu_privileged(const core_t *c) { return c->ipsr || !(c->control & 1); }
+
+uint32_t cpu_mrs(core_t *c, unsigned sysm)
+{
+    switch (sysm) {
+    case 0: return apsr_get(c);
+    case 1: return apsr_get(c) | (c->ipsr & 0x1FF);
+    case 2: return apsr_get(c);
+    case 3: return apsr_get(c) | (c->ipsr & 0x1FF);
+    case 5: return c->ipsr & 0x1FF;
+    case 6: return 0;
+    case 7: return c->ipsr & 0x1FF;
+    case 8: sp_out(c); return cpu_privileged(c) ? c->msp : 0;
+    case 9: sp_out(c); return cpu_privileged(c) ? c->psp : 0;
+    case 16: return c->primask;
+    case 17: case 18: return c->basepri;
+    case 19: return c->faultmask;
+    case 20: return c->control & 3;
+    default: return 0;
+    }
+}
+
+void cpu_msr(core_t *c, unsigned sysm, unsigned mask, uint32_t v)
+{
+    if (sysm <= 3) {
+        if (mask & 2) apsr_set(c, v);
+        return;
+    }
+    if (!cpu_privileged(c)) return;
+    switch (sysm) {
+    case 8: sp_out(c); c->msp = v & ~3u; sp_in(c); break;
+    case 9: sp_out(c); c->psp = v & ~3u; sp_in(c); break;
+    case 16: c->primask = v & 1; break;
+    case 17: c->basepri = v & pri_mask(c); break;
+    case 18: {
+        uint32_t b = v & pri_mask(c);
+        if (b && (!c->basepri || b < c->basepri)) c->basepri = b;
+        break;
+    }
+    case 19: if (exec_priority(c, false) > -1) c->faultmask = v & 1; break;
+    case 20:
+        sp_out(c);
+        c->control = (c->control & ~1u) | (v & 1);
+        if (!c->ipsr) c->control = (c->control & ~2u) | (v & 2);
+        sp_in(c);
+        break;
+    default: break;
+    }
+    arb_dirty(c);
+}
+
+void cpu_cps(core_t *c, bool disable, bool i, bool f)
+{
+    if (!cpu_privileged(c)) return;
+    if (i) c->primask = disable;
+    if (f) {
+        if (!disable) c->faultmask = 0;
+        else if (exec_priority(c, false) > -1) c->faultmask = 1;
+    }
+    arb_dirty(c);
+    if (!disable) cpu_check_wake(c);
+}
+
+/* ---- SysTick --------------------------------------------------------------------------------------------- */
+extern uint64_t emu_systick_ext_hz(emu_t *e, core_t *c);
+
+static uint64_t systick_hz(core_t *c)
+{
+    return (c->syst_csr & 4) ? c->hz : emu_systick_ext_hz(c->emu, c);
+}
+
+/* ticks of the SysTick clock elapsed since syst_base_time */
+static uint64_t systick_ticks(core_t *c, emu_time_t now)
+{
+    uint64_t hz = systick_hz(c);
+    if (!hz || now <= c->syst_base_time) return 0;
+    return (uint64_t)((unsigned __int128)(now - c->syst_base_time) * hz / PS_PER_S);
+}
+
+static uint32_t systick_value(core_t *c, emu_time_t now, uint64_t *zeros)
+{
+    uint64_t n = systick_ticks(c, now), v = c->syst_cvr, p = (uint64_t)c->syst_rvr + 1;
+    *zeros = 0;
+    if (!(c->syst_csr & 1)) return c->syst_cvr;
+    uint64_t first = v ? v : p;
+    if (v == 0 && c->syst_rvr == 0) return 0;
+    if (n < first) return (uint32_t)(v ? v - n : c->syst_rvr - (n - 1));
+    *zeros = 1 + (n - first) / p;
+    uint64_t since = (n - first) % p;           /* ticks after the last zero */
+    return since == 0 ? 0 : (uint32_t)(c->syst_rvr - (since - 1));
+}
+
+static void systick_event(emu_t *e, void *arg);
+
+static void systick_rebase(core_t *c, emu_time_t now)
+{
+    uint64_t z;
+    uint32_t v = systick_value(c, now, &z);
+    if (z) c->syst_csr |= 1u << 16;              /* COUNTFLAG */
+    c->syst_cvr = v;
+    c->syst_base_time = now;
+}
+
+static void systick_resched(core_t *c)
+{
+    emu_time_t now = core_now(c);
+    systick_rebase(c, now);
+    event_cancel(c->emu, &c->syst_event);
+    if (!(c->syst_csr & 1)) return;
+    uint64_t hz = systick_hz(c);
+    if (!hz || (c->syst_cvr == 0 && c->syst_rvr == 0)) return;
+    uint64_t first = c->syst_cvr ? c->syst_cvr : (uint64_t)c->syst_rvr + 1;
+    emu_time_t dt = (emu_time_t)(((unsigned __int128)first * PS_PER_S + hz - 1) / hz);
+    event_schedule(c->emu, &c->syst_event, now + dt);
+}
+
+static void systick_event(emu_t *e, void *arg)
+{
+    core_t *c = arg;
+    (void)e;
+    systick_rebase(c, c->syst_event.when);
+    if (c->syst_csr & 2)
+        cpu_set_pending(c, EXC_SYSTICK);
+    /* next zero: one full period later */
+    uint64_t hz = systick_hz(c);
+    if ((c->syst_csr & 1) && hz && c->syst_rvr) {
+        emu_time_t dt = (emu_time_t)(((unsigned __int128)((uint64_t)c->syst_rvr + 1) * PS_PER_S + hz - 1) / hz);
+        event_schedule(c->emu, &c->syst_event, c->syst_event.when + dt);
+    }
+}
+
+/* ---- System Control Space ----------------------------------------------------------------------------------- */
+static uint32_t shcsr_read(core_t *c)
+{
+    uint32_t v = c->shcsr & (SHCSR_MEMFAULTENA | SHCSR_BUSFAULTENA | SHCSR_USGFAULTENA);
+    v |= c->active[EXC_MEMMANAGE] << 0 | c->active[EXC_BUSFAULT] << 1 | c->active[EXC_USAGEFAULT] << 3 |
+         c->active[EXC_SVCALL] << 7 | c->active[EXC_DEBUGMON] << 8 | c->active[EXC_PENDSV] << 10 |
+         c->active[EXC_SYSTICK] << 11 | c->pending[EXC_USAGEFAULT] << 12 | c->pending[EXC_MEMMANAGE] << 13 |
+         c->pending[EXC_BUSFAULT] << 14 | c->pending[EXC_SVCALL] << 15;
+    return v;
+}
+
+static uint32_t scs_read32(core_t *c, uint32_t off)
+{
+    if (off >= 0x100 && off < 0x140) {           /* ISER */
+        unsigned base = (off - 0x100) * 8, v = 0;
+        for (unsigned i = 0; i < 32 && base + i < IRQ_LINES; i++) v |= (unsigned)c->enabled[EXC_IRQ0 + base + i] << i;
+        return v;
+    }
+    if (off >= 0x180 && off < 0x1C0) return scs_read32(c, off - 0x80);
+    if (off >= 0x200 && off < 0x240) {           /* ISPR */
+        unsigned base = (off - 0x200) * 8, v = 0;
+        for (unsigned i = 0; i < 32 && base + i < IRQ_LINES; i++) v |= (unsigned)c->pending[EXC_IRQ0 + base + i] << i;
+        return v;
+    }
+    if (off >= 0x280 && off < 0x2C0) return scs_read32(c, off - 0x80);
+    if (off >= 0x300 && off < 0x340) {           /* IABR */
+        unsigned base = (off - 0x300) * 8, v = 0;
+        for (unsigned i = 0; i < 32 && base + i < IRQ_LINES; i++) v |= (unsigned)c->active[EXC_IRQ0 + base + i] << i;
+        return v;
+    }
+    if (off >= 0x400 && off < 0x400 + IRQ_LINES) {
+        uint32_t v = 0;
+        for (unsigned i = 0; i < 4; i++) v |= (uint32_t)c->pri[EXC_IRQ0 + off - 0x400 + i] << (8 * i);
+        return v;
+    }
+    if (off >= 0xD18 && off < 0xD24) {
+        uint32_t v = 0;
+        for (unsigned i = 0; i < 4; i++) v |= (uint32_t)c->pri[4 + off - 0xD18 + i] << (8 * i);
+        return v;
+    }
+    switch (off) {
+    case 0x004: return 7;                        /* ICTR: INTLINESNUM as read on the device (core B: 7) */
+    case 0x008: return c->actlr;
+    case 0x010: {
+        uint64_t z;
+        systick_value(c, core_now(c), &z);
+        systick_rebase(c, core_now(c));
+        uint32_t v = c->syst_csr;
+        c->syst_csr &= ~(1u << 16);
+        (void)z;
+        return v;
+    }
+    case 0x014: return c->syst_rvr;
+    case 0x018: { uint64_t z; return systick_value(c, core_now(c), &z); }
+    case 0x01C: return 0;                        /* SYST_CALIB: not described for the RKNanoD */
+    case 0xD00: return 0x412FC230u;              /* Cortex-M3 r2p0 */
+    case 0xD04: {
+        int g;
+        unsigned best = pending_best(c, &g), rettobase = 1, isrpend = 0;
+        unsigned nact = 0;
+        for (unsigned e = 1; e < EXC_COUNT; e++) if (c->active[e]) nact++;
+        if (nact > 1) rettobase = 0;
+        for (unsigned i = EXC_IRQ0; i < EXC_COUNT; i++) if (c->pending[i]) isrpend = 1;
+        return (c->ipsr & 0x1FF) | (rettobase << 11) | ((best & 0x1FF) << 12) | (isrpend << 22) |
+               ((unsigned)c->pending[EXC_SYSTICK] << 26) | ((unsigned)c->pending[EXC_PENDSV] << 28) |
+               ((unsigned)c->pending[EXC_NMI] << 31);
+    }
+    case 0xD08: return c->vtor;
+    case 0xD0C: return 0xFA050000u | (c->aircr_prigroup << 8);
+    case 0xD10: return c->scr;
+    case 0xD14: return c->ccr;
+    case 0xD24: return shcsr_read(c);
+    case 0xD28: return c->cfsr;
+    case 0xD2C: return c->hfsr;
+    case 0xD30: return 0;
+    case 0xD34: return c->mmfar;
+    case 0xD38: return c->bfar;
+    case 0xD3C: return 0;
+    case 0xD40: return 0x00000030u;              /* ID_PFR0 */
+    case 0xD44: return 0x00000200u;
+    case 0xD48: return 0x00100000u;
+    case 0xD4C: return 0;
+    case 0xD50: return 0x00000030u;
+    case 0xD54: case 0xD58: case 0xD5C: return 0;
+    case 0xD60: return 0x01141110u;
+    case 0xD64: return 0x02111000u;
+    case 0xD68: return 0x21112231u;
+    case 0xD6C: return 0x01111110u;
+    case 0xD70: return 0x01310102u;
+    case 0xD90: return 0;                        /* MPU_TYPE: no MPU on either core */
+    default: return 0;
+    }
+}
+
+static void bits_apply(core_t *c, bool *arr, uint32_t off0, uint32_t off, uint32_t v, bool set)
+{
+    unsigned base = (off - off0) * 8;
+    for (unsigned i = 0; i < 32 && base + i < IRQ_LINES; i++)
+        if (v & (1u << i)) arr[EXC_IRQ0 + base + i] = set;
+    (void)c;
+}
+
+static void scs_write32(core_t *c, uint32_t off, uint32_t v)
+{
+    if (off >= 0x100 && off < 0x140) { bits_apply(c, c->enabled, 0x100, off, v, true); goto upd; }
+    if (off >= 0x180 && off < 0x1C0) { bits_apply(c, c->enabled, 0x180, off, v, false); goto upd; }
+    if (off >= 0x200 && off < 0x240) { bits_apply(c, c->pending, 0x200, off, v, true); goto upd; }
+    if (off >= 0x280 && off < 0x2C0) { bits_apply(c, c->pending, 0x280, off, v, false); goto upd; }
+    if (off >= 0x400 && off < 0x400 + IRQ_LINES) {
+        for (unsigned i = 0; i < 4; i++) c->pri[EXC_IRQ0 + off - 0x400 + i] = (uint8_t)(v >> (8 * i)) & pri_mask(c);
+        goto upd;
+    }
+    if (off >= 0xD18 && off < 0xD24) {
+        for (unsigned i = 0; i < 4; i++) c->pri[4 + off - 0xD18 + i] = (uint8_t)(v >> (8 * i)) & pri_mask(c);
+        goto upd;
+    }
+    switch (off) {
+    case 0x008: c->actlr = v & 7; return;
+    case 0x010:
+        systick_rebase(c, core_now(c));
+        c->syst_csr = (c->syst_csr & (1u << 16)) | (v & 7);
+        systick_resched(c);
+        return;
+    case 0x014: systick_rebase(c, core_now(c)); c->syst_rvr = v & 0xFFFFFF; systick_resched(c); return;
+    case 0x018:
+        c->syst_cvr = 0;
+        c->syst_base_time = core_now(c);
+        c->syst_csr &= ~(1u << 16);
+        systick_resched(c);
+        return;
+    case 0xD04:
+        if (v & (1u << 31)) c->pending[EXC_NMI] = true;
+        if (v & (1u << 28)) c->pending[EXC_PENDSV] = true;
+        if (v & (1u << 27)) c->pending[EXC_PENDSV] = false;
+        if (v & (1u << 26)) c->pending[EXC_SYSTICK] = true;
+        if (v & (1u << 25)) c->pending[EXC_SYSTICK] = false;
+        goto upd;
+    case 0xD08: c->vtor = v & 0x3FFFFF80u; return;
+    case 0xD0C:
+        if ((v >> 16) != 0x05FA) return;
+        c->aircr_prigroup = (v >> 8) & 7;
+        if (v & 2)                               /* VECTCLRACTIVE */
+            for (unsigned e = 0; e < EXC_COUNT; e++) c->active[e] = false;
+        if (v & 4)
+            emu_request_reset(c->emu, "AIRCR.SYSRESETREQ");
+        if (v & 1)
+            emu_request_reset(c->emu, "AIRCR.VECTRESET");
+        goto upd;
+    case 0xD10: c->scr = v & 0x16; return;
+    case 0xD14: c->ccr = (v & 0x31B) | 0; c->unalign_trp = c->ccr & CCR_UNALIGN_TRP; return;
+    case 0xD24:
+        c->shcsr = v & (SHCSR_MEMFAULTENA | SHCSR_BUSFAULTENA | SHCSR_USGFAULTENA);
+        c->active[EXC_MEMMANAGE] = v & 1; c->active[EXC_BUSFAULT] = v & 2; c->active[EXC_USAGEFAULT] = v & 8;
+        c->active[EXC_SVCALL] = v & 0x80; c->active[EXC_DEBUGMON] = v & 0x100; c->active[EXC_PENDSV] = v & 0x400;
+        c->active[EXC_SYSTICK] = v & 0x800;
+        c->pending[EXC_USAGEFAULT] = v & 0x1000; c->pending[EXC_MEMMANAGE] = v & 0x2000;
+        c->pending[EXC_BUSFAULT] = v & 0x4000; c->pending[EXC_SVCALL] = v & 0x8000;
+        goto upd;
+    case 0xD28: c->cfsr &= ~v; return;
+    case 0xD2C: c->hfsr &= ~v; return;
+    case 0xD34: c->mmfar = v; return;
+    case 0xD38: c->bfar = v; return;
+    case 0xF00: if ((v & 0x1FF) < IRQ_LINES) c->pending[EXC_IRQ0 + (v & 0x1FF)] = true; goto upd;
+    default: return;
+    }
+upd:
+    arb_dirty(c);
+    cpu_check_wake(c);
+}
+
+static uint32_t scs_read(void *ctx, core_t *acc, uint32_t off, int size)
+{
+    core_t *c = ctx;
+    (void)acc;
+    if (!cpu_privileged(c)) { c->bus_err = true; return 0; }
+    uint32_t w = scs_read32(c, off & ~3u);
+    unsigned sh = (off & 3) * 8;
+    return size == 4 ? w : (w >> sh) & (size == 2 ? 0xFFFFu : 0xFFu);
+}
+
+static void scs_write(void *ctx, core_t *acc, uint32_t off, uint32_t v, int size)
+{
+    core_t *c = ctx;
+    (void)acc;
+    if (!cpu_privileged(c)) { c->bus_err = true; return; }
+    if (size == 4) { scs_write32(c, off, v); return; }
+    /* byte / halfword: priority bytes, CFSR sub-registers */
+    uint32_t a = off & ~3u, sh = (off & 3) * 8, m = (size == 2 ? 0xFFFFu : 0xFFu) << sh;
+    if ((a >= 0x400 && a < 0x400 + IRQ_LINES) || (a >= 0xD18 && a < 0xD24)) {
+        uint8_t *p = a >= 0xD18 ? &c->pri[4 + a - 0xD18] : &c->pri[EXC_IRQ0 + a - 0x400];
+        for (int i = 0; i < size; i++) p[(off & 3) + (unsigned)i] = (uint8_t)(v >> (8 * i)) & pri_mask(c);
+        arb_dirty(c);
+        return;
+    }
+    if (a == 0xD28) { c->cfsr &= ~((v << sh) & m); return; }
+    uint32_t w = scs_read32(c, a);
+    scs_write32(c, a, (w & ~m) | ((v << sh) & m));
+}
+
+device_t *scs_device(core_t *c)
+{
+    static device_t devs[2];
+    device_t *d = &devs[c->id & 1];
+    d->name = "scs";
+    d->base = 0xE000E000u;
+    d->size = 0x1000;
+    d->ctx = c;
+    d->read = scs_read;
+    d->write = scs_write;
+    return d;
+}
+
+/* ---- init / reset / run -------------------------------------------------------------------------------------- */
+void cpu_init(core_t *c, emu_t *e, unsigned id, const char *name, bus_map_t *map)
+{
+    memset(c, 0, sizeof *c);
+    c->emu = e;
+    c->id = id;
+    c->name = name;
+    c->map = map;
+    set_rate(c, 24000000u);
+    c->prio_bits = 5;
+    event_init(&c->syst_event, systick_event, c);
+    c->state = CORE_HELD;
+}
+
+void cpu_reset(core_t *c, uint32_t vtor)
+{
+    emu_time_t now = core_now(c);
+    event_cancel(c->emu, &c->syst_event);
+    memset(c->r, 0, sizeof c->r);
+    memset(c->pri, 0, sizeof c->pri);
+    memset(c->pending, 0, sizeof c->pending);
+    memset(c->active, 0, sizeof c->active);
+    memset(c->enabled, 0, sizeof c->enabled);
+    apsr_set(c, 0); c->ipsr = 0; c->itstate = 0;
+    c->primask = c->faultmask = c->basepri = c->control = 0;
+    c->vtor = vtor;
+    c->aircr_prigroup = 0; c->scr = 0; c->ccr = CCR_STKALIGN; c->shcsr = 0;
+    c->cfsr = c->hfsr = c->mmfar = c->bfar = c->actlr = 0;
+    c->syst_csr = 0; c->syst_rvr = 0; c->syst_cvr = 0; c->syst_base_time = now;
+    c->excl_valid = false;
+    c->event_reg = false;
+    c->arb = true;
+    c->time_base = now;
+    c->cycles_base = c->cycles;
+    c->fetch_size = 0;
+    c->data_size = c->data2_size = 0;
+    c->unalign_trp = false;
+    uint32_t sp = 0, pc = 0;
+    c->state = CORE_RUN;
+    if (!cpu_read32(c, vtor, &sp) || !cpu_read32(c, vtor + 4, &pc)) {
+        emu_log(c->emu, LOG_ERR, "%s: cannot read the reset vector at 0x%08x", c->name, vtor);
+        c->state = CORE_LOCKUP;
+        return;
+    }
+    c->msp = sp & ~3u;
+    c->psp = 0;
+    c->r[13] = c->msp;
+    c->r[14] = 0xFFFFFFFFu;
+    c->r[15] = pc & ~1u;
+    c->tbit = pc & 1;
+}
+
+unsigned cpu_step(core_t *c)
+{
+    if (c->arb && take_pending(c))
+        return 12;                               /* exception entry latency */
+    c->stall = 0;
+    unsigned cyc = exec_one(c);
+    return (cyc ? cyc : 1) + c->stall;
+}
+
+bool cpu_can_run(const core_t *c, emu_time_t until) { return cycles_at(c, until) > c->cycles; }
+
+void cpu_run(core_t *c, emu_time_t until)
+{
+    uint64_t target = cycles_at(c, until);
+    while (c->cycles < target) {
+        if (c->emu->step_until < until) {        /* the step was shortened while running */
+            until = c->emu->step_until;
+            target = cycles_at(c, until);
+            if (c->cycles >= target) break;
+        }
+        if (c->state != CORE_RUN)
+            return;                              /* asleep: the clock follows the step end (or a wake-up) */
+        if (c->arb && take_pending(c)) {
+            c->cycles += 12;                     /* exception entry latency */
+            continue;
+        }
+        c->arb = false;
+        if (c->ntrace) {                         /* debugging: one instruction at a time, check the PC */
+            uint64_t t2 = c->cycles + 64 < target ? c->cycles + 64 : target;
+            while (c->cycles < t2 && c->state == CORE_RUN && !c->arb) {
+                uint32_t pc = c->r[15] & ~1u;
+                for (unsigned i = 0; i < c->ntrace; i++)
+                    if (pc == c->trace_pc[i] && c->trace_hits < 2000000) {
+                        c->trace_hits++;
+                        emu_log(c->emu, LOG_INFO, "%s: at 0x%08x  r0 %08x r1 %08x r2 %08x r3 %08x lr %08x sp %08x "
+                                "apsr %08x it %02x ipsr %u t %llu", c->name, pc, c->r[0], c->r[1], c->r[2], c->r[3],
+                                c->r[14], c->r[13], apsr_get(c), c->itstate, c->ipsr,
+                                (unsigned long long)core_now(c));
+                    }
+                exec_run(c, c->cycles + 1);
+            }
+            continue;
+        }
+        if (c->prof_pc) {                        /* profiling: sample the PC every ~1000 cycles */
+            uint64_t t2 = c->cycles + 997 < target ? c->cycles + 997 : target;
+            exec_run(c, t2);
+            if (c->cycles >= t2 && c->prof_n < c->prof_cap) c->prof_pc[c->prof_n++] = c->r[15];
+            continue;
+        }
+        exec_run(c, target);
+    }
+}
+
+const char *cpu_state_name(core_state_t s)
+{
+    static const char *n[] = { "run", "sleep", "held", "lockup", "stall" };
+    return s <= CORE_STALL ? n[s] : "?";
+}
+
+void cpu_dump(core_t *c, int level)
+{
+    emu_log(c->emu, level, "%s: r0 %08x r1 %08x r2 %08x r3 %08x r4 %08x r5 %08x r6 %08x r7 %08x", c->name,
+            c->r[0], c->r[1], c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7]);
+    emu_log(c->emu, level, "%s: r8 %08x r9 %08x r10 %08x r11 %08x r12 %08x sp %08x lr %08x pc %08x", c->name,
+            c->r[8], c->r[9], c->r[10], c->r[11], c->r[12], c->r[13], c->r[14], c->r[15]);
+    emu_log(c->emu, level, "%s: xpsr %08x msp %08x psp %08x primask %u basepri %02x faultmask %u control %u "
+            "CFSR %08x HFSR %08x BFAR %08x state %s", c->name, xpsr(c), c->msp, c->psp, c->primask, c->basepri,
+            c->faultmask, c->control, c->cfsr, c->hfsr, c->bfar, cpu_state_name(c->state));
+}

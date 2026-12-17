@@ -1,0 +1,425 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/* ap30emu command line (headless front end). */
+#include <errno.h>
+#include <stdio.h>
+#include <time.h>
+#include <stdlib.h>
+#include <string.h>
+#include "emu_int.h"
+#include "soc/soc.h"
+#include "board/board.h"
+#include "board/panel.h"
+#include "util/png.h"
+#include "front/front.h"
+#include "front/input.h"
+#include "front/audio.h"
+#include "storage/disk.h"
+#include "storage/layout.h"
+#include "storage/sdcard.h"
+
+static void usage(FILE *f)
+{
+    fprintf(f,
+        "usage: ap30emu IMAGE.IMG [options]\n"
+        "  --headless          no window (default when built without SDL3)\n"
+        "  --zoom N            window scale (default 3)\n"
+        "  --speed X           emulated seconds per wall second in the window (default 1)\n"
+        "  --mask / --lines    start with the glass mask / outline lines shown (F2 / F3)\n"
+        "  --until TIME        stop after TIME of emulated time (e.g. 30s, 500ms; default 10s headless,\n"
+        "                      no limit in the window)\n"
+        "  --fw2               boot as if from FW2 (PMU_SYS_REG3 marker 0x18CF)\n"
+        "  --battery MV        battery voltage (default 3950 mV)\n"
+        "  --vbus              USB power connected from the start\n"
+        "  --headphone-35 / --headphone-44 / --microsd   plugged / inserted from the start\n"
+        "  --dac-hp-detect J   jack wired to the CS43198's HP_DETECT pin: none (default), 3.5 or 4.4\n"
+        "  --input FILE        timed input script (see docs: '1.5s press a', '3s wheel +5', ...)\n"
+        "  --config FILE       configuration (default ./ap30emu.toml, then ~/.config/ap30emu/config.toml)\n"
+        "  --print-config      print the configuration in effect (TOML) and exit\n"
+        "  --emmc FILE         internal flash from a raw dump (read-only; default: built from the image)\n"
+        "  --sd FILE           microSD card image (read-only; implies --microsd; default card: blank 1 GiB FAT32)\n"
+        "  --wav FILE          write the DAC output to FILE (32-bit float stereo WAV; a rate change starts FILE-2.wav)\n"
+        "  --no-audio          no sound in the window\n"
+        "  --rtc \"Y-M-D H:M:S\" RTC time at power-on (default: the host's local time)\n"
+        "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (debugging)\n"
+        "  --watch A[,A..]     log every CPU store that changes one of these words (debugging; slow)\n"
+        "  --sd-dir DIR        microSD card built from a host directory (FAT32, long names; implies --microsd)\n"
+        "  --export-sd FILE / --export-emmc FILE   at exit, write the card / internal flash as seen by the\n"
+        "                      firmware (base + its writes) to a sparse raw image\n"
+        "  --profile FILE      write core A / B PC samples (every ~1000 cycles) as 'core pc count' lines\n"
+        "  --persist DIR       keep what the firmware writes in DIR/internal.cow and DIR/microsd-<card>.cow\n"
+        "                      (one per card) across runs\n"
+        "                      (backing files are never written; without --persist writes vanish at exit)\n"
+        "  --quantum TIME      longest slice a core runs ahead (default 250ns)\n"
+        "  --gpio-trace FILE   write GPIO output transitions to FILE\n"
+        "  --dump-frame T:FILE write the panel picture (296x240 PNG) at emulated time T (repeatable)\n"
+        "  --dump-on-exit FILE write the panel picture when the run ends\n"
+        "  --dump-every T:PREFIX  write the panel picture every T of emulated time as PREFIXnnnnnn.png\n"
+        "                      (T = scan: at the end of every panel scan pass)\n"
+        "  --no-jit            interpreter only (default on x86-64: hot code is compiled to host code)\n"
+        "  --no-tearing        show panel memory directly (default: rows appear as the 59.9 Hz scan reaches them)\n"
+        "  --log-level N       0 error, 1 warn, 2 info (default), 3 debug\n"
+        "  --log FILE          write the log to FILE instead of stderr\n"
+        "  --strict            stop (exit 3) at the first hardware warning\n"
+        "  --stop-on-reset     stop (exit 4) at the first system reset after boot\n"
+        "  -h, --help          this text\n"
+        "Exit status: 0 time limit reached, 1 usage, 2 image rejected, 3 strict warning,\n"
+        "             4 reset (with --stop-on-reset), 5 core A locked up / halted, 6 powered off.\n");
+}
+
+static bool parse_time(const char *s, emu_time_t *out)
+{
+    char *end;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (errno || end == s || v < 0) return false;
+    double mul = (double)PS_PER_S;
+    if (!strcmp(end, "ms")) mul = (double)PS_PER_MS;
+    else if (!strcmp(end, "us")) mul = (double)PS_PER_US;
+    else if (!strcmp(end, "ns")) mul = 1000.0;
+    else if (*end && strcmp(end, "s")) return false;
+    *out = (emu_time_t)(v * mul + 0.5);
+    return true;
+}
+
+static uint8_t *read_file(const char *path, size_t *size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = n > 0 ? malloc((size_t)n) : 0;
+    if (buf && fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); buf = 0; }
+    fclose(f);
+    *size = buf ? (size_t)n : 0;
+    return buf;
+}
+
+int main(int argc, char **argv)
+{
+    const char *image = 0, *gpio_trace = 0, *logpath = 0;
+    emu_time_t until = 10 * PS_PER_S, quantum = 0;   /* 0: keep emu_new's default (250 ns) */
+    int log_level = LOG_INFO;
+    bool strict = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
+    unsigned battery = 0, zoom = 0;
+    int dac_hp = -2;                             /* -2: not given */
+    double speed = 0;
+    bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
+    const char *profile_path = 0;
+    const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *export_path[2] = { 0, 0 };
+    bool no_audio = false, no_tearing = false, no_jit = false;
+    long long rtc_secs = -1;
+    const char *config_path = 0, *input_path = 0, *emmc_path = 0, *sd_path = 0, *persist = 0, *sd_dir = 0;
+    gui_opts_t go = { .zoom = 3, .overlays = 0, .speed = 1.0, .until = 0 };
+    struct { emu_time_t t; const char *path; } dumps[32];
+    unsigned ndumps = 0;
+    const char *dump_exit = 0, *seq_prefix = 0;
+    emu_time_t seq_every = 0, seq_next = 0;
+    unsigned seq_n = 0;
+    bool seq_scan = false;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        const char *v = i + 1 < argc ? argv[i + 1] : 0;
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(stdout); return 0; }
+        else if (!strcmp(a, "--until") && v) { if (!parse_time(v, &until)) goto bad; until_set = true; i++; }
+        else if (!strcmp(a, "--headless")) headless = true;
+        else if (!strcmp(a, "--zoom") && v) { zoom = (unsigned)atoi(v); if (zoom < 1 || zoom > 12) goto bad; i++; }
+        else if (!strcmp(a, "--speed") && v) { speed = atof(v); if (speed <= 0) goto bad; i++; }
+        else if (!strcmp(a, "--mask")) mask = true;
+        else if (!strcmp(a, "--lines")) lines = true;
+        else if (!strcmp(a, "--headphone-35")) hp35 = true;
+        else if (!strcmp(a, "--headphone-44")) hp44 = true;
+        else if (!strcmp(a, "--microsd")) microsd = true;
+        else if (!strcmp(a, "--config") && v) { config_path = v; i++; }
+        else if (!strcmp(a, "--input") && v) { input_path = v; i++; }
+        else if (!strcmp(a, "--print-config")) print_config = true;
+        else if (!strcmp(a, "--emmc") && v) { emmc_path = v; i++; }
+        else if (!strcmp(a, "--sd") && v) { sd_path = v; microsd = true; i++; }
+        else if (!strcmp(a, "--sd-dir") && v) { sd_dir = v; microsd = true; i++; }
+        else if (!strcmp(a, "--export-sd") && v) { export_path[0] = v; i++; }
+        else if (!strcmp(a, "--export-emmc") && v) { export_path[1] = v; i++; }
+        else if (!strcmp(a, "--persist") && v) { persist = v; i++; }
+        else if (!strcmp(a, "--trace-pc") && v) { trace_pcs = v; i++; }
+        else if (!strcmp(a, "--watch") && v) { watch_addrs = v; i++; }
+        else if (!strcmp(a, "--profile") && v) { profile_path = v; i++; }
+        else if (!strcmp(a, "--wav") && v) { wav_path = v; i++; }
+        else if (!strcmp(a, "--no-audio")) no_audio = true;
+        else if (!strcmp(a, "--no-tearing")) no_tearing = true;
+        else if (!strcmp(a, "--no-jit")) no_jit = true;
+        else if (!strcmp(a, "--rtc") && v) {
+            struct tm tm = { 0 };
+            if (sscanf(v, "%d-%d-%d %d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min,
+                       &tm.tm_sec) != 6) goto bad;
+            tm.tm_year -= 1900; tm.tm_mon -= 1;
+            rtc_secs = (long long)timegm(&tm);
+            i++;
+        }
+        else if (!strcmp(a, "--quantum") && v) { if (!parse_time(v, &quantum) || !quantum) goto bad; i++; }
+        else if (!strcmp(a, "--gpio-trace") && v) { gpio_trace = v; i++; }
+        else if (!strcmp(a, "--log") && v) { logpath = v; i++; }
+        else if (!strcmp(a, "--dump-on-exit") && v) { dump_exit = v; i++; }
+        else if (!strcmp(a, "--dump-frame") && v && ndumps < 32) {
+            const char *colon = strchr(v, ':');
+            char tbuf[32];
+            if (!colon || (size_t)(colon - v) >= sizeof tbuf) goto bad;
+            memcpy(tbuf, v, (size_t)(colon - v));
+            tbuf[colon - v] = 0;
+            if (!parse_time(tbuf, &dumps[ndumps].t)) goto bad;
+            dumps[ndumps++].path = colon + 1;
+            i++;
+        }
+        else if (!strcmp(a, "--dump-every") && v) {
+            const char *colon = strchr(v, ':');
+            char tbuf[32];
+            if (!colon || (size_t)(colon - v) >= sizeof tbuf) goto bad;
+            memcpy(tbuf, v, (size_t)(colon - v));
+            tbuf[colon - v] = 0;
+            if (!strcmp(tbuf, "scan")) seq_every = 1, seq_scan = true;
+            else if (!parse_time(tbuf, &seq_every) || !seq_every) goto bad;
+            seq_prefix = colon + 1;
+            i++;
+        }
+        else if (!strcmp(a, "--log-level") && v) { log_level = atoi(v); i++; }
+        else if (!strcmp(a, "--strict")) strict = true;
+        else if (!strcmp(a, "--fw2")) fw2 = true;
+        else if (!strcmp(a, "--battery") && v) { battery = (unsigned)atoi(v); i++; }
+        else if (!strcmp(a, "--dac-hp-detect") && v) {
+            if ((dac_hp = config_dac_hp(v)) < -1) { fprintf(stderr, "ap30emu: --dac-hp-detect: none, 3.5 or 4.4\n"); return 1; }
+            i++;
+        }
+        else if (!strcmp(a, "--vbus")) vbus = true;
+        else if (!strcmp(a, "--stop-on-reset")) stop_on_reset = true;
+        else if (a[0] == '-') goto bad;
+        else if (!image) image = a;
+        else goto bad;
+        continue;
+bad:
+        fprintf(stderr, "ap30emu: bad argument '%s'\n", a);
+        usage(stderr);
+        return 1;
+    }
+    /* configuration: built-in defaults, then the file, then the command line */
+    static config_t cfg;
+    config_defaults(&cfg);
+    char cerr[256];
+    if (config_path) {
+        if (config_load(&cfg, config_path, false, cerr, sizeof cerr)) { fprintf(stderr, "ap30emu: %s\n", cerr); return 1; }
+    } else {
+        char home_cfg[512] = "";
+        const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+        if (xdg && *xdg) snprintf(home_cfg, sizeof home_cfg, "%s/ap30emu/config.toml", xdg);
+        else if (home) snprintf(home_cfg, sizeof home_cfg, "%s/.config/ap30emu/config.toml", home);
+        FILE *probe = fopen("ap30emu.toml", "r");
+        const char *use = probe ? "ap30emu.toml" : home_cfg;
+        if (probe) fclose(probe);
+        if (*use && config_load(&cfg, use, true, cerr, sizeof cerr)) { fprintf(stderr, "ap30emu: %s\n", cerr); return 1; }
+    }
+    if (zoom) cfg.zoom = zoom;
+    if (speed > 0) cfg.speed = speed;
+    if (mask) cfg.mask = true;
+    if (lines) cfg.lines = true;
+    if (battery) cfg.battery_mv = battery;
+    if (vbus) cfg.vbus = true;
+    if (hp35) cfg.hp35 = true;
+    if (hp44) cfg.hp44 = true;
+    if (microsd) cfg.microsd = true;
+    if (dac_hp > -2) cfg.dac_hp = dac_hp;
+    if (print_config) { config_write(&cfg, stdout); return 0; }
+    go.cfg = &cfg;
+    go.zoom = cfg.zoom;
+    go.speed = cfg.speed;
+    go.overlays = (cfg.mask ? OVL_MASK : 0) | (cfg.lines ? OVL_LINES : 0);
+    script_t *script = 0;
+    if (input_path && !(script = script_load(input_path, cerr, sizeof cerr))) { fprintf(stderr, "ap30emu: %s\n", cerr); return 1; }
+    if (!image) { usage(stderr); return 1; }
+
+    emu_t *e = emu_new();
+    e->log_level = log_level;
+    e->strict = strict;
+    e->no_jit = no_jit;
+    if (quantum) e->quantum = quantum;
+    if (logpath && !(e->logf = fopen(logpath, "w"))) { perror(logpath); return 1; }
+    soc_t *s = soc_new(e);
+    s->image = read_file(image, &s->image_size);
+    if (!s->image) { perror(image); return 1; }
+    s->boot_slot = fw2 ? 2 : 1;
+
+    /* storage: internal SD-NAND and the microSD card, copy-on-write over read-only bases */
+    char derr[300], cowpath[2][600] = { "", "" };
+    static sdcard_t cards[2];
+    disk_t *disks[2] = { 0, 0 };
+    if (emmc_path) {
+        FILE *f = fopen(emmc_path, "rb");
+        if (!f) { perror(emmc_path); return 1; }
+        fseek(f, 0, SEEK_END);
+        uint64_t n = (uint64_t)ftell(f) / SECTOR / 1024 * 1024;
+        fclose(f);
+        disks[1] = disk_new("internal flash", n);
+        if (disk_add_file(disks[1], 0, emmc_path, 0, n, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
+    } else {
+        disks[1] = disk_new("internal flash", AP30_FLASH_SECTORS);
+        if (ap30_flash_from_image(disks[1], image, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
+    }
+    if (sd_path) {
+        FILE *f = fopen(sd_path, "rb");
+        if (!f) { perror(sd_path); return 1; }
+        fseek(f, 0, SEEK_END);
+        uint64_t n = (uint64_t)ftell(f) / SECTOR / 1024 * 1024;
+        fclose(f);
+        if (n < 1024) { fprintf(stderr, "ap30emu: %s: too small for an SD card image\n", sd_path); return 1; }
+        disks[0] = disk_new("microSD", n);
+        if (disk_add_file(disks[0], 0, sd_path, 0, n, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
+    } else if (sd_dir) {
+        uint64_t n = fat32_size_for_dir(sd_dir);
+        unsigned nfiles = 0;
+        disks[0] = disk_new("microSD", n);
+        if (fat32_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, derr, sizeof derr, &nfiles)) {
+            fprintf(stderr, "ap30emu: --sd-dir: %s\n", derr);
+            return 1;
+        }
+        emu_log(e, LOG_INFO, "microSD: %u files from %s, %llu MiB card", nfiles, sd_dir, (unsigned long long)(n >> 11));
+    } else {
+        disks[0] = disk_new("microSD", 2097152);                 /* 1 GiB */
+        fat32_make_volume(disks[0], 0, 2097152, 8192, "MICROSD");
+    }
+    for (int k = 0; k < 2; k++) {
+        if (persist) {
+            /* one overlay per microSD card (keyed by its base), one for the internal flash */
+            if (k) snprintf(cowpath[k], sizeof cowpath[k], "%s/internal.cow", persist);
+            else snprintf(cowpath[k], sizeof cowpath[k], "%s/microsd-%016llx.cow", persist,
+                          (unsigned long long)disk_base_id(disks[k]));
+            int lr = disk_load_overlay(disks[k], cowpath[k], derr, sizeof derr);
+            if (lr < 0) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
+            if (lr > 0) emu_log(e, LOG_INFO, "%s: %llu KiB of earlier writes loaded from %s", disk_name(disks[k]),
+                                (unsigned long long)(disk_overlay_bytes(disks[k]) >> 10), cowpath[k]);
+        }
+        sdcard_init(&cards[k], k ? "internal" : "microsd", disks[k]);
+        /* pause between the blocks of a multi-block read: fitted to MUNIX M6b R1's DMA rates (2 MiB as 16 x 256
+         * sectors, 4-bit 48 MHz HS: internal 19.8 MB/s, the one measured microSD 18.9 MB/s) [measured fit] */
+        cards[k].block_gap_ps = k ? 3000 * 1000ull : 4100 * 1000ull;   /* ps */
+        s->card[k] = &cards[k];
+    }
+    s->card_present[1] = true;
+    if (profile_path)
+        for (int k = 0; k < 2; k++) {
+            e->core[k].prof_cap = 1u << 24;
+            e->core[k].prof_pc = malloc(e->core[k].prof_cap * sizeof(uint32_t));
+        }
+    for (const char *p = watch_addrs; p && *p;) {
+        char *end;
+        unsigned long a = strtoul(p, &end, 0);
+        if (end == p) { fprintf(stderr, "ap30emu: --watch: bad address list\n"); return 1; }
+        for (int k = 0; k < 2; k++)
+            if (e->core[k].nwatch < 4) e->core[k].watch[e->core[k].nwatch++] = (uint32_t)a & ~3u;
+        p = *end == ',' ? end + 1 : end;
+    }
+    for (const char *p = trace_pcs; p && *p;) {
+        char *end;
+        unsigned long a = strtoul(p, &end, 0);
+        if (end == p) { fprintf(stderr, "ap30emu: --trace-pc: bad address list\n"); return 1; }
+        for (int k = 0; k < 2; k++)
+            if (e->core[k].ntrace < 8) e->core[k].trace_pc[e->core[k].ntrace++] = (uint32_t)a & ~1u;
+        p = *end == ',' ? end + 1 : end;
+    }
+    FILE *gt = 0;
+    if (gpio_trace) {
+        if (!(gt = fopen(gpio_trace, "w"))) { perror(gpio_trace); return 1; }
+        board_set_gpio_trace(s->board, gt);
+    }
+
+    board_set_battery_mv(s->board, cfg.battery_mv);
+    board_set_vbus(s->board, cfg.vbus);
+    board_set_headphone(s->board, 0, cfg.hp35);
+    board_set_headphone(s->board, 1, cfg.hp44);
+    board_set_dac_hp_detect(s->board, cfg.dac_hp);
+    board_set_sd(s->board, cfg.microsd);
+    if (rtc_secs >= 0) board_set_rtc(s->board, rtc_secs);
+    if (no_tearing) board_set_panel_scan(s->board, false);
+    audio_t *audio = audio_new();
+    if (wav_path && audio_open_wav(audio, wav_path)) { perror(wav_path); return 1; }
+    if (!headless && !no_audio && !audio_open_sdl(audio)) emu_log(e, LOG_WARN, "no sound device: running without audio");
+    board_set_audio_sink(s->board, audio_sink, audio);
+    soc_reset(s, true);
+    if (script) script_start(script, s);
+    if (!headless) {
+        go.until = until_set ? until : 0;
+        go.audio = audio;
+        int grc = gui_run(e, s, &go);
+        emu_report(e);
+        i2s_report(s);
+        i2s0_report(s);
+        audio_close(audio);
+        for (int k = 0; k < 2; k++)
+            if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
+        if (gt) fclose(gt);
+        emu_free(e);
+        return grc;
+    }
+    unsigned resets0 = e->resets;
+    static uint32_t frame[SCREEN_W * SCREEN_H];
+    while (!e->stop && e->now < until) {
+        emu_time_t step = e->now + PS_PER_MS;
+        for (unsigned k = 0; k < ndumps; k++)
+            if (dumps[k].path && dumps[k].t > e->now && dumps[k].t < step) step = dumps[k].t;
+        if (seq_prefix && seq_next < step) step = seq_next > e->now ? seq_next : e->now;
+        emu_run(e, step < until ? step : until);
+        if (seq_prefix && seq_next <= e->now) {
+            char path[4096];
+            snprintf(path, sizeof path, "%s%06u.png", seq_prefix, seq_n++);
+            board_render(s->board, e->now, frame);
+            if (png_write(path, frame, SCREEN_W, SCREEN_H)) { perror(path); seq_prefix = 0; }
+            seq_next = seq_scan ? board_next_pass_end(s->board, e->now + 1) : seq_next + seq_every;
+        }
+        for (unsigned k = 0; k < ndumps; k++)
+            if (dumps[k].path && dumps[k].t <= e->now) {
+                board_render(s->board, e->now, frame);
+                if (png_write(dumps[k].path, frame, SCREEN_W, SCREEN_H)) perror(dumps[k].path);
+                else emu_log(e, LOG_INFO, "frame written to %s (backlight %u per mille)", dumps[k].path,
+                             board_backlight(s->board));
+                dumps[k].path = 0;
+            }
+        core_t *a = &e->core[0];
+        if (a->state == CORE_LOCKUP || a->state == CORE_HELD) {
+            emu_log(e, LOG_ERR, "core A %s: stopping", cpu_state_name(a->state));
+            e->exit_code = 5;
+            break;
+        }
+        if (board_powered_off(s->board)) { e->exit_code = 6; break; }
+        if (stop_on_reset && e->resets != resets0) { e->exit_code = 4; break; }
+    }
+    if (e->exit_code == 0 && e->stop && !e->strict && e->now < until && !script_quit_requested(script))
+        e->exit_code = 2;
+    if (dump_exit) {
+        board_render(s->board, e->now, frame);
+        if (png_write(dump_exit, frame, SCREEN_W, SCREEN_H)) perror(dump_exit);
+    }
+    emu_report(e);
+    if (profile_path) {
+        FILE *pf = fopen(profile_path, "w");
+        if (!pf) perror(profile_path);
+        for (int k = 0; k < 2 && pf; k++)
+            for (uint64_t j = 0; j < e->core[k].prof_n; j++) fprintf(pf, "%d %08x\n", k, e->core[k].prof_pc[j]);
+        if (pf) fclose(pf);
+    }
+    i2s_report(s);
+    i2s0_report(s);
+    uint64_t audible, frames = board_audio_frames(s->board, &audible);
+    if (frames)
+        emu_log(e, LOG_INFO, "audio: %llu frames from I2S1, %llu audible%s", (unsigned long long)frames,
+                (unsigned long long)audible, wav_path ? " (written to the WAV file)" : "");
+    audio_close(audio);
+    for (int k = 0; k < 2; k++) {
+        emu_log(e, LOG_INFO, "%s: %llu sectors read, %llu written%s", disk_name(disks[k]),
+                (unsigned long long)cards[k].reads, (unsigned long long)cards[k].writes,
+                persist ? "" : (cards[k].writes ? " (discarded: no --persist)" : ""));
+        if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
+        if (export_path[k] && disk_export(disks[k], export_path[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
+    }
+    int rc = e->exit_code;
+    if (gt) fclose(gt);
+    if (e->logf) fclose(e->logf);
+    emu_free(e);
+    return rc;
+}

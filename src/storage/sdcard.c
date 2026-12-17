@@ -1,0 +1,326 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+#include <string.h>
+#include "sdcard.h"
+
+enum { ST_IDLE, ST_READY, ST_IDENT, ST_STBY, ST_TRAN, ST_DATA, ST_RCV, ST_PRG, ST_DIS };
+#define R1_ILLEGAL_COMMAND  (1u << 22)
+#define R1_ADDRESS_ERROR    (1u << 30)
+#define R1_OUT_OF_RANGE     (1u << 31)
+#define R1_APP_CMD          (1u << 5)
+#define R1_READY_FOR_DATA   (1u << 8)
+
+void sdcard_init(sdcard_t *c, const char *name, disk_t *d)
+{
+    memset(c, 0, sizeof *c);
+    c->disk = d;
+    snprintf(c->name, sizeof c->name, "%s", name);
+    c->rca_seed = 0x9E3779B9u;
+    for (const char *p = name; *p; p++) c->rca_seed = c->rca_seed * 31 + (uint8_t)*p;
+    sdcard_power_cycle(c);
+}
+
+void sdcard_power_cycle(sdcard_t *c)
+{
+    c->state = ST_IDLE;
+    c->app_cmd = c->ccs = c->hs = c->width4 = c->selected = c->inactive = false;
+    c->rca = 0;
+    c->acmd41_polls = 0;
+    c->status_err = 0;
+    c->data_dir = DATA_NONE;
+}
+
+static uint32_t r1(sdcard_t *c)
+{
+    uint32_t v = c->status_err | ((uint32_t)c->state << 9) | R1_READY_FOR_DATA | (c->app_cmd ? R1_APP_CMD : 0);
+    c->status_err = 0;
+    return v;
+}
+
+/* 128-bit register into RESP0..3 (RESP3 = bits 127:96), CRC7 + end bit in bits 7:0 */
+static uint8_t crc7(const uint8_t *p, unsigned n)
+{
+    uint8_t crc = 0;
+    for (unsigned i = 0; i < n; i++)
+        for (int b = 7; b >= 0; b--) {
+            unsigned bit = ((p[i] >> b) & 1) ^ ((crc >> 6) & 1);
+            crc = (uint8_t)((crc << 1) & 0x7F);
+            if (bit) crc ^= 0x09;
+        }
+    return crc;
+}
+
+static void long_resp(uint8_t reg[16], uint32_t resp[4])
+{
+    reg[15] = (uint8_t)(crc7(reg, 15) << 1 | 1);
+    for (int w = 0; w < 4; w++) {
+        const uint8_t *p = reg + 12 - 4 * w;
+        resp[w] = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    }
+}
+
+static void set_bits(uint8_t reg[16], unsigned hi, unsigned lo, uint32_t v)
+{
+    for (unsigned b = lo; b <= hi; b++) {
+        unsigned byte = 15 - b / 8, bit = b % 8;
+        if ((v >> (b - lo)) & 1) reg[byte] |= (uint8_t)(1u << bit);
+        else reg[byte] &= (uint8_t)~(1u << bit);
+    }
+}
+
+static void cid(sdcard_t *c, uint32_t resp[4])
+{
+    uint8_t r[16] = { 0x00, 'E', 'M', 'A', 'P', '3', '0', 'E', 0x10, 0x12, 0x34, 0x56, 0x78, 0x01, 0x9A, 0 };
+    (void)c;
+    long_resp(r, resp);
+}
+
+static void csd(sdcard_t *c, uint32_t resp[4])
+{
+    uint8_t r[16] = { 0 };
+    uint32_t c_size = (uint32_t)(disk_sectors(c->disk) / 1024) - 1;
+    set_bits(r, 127, 126, 1);                    /* CSD version 2.0 */
+    set_bits(r, 119, 112, 0x0E);                 /* TAAC 1 ms */
+    set_bits(r, 103, 96, c->hs ? 0x5A : 0x32);   /* TRAN_SPEED 50 / 25 MHz */
+    set_bits(r, 95, 84, 0x5B5);                  /* CCC */
+    set_bits(r, 83, 80, 9);                      /* READ_BL_LEN 512 */
+    set_bits(r, 69, 48, c_size);
+    set_bits(r, 46, 46, 1);                      /* ERASE_BLK_EN */
+    set_bits(r, 45, 39, 0x7F);                   /* SECTOR_SIZE */
+    set_bits(r, 28, 26, 2);                      /* R2W_FACTOR */
+    set_bits(r, 25, 22, 9);                      /* WRITE_BL_LEN 512 */
+    long_resp(r, resp);
+}
+
+static void start_ext(sdcard_t *c, const uint8_t *data, unsigned len)
+{
+    memcpy(c->blk, data, len);
+    c->blk_len = len;
+    c->blk_pos = 0;
+    c->ext_len = len;
+    c->data_dir = DATA_READ;
+    c->state = ST_DATA;
+}
+
+static bool load_block(sdcard_t *c)
+{
+    if (c->lba >= disk_sectors(c->disk)) {
+        c->status_err |= R1_OUT_OF_RANGE;
+        return false;
+    }
+    disk_read(c->disk, c->lba, c->blk, 1);
+    c->reads++;
+    c->blk_len = 512;
+    c->blk_pos = 0;
+    return true;
+}
+
+int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *busy, int *data_dir)
+{
+    *busy = false;
+    *data_dir = DATA_NONE;
+    memset(resp, 0, 16);
+    if (c->inactive) return RESP_NONE;
+    bool acmd = c->app_cmd;
+    c->app_cmd = false;
+    if (acmd) {
+        switch (idx) {
+        case 6:                                  /* SET_BUS_WIDTH */
+            if (c->state != ST_TRAN) break;
+            c->width4 = (arg & 3) == 2;
+            c->app_cmd = true; resp[0] = r1(c); c->app_cmd = false;
+            return RESP_SHORT;
+        case 13: {                               /* SD_STATUS */
+            if (c->state != ST_TRAN) break;
+            c->app_cmd = true; resp[0] = r1(c); c->app_cmd = false;
+            uint8_t st[64] = { 0 };
+            st[0] = c->width4 ? 0x80 : 0x00;
+            st[8] = 2;                           /* speed class 4 */
+            start_ext(c, st, 64);
+            *data_dir = DATA_READ;
+            return RESP_SHORT;
+        }
+        case 22: case 23: case 42:               /* NUM_WR_BLOCKS / SET_WR_BLK_ERASE_COUNT / SET_CLR_CARD_DETECT */
+            if (c->state != ST_TRAN) break;
+            c->app_cmd = true; resp[0] = r1(c); c->app_cmd = false;
+            return RESP_SHORT;
+        case 41:                                 /* SD_SEND_OP_COND */
+            if (c->state != ST_IDLE && c->state != ST_READY) break;
+            if ((arg & 0x00FF8000) == 0 && arg != 0) { c->inactive = true; return RESP_NONE; }
+            if (arg == 0) { resp[0] = 0x00FF8000; return RESP_SHORT; }   /* inquiry */
+            if (++c->acmd41_polls < 3 || !(arg & (1u << 30))) {           /* SDHC needs HCS; else stays busy */
+                resp[0] = 0x00FF8000;
+                return RESP_SHORT;
+            }
+            c->ccs = true;
+            c->state = ST_READY;
+            resp[0] = 0x80000000u | 0x40000000u | 0x00FF8000u;
+            return RESP_SHORT;
+        case 51: {                               /* SEND_SCR */
+            if (c->state != ST_TRAN) break;
+            c->app_cmd = true; resp[0] = r1(c); c->app_cmd = false;
+            uint8_t scr[8] = { 0x02, 0x35, 0x80, 0, 0, 0, 0, 0 };   /* SD 2.0, bus widths 1 and 4 */
+            start_ext(c, scr, 8);
+            *data_dir = DATA_READ;
+            return RESP_SHORT;
+        }
+        default: break;
+        }
+        /* not an application command: handled as the plain command of the same number below */
+    }
+    switch (idx) {
+    case 0:
+        sdcard_power_cycle(c);
+        return RESP_NONE;
+    case 2:
+        if (c->state != ST_READY) break;
+        c->state = ST_IDENT;
+        cid(c, resp);
+        return RESP_LONG;
+    case 3:
+        if (c->state != ST_IDENT && c->state != ST_STBY) break;
+        do {                                     /* a new, non-zero RCA each time */
+            c->rca_seed = c->rca_seed * 1103515245u + 12345u;
+            c->rca = (uint16_t)(c->rca_seed >> 16);
+        } while (!c->rca);
+        c->state = ST_STBY;
+        resp[0] = (uint32_t)c->rca << 16 | (c->state << 9) | R1_READY_FOR_DATA;
+        return RESP_SHORT;
+    case 6: {                                    /* SWITCH_FUNC */
+        if (c->state != ST_TRAN) break;
+        resp[0] = r1(c);
+        unsigned fn = arg & 0xF;
+        uint8_t st[64] = { 0 };
+        st[1] = 0x64;                            /* 100 mA */
+        st[12] = 0x80; st[13] = 0x03;            /* group 1 supports 0 (default) and 1 (high speed) */
+        st[16] = (uint8_t)(fn <= 1 ? fn : 0xF);
+        if (fn == 0xF) st[16] = c->hs ? 1 : 0;   /* no change: report the current one */
+        if ((arg & 0x80000000u) && fn <= 1) c->hs = fn == 1;
+        start_ext(c, st, 64);
+        *data_dir = DATA_READ;
+        return RESP_SHORT;
+    }
+    case 7:                                      /* SELECT / DESELECT */
+        if ((arg >> 16) == c->rca && c->rca && (c->state == ST_STBY || c->state == ST_DIS)) {
+            resp[0] = r1(c);
+            c->state = ST_TRAN;
+            *busy = true;
+            return RESP_SHORT;
+        }
+        if ((arg >> 16) != c->rca && (c->state == ST_TRAN || c->state == ST_DATA)) c->state = ST_STBY;
+        return RESP_NONE;
+    case 8:                                      /* SEND_IF_COND */
+        if (c->state != ST_IDLE) break;
+        if (((arg >> 8) & 0xF) != 1) return RESP_NONE;
+        resp[0] = arg & 0xFFF;
+        return RESP_SHORT;
+    case 9: case 10:
+        if (c->state != ST_STBY || (arg >> 16) != c->rca) break;
+        if (idx == 9) csd(c, resp); else cid(c, resp);
+        return RESP_LONG;
+    case 12:                                     /* STOP_TRANSMISSION */
+        if (c->state != ST_DATA && c->state != ST_RCV) { c->status_err |= R1_ILLEGAL_COMMAND; break; }
+        resp[0] = r1(c);
+        sdcard_data_end(c);
+        *busy = true;
+        return RESP_SHORT;
+    case 13:
+        if ((arg >> 16) != c->rca) break;
+        resp[0] = r1(c);
+        return RESP_SHORT;
+    case 15:
+        c->inactive = true;
+        return RESP_NONE;
+    case 16:
+        if (c->state != ST_TRAN) break;
+        resp[0] = r1(c);
+        return RESP_SHORT;
+    case 17: case 18:
+        if (c->state != ST_TRAN) break;
+        c->lba = c->ccs ? arg : arg / 512;
+        if (c->lba >= disk_sectors(c->disk)) { c->status_err |= R1_OUT_OF_RANGE | R1_ADDRESS_ERROR; resp[0] = r1(c); return RESP_SHORT; }
+        resp[0] = r1(c);
+        c->multi = idx == 18;
+        c->blocks_done = 0;
+        c->ext_len = 0;
+        load_block(c);
+        c->data_dir = DATA_READ;
+        c->state = ST_DATA;
+        *data_dir = DATA_READ;
+        return RESP_SHORT;
+    case 24: case 25:
+        if (c->state != ST_TRAN) break;
+        c->lba = c->ccs ? arg : arg / 512;
+        if (c->lba >= disk_sectors(c->disk)) { c->status_err |= R1_OUT_OF_RANGE | R1_ADDRESS_ERROR; resp[0] = r1(c); return RESP_SHORT; }
+        resp[0] = r1(c);
+        c->multi = idx == 25;
+        c->blocks_done = 0;
+        c->ext_len = 0;
+        c->blk_len = 512;
+        c->blk_pos = 0;
+        c->data_dir = DATA_WRITE;
+        c->state = ST_RCV;
+        *data_dir = DATA_WRITE;
+        return RESP_SHORT;
+    case 32: case 33:                            /* ERASE_WR_BLK_START / END: accepted, erase is a no-op */
+        if (c->state != ST_TRAN) break;
+        resp[0] = r1(c);
+        return RESP_SHORT;
+    case 38:
+        if (c->state != ST_TRAN) break;
+        resp[0] = r1(c);
+        *busy = true;
+        return RESP_SHORT;
+    case 55:                                     /* APP_CMD */
+        if (c->state != ST_IDLE && (arg >> 16) != c->rca) break;
+        c->app_cmd = true;
+        resp[0] = r1(c);
+        c->app_cmd = true;
+        return RESP_SHORT;
+    default:
+        break;
+    }
+    /* illegal in this state or unknown (CMD1, CMD5, ...): no response; flagged in the next R1 */
+    c->status_err |= R1_ILLEGAL_COMMAND;
+    return RESP_NONE;
+}
+
+bool sdcard_read_byte(sdcard_t *c, uint8_t *b)
+{
+    if (c->data_dir != DATA_READ) return false;
+    if (c->blk_pos == c->blk_len) {
+        if (c->ext_len || !c->multi) return false;
+        c->lba++;
+        if (!load_block(c)) return false;
+    }
+    *b = c->blk[c->blk_pos++];
+    if (c->blk_pos == c->blk_len) {
+        c->blocks_done++;
+        if (!c->multi && !c->ext_len) { c->state = ST_TRAN; }
+        if (c->ext_len) { c->state = ST_TRAN; c->data_dir = DATA_NONE; c->ext_len = 0; c->blk_len = 0; }
+    }
+    return true;
+}
+
+bool sdcard_write_byte(sdcard_t *c, uint8_t b)
+{
+    if (c->data_dir != DATA_WRITE) return false;
+    c->blk[c->blk_pos++] = b;
+    if (c->blk_pos == 512) {
+        if (c->lba < disk_sectors(c->disk)) { disk_write(c->disk, c->lba, c->blk, 1); c->writes++; }
+        else c->status_err |= R1_OUT_OF_RANGE;
+        c->lba++;
+        c->blk_pos = 0;
+        c->blocks_done++;
+        if (!c->multi) { c->state = ST_TRAN; c->data_dir = DATA_NONE; }
+    }
+    return true;
+}
+
+void sdcard_data_end(sdcard_t *c)
+{
+    if (c->state == ST_DATA || c->state == ST_RCV) c->state = ST_TRAN;
+    c->data_dir = DATA_NONE;
+    c->blk_pos = c->blk_len = 0;
+    c->ext_len = 0;
+}

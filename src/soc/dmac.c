@@ -1,0 +1,381 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * DMAC1 (0x60000000, 6 channels, IRQ 6) and DMAC2 (0x01070000, 2 channels,
+ * IRQ 40): DesignWare AHB DMAC layout (RKNanoD TRM V1.0 ch8.3; AP30 platform.md
+ * § DMA controllers, display_input.md § DMAC1).
+ *  - channel block stride 0x58: SAR +0, DAR +8, LLP +0x10, CTL +0x18/+0x1C,
+ *    CFG +0x40/+0x44; interrupt groups from +0x2C0 (raw, status, mask with write
+ *    enables in 15:8, clear); DmaCfgReg +0x398 bit 0; ChEnReg +0x3A0 (7:0 enable,
+ *    15:8 write enables);
+ *  - CTL: INT_EN 0, DST_TR_WIDTH 3:1, SRC_TR_WIDTH 6:4, DINC 8:7, SINC 10:9,
+ *    TT_FC 22:20, LLP_DST_EN 27, LLP_SRC_EN 28; CTL_HI: BLOCK_TS 11:0, DONE 12;
+ *  - CFG: CH_SUSP 8, FIFO_EMPTY 9; CFG_HI: DEST_PER 14:11, SRC_PER 10:7;
+ *  - with LLP_SRC_EN or LLP_DST_EN set at enable the channel first loads the item
+ *    at LLP (SAR, DAR, LLP, CTL_LO, CTL_HI); a block whose LLP is 0 ends the
+ *    transfer (the stock driver relies on that with the enables still set).
+ * Timing: an item costs 2 hclk cycles on the bus; a store to the VOP waits while
+ * its FIFO is full (the hardware handshake on request 14); a peripheral that is
+ * not requesting (FIFO full on a write, empty on a read) makes the channel wait
+ * (bus_wait). Transfer types 0-3 (DMAC flow control) are modelled.
+ * Hardware handshaking (CFG_LO HS_SEL_SRC 11 / HS_SEL_DST 10 = 0, interface number in CFG_HI SRC_PER / DEST_PER):
+ * a peripheral connected with dmac_hs_connect is asked before each transaction; a burst request moves
+ * SRC_MSIZE / DEST_MSIZE items (CTL_LO 16:14 / 13:11: 1, 4, 8, ... 256), or what is left of the block, a single
+ * request one item; without a request the channel waits for dmac_hs_request. Interfaces nobody connected (the
+ * VOP's request 14) keep the bus_wait / stall model above.
+ */
+#include <string.h>
+#include "soc.h"
+
+#define MAXCH 6
+
+typedef struct dmach {
+    uint32_t sar, dar, llp, ctl_lo, ctl_hi, cfg_lo, cfg_hi;
+    uint32_t cur_src, cur_dst, left;             /* current block */
+    bool active;
+    bool waiting;                                /* parked until its handshake interface requests */
+    unsigned line;
+    event_t ev;
+    struct dmac *d;
+    unsigned n;
+} dmach_t;
+
+typedef struct dmac {
+    soc_t *soc;
+    const char *name;
+    uint32_t base;
+    unsigned nch, irq;
+    dmach_t ch[MAXCH];
+    uint32_t raw[5], mask[5];                    /* tfr, block, srctran, dsttran, err */
+    uint32_t cfg, chen;
+    core_t master;                               /* bus-master context for device accesses */
+} dmac_t;
+
+static dmac_t g_dmac[2];
+static struct { dma_req_fn fn; void *ctx; } g_hs[2][16];
+
+void dmac_hs_connect(unsigned which, unsigned line, dma_req_fn fn, void *ctx)
+{
+    g_hs[which][line & 15].fn = fn;
+    g_hs[which][line & 15].ctx = ctx;
+}
+
+void dmac_hs_request(soc_t *s, unsigned which, unsigned line, emu_time_t now)
+{
+    dmac_t *d = &g_dmac[which];
+    for (unsigned n = 0; n < d->nch; n++) {
+        dmach_t *c = &d->ch[n];
+        if (c->active && c->waiting && c->line == line) {
+            c->waiting = false;
+            event_schedule(s->emu, &c->ev, now);
+        }
+    }
+}
+
+enum { I_TFR, I_BLOCK, I_SRC, I_DST, I_ERR };
+
+static void update_irq(dmac_t *d)
+{
+    uint32_t any = 0;
+    for (int i = 0; i < 5; i++) any |= d->raw[i] & d->mask[i];
+    irq_set(d->soc->emu, d->irq, any != 0);
+}
+
+/* ---- bus access as a master ---------------------------------------------------------- */
+static void master_at(dmac_t *d, emu_time_t t)
+{
+    core_t *m = &d->master;
+    m->time_base = t;
+    m->cycles_base = m->cycles;
+    uint64_t hz = d->soc->cru.sys_hz ? d->soc->cru.sys_hz : 24000000u;
+    if (hz != m->hz) cpu_set_hz(m, hz);
+    m->time_base = t;
+    m->cycles_base = m->cycles;
+}
+
+static bool dma_access(dmac_t *d, uint32_t addr, int size, uint32_t *v, bool write)
+{
+    core_t *m = &d->master;
+    region_t *r = bus_lookup(d->master.map, addr);
+    if (!r || addr + (uint32_t)size - 1 - r->base >= r->size) return false;
+    if (r->kind == REG_RAM || r->kind == REG_ROM) {
+        if (!ram_reachable(r->ram, r->ram_off + (addr - r->base))) pmu_sync(d->soc, core_now(m));
+        if (!ram_reachable(r->ram, r->ram_off + (addr - r->base))) {
+            emu_hwwarn(d->soc->emu, "dma-unreachable-ram", "%s: access to 0x%08x while its power domain is off or "
+                       "its clocks are gated", d->name, addr);
+            return false;
+        }
+        uint8_t *p = r->ram->data + r->ram_off + (addr - r->base);
+        if (write) {
+            if (r->kind == REG_ROM) return false;
+            const core_t *k = &d->soc->emu->core[0];
+            for (unsigned i = 0; i < k->nwatch; i++)
+                if (addr <= k->watch[i] + 3 && addr + (uint32_t)size > k->watch[i])
+                    emu_log(d->soc->emu, LOG_INFO, "%s: watch 0x%08x: DMA write of 0x%08x at 0x%08x", d->name,
+                            k->watch[i], *v, addr);
+            memcpy(p, v, (size_t)size);
+            ram_written(r->ram, r->ram_off + (addr - r->base), (uint32_t)size);
+        }
+        else { *v = 0; memcpy(v, p, (size_t)size); }
+        return true;
+    }
+    if (r->kind == REG_DEV) {
+        m->bus_err = false;
+        m->insn_pc = 0;
+        if (write) { if (r->dev->write) r->dev->write(r->dev->ctx, m, addr - r->dev->base, *v, size); }
+        else *v = r->dev->read ? r->dev->read(r->dev->ctx, m, addr - r->dev->base, size) : 0;
+        return !m->bus_err;
+    }
+    return false;
+}
+
+/* ---- transfers ---------------------------------------------------------------------------- */
+static unsigned width(uint32_t ctl, int shift) { return 1u << ((ctl >> shift) & 7); }
+
+static int incr(uint32_t ctl, int shift, unsigned w)
+{
+    unsigned m = (ctl >> shift) & 3;
+    return m == 0 ? (int)w : m == 1 ? -(int)w : 0;
+}
+
+static bool load_lli(dmach_t *c, uint32_t addr)
+{
+    uint32_t w[5];
+    for (int i = 0; i < 5; i++)
+        if (!dma_access(c->d, (addr & ~3u) + 4u * (unsigned)i, 4, &w[i], false)) return false;
+    c->sar = w[0]; c->dar = w[1]; c->llp = w[2]; c->ctl_lo = w[3]; c->ctl_hi = w[4];
+    return true;
+}
+
+static void start_block(dmach_t *c)
+{
+    c->cur_src = c->sar;
+    c->cur_dst = c->dar;
+    c->left = c->ctl_hi & 0xFFF;
+}
+
+static void finish(dmach_t *c, bool error)
+{
+    dmac_t *d = c->d;
+    c->active = false;
+    d->chen &= ~(1u << c->n);
+    if (error) d->raw[I_ERR] |= 1u << c->n;
+    else if (c->ctl_lo & 1) d->raw[I_TFR] |= 1u << c->n;
+    update_irq(d);
+}
+
+static void step(emu_t *e, void *arg)
+{
+    dmach_t *c = arg;
+    dmac_t *d = c->d;
+    emu_time_t t = c->ev.when;
+    (void)e;
+    if (!c->active) return;
+    if (c->cfg_lo & (1u << 8)) {                 /* suspended: check again later */
+        event_schedule(d->soc->emu, &c->ev, t + 10 * PS_PER_US);
+        return;
+    }
+    uint64_t hz = d->soc->cru.sys_hz ? d->soc->cru.sys_hz : 24000000u;
+    emu_time_t item_ps = (emu_time_t)(2 * PS_PER_S / hz);
+    unsigned sw = width(c->ctl_lo, 4), dw = width(c->ctl_lo, 1);
+    if (sw != dw) {
+        emu_hwwarn(d->soc->emu, "dma-width-mismatch", "%s ch%u: source width %u != destination width %u (not modelled)",
+                   d->name, c->n, sw, dw);
+        finish(c, true);
+        return;
+    }
+    int si = incr(c->ctl_lo, 9, sw), di = incr(c->ctl_lo, 7, dw);
+    unsigned tt = (c->ctl_lo >> 20) & 7, budget = 64, line = 16, mshift = 0;
+    if ((tt == 2 || tt == 3) && !(c->cfg_lo & (1u << 11))) { line = (c->cfg_hi >> 7) & 15; mshift = 14; }
+    else if (tt == 1 && !(c->cfg_lo & (1u << 10))) { line = (c->cfg_hi >> 11) & 15; mshift = 11; }
+    if (line < 16 && g_hs[d - g_dmac][line].fn) {
+        int r = g_hs[d - g_dmac][line].fn(g_hs[d - g_dmac][line].ctx);
+        if (r == DMA_REQ_NONE) {
+            c->waiting = true;
+            c->line = line;
+            return;
+        }
+        unsigned ms = (c->ctl_lo >> mshift) & 7;
+        budget = r == DMA_REQ_SINGLE ? 1 : ms ? 2u << ms : 1;
+    }
+    for (unsigned k = 0; k < budget && c->left; k++) {
+        uint32_t v;
+        master_at(d, t);
+        bool ok = dma_access(d, c->cur_src, (int)sw, &v, false);
+        if (ok && !d->master.bus_wait)           /* a source that is not ready (empty FIFO) is not written on */
+            ok = dma_access(d, c->cur_dst, (int)dw, &v, true);
+        if (!ok) {
+            emu_log(d->soc->emu, LOG_WARN, "%s ch%u: bus error at 0x%08x -> 0x%08x", d->name, c->n, c->cur_src,
+                    c->cur_dst);
+            finish(c, true);
+            return;
+        }
+        if (d->master.bus_wait) {                     /* peripheral not requesting: retry this item later */
+            d->master.bus_wait = false;
+            event_schedule(d->soc->emu, &c->ev, t + 20 * PS_PER_US);
+            return;
+        }
+        emu_time_t after = core_now(&d->master);      /* includes a VOP FIFO-full wait */
+        t = (after > t ? after : t) + item_ps;
+        c->cur_src += (uint32_t)si;
+        c->cur_dst += (uint32_t)di;
+        c->left--;
+    }
+    if (c->left) {
+        event_schedule(d->soc->emu, &c->ev, t);
+        return;
+    }
+    d->raw[I_BLOCK] |= (c->ctl_lo & 1) ? 1u << c->n : 0;
+    bool chained = (c->ctl_lo & ((1u << 27) | (1u << 28))) && (c->llp & ~3u);
+    if (chained) {
+        if (!load_lli(c, c->llp)) { finish(c, true); return; }
+        start_block(c);
+        update_irq(d);
+        event_schedule(d->soc->emu, &c->ev, t + 5 * item_ps);
+        return;
+    }
+    c->ev.when = t;
+    finish(c, false);
+}
+
+static void enable(dmac_t *d, unsigned n, emu_time_t now)
+{
+    dmach_t *c = &d->ch[n];
+    if (!(d->cfg & 1)) {
+        emu_hwwarn(d->soc->emu, "dma-disabled", "%s: channel %u enabled while DmaCfgReg.DMA_EN = 0", d->name, n);
+        return;
+    }
+    c->active = true;
+    c->waiting = false;
+    master_at(d, now);
+    if ((c->ctl_lo & ((1u << 27) | (1u << 28))) && (c->llp & ~3u)) {
+        if (!load_lli(c, c->llp)) { finish(c, true); return; }
+    }
+    start_block(c);
+    emu_log(d->soc->emu, LOG_DEBUG, "%s ch%u: start 0x%08x -> 0x%08x, %u items of %u bytes, ctl 0x%08x cfg_hi 0x%08x llp 0x%08x",
+            d->name, n, c->sar, c->dar, c->left, width(c->ctl_lo, 4), c->ctl_lo, c->cfg_hi, c->llp);
+    unsigned tt = (c->ctl_lo >> 20) & 7;
+    if (tt > 3)                                  /* 0-3: DMAC flow control (M2M, M2P, P2M, P2P) */
+        emu_hwwarn(d->soc->emu, "dma-transfer-type", "%s ch%u: transfer type %u (peripheral flow control is not "
+                   "modelled)", d->name, n, tt);
+    event_schedule(d->soc->emu, &c->ev, now + 10 * PS_PER_S / (d->soc->cru.sys_hz ? d->soc->cru.sys_hz : 24000000u));
+}
+
+/* ---- registers --------------------------------------------------------------------------------- */
+static uint32_t dmac_read(void *ctx, core_t *cpu, uint32_t off, int size)
+{
+    dmac_t *d = ctx;
+    (void)cpu; (void)size;
+    off &= ~3u;
+    if (off < 0x58u * d->nch) {
+        dmach_t *c = &d->ch[off / 0x58];
+        switch (off % 0x58) {
+        case 0x00: return c->active ? c->cur_src : c->sar;
+        case 0x08: return c->active ? c->cur_dst : c->dar;
+        case 0x10: return c->llp;
+        case 0x18: return c->ctl_lo;
+        case 0x1C: return (c->ctl_hi & 0xFFF) | (c->active ? 0 : (1u << 12));
+        case 0x40: return c->cfg_lo | (1u << 9);    /* FIFO_EMPTY: the model has no channel FIFO */
+        case 0x44: return c->cfg_hi;
+        default: return 0;
+        }
+    }
+    if (off >= 0x2C0 && off < 0x2E8) return d->raw[(off - 0x2C0) / 8];
+    if (off >= 0x2E8 && off < 0x310) { unsigned i = (off - 0x2E8) / 8; return d->raw[i] & d->mask[i]; }
+    if (off >= 0x310 && off < 0x338) return d->mask[(off - 0x310) / 8];
+    if (off == 0x360) {
+        uint32_t s = 0;
+        for (int i = 0; i < 5; i++) if (d->raw[i] & d->mask[i]) s |= 1u << i;
+        return s;
+    }
+    if (off == 0x398) return d->cfg;
+    if (off == 0x3A0) return d->chen;
+    if (off == 0x3F8) return 0x3230322Au;        /* component version: not checked by known software */
+    return 0;
+}
+
+static void dmac_write(void *ctx, core_t *cpu, uint32_t off, uint32_t v, int size)
+{
+    dmac_t *d = ctx;
+    (void)size;
+    off &= ~3u;
+    emu_time_t now = core_now(cpu);
+    if (off < 0x58u * d->nch) {
+        dmach_t *c = &d->ch[off / 0x58];
+        if (c->active && (off % 0x58) != 0x40)
+            emu_hwwarn(d->soc->emu, "dma-reg-while-active", "%s ch%u: register +0x%02x written while the channel "
+                       "is enabled", d->name, c->n, off % 0x58);
+        switch (off % 0x58) {
+        case 0x00: c->sar = v; break;
+        case 0x08: c->dar = v; break;
+        case 0x10: c->llp = v; break;
+        case 0x18: c->ctl_lo = v; break;
+        case 0x1C: c->ctl_hi = v; break;
+        case 0x40: c->cfg_lo = v & ~(1u << 9); break;
+        case 0x44: c->cfg_hi = v; break;
+        default: break;
+        }
+        return;
+    }
+    if (off >= 0x310 && off < 0x338) {           /* masks with write enables */
+        uint32_t *m = &d->mask[(off - 0x310) / 8], we = (v >> 8) & 0xFF;
+        *m = (*m & ~we) | (v & we);
+        update_irq(d);
+        return;
+    }
+    if (off >= 0x338 && off < 0x360) { d->raw[(off - 0x338) / 8] &= ~(v & 0xFF); update_irq(d); return; }
+    if (off == 0x398) { d->cfg = v & 1; return; }
+    if (off == 0x3A0) {
+        uint32_t we = (v >> 8) & ((1u << d->nch) - 1);
+        for (unsigned n = 0; n < d->nch; n++) {
+            if (!(we & (1u << n))) continue;
+            bool on = v & (1u << n);
+            if (on && !(d->chen & (1u << n))) { d->chen |= 1u << n; enable(d, n, now); }
+            else if (!on && (d->chen & (1u << n))) {
+                d->chen &= ~(1u << n);
+                d->ch[n].active = false;
+                event_cancel(d->soc->emu, &d->ch[n].ev);
+            }
+        }
+        return;
+    }
+}
+
+void dmac_init(soc_t *s, device_t *dev, unsigned which)
+{
+    dmac_t *d = &g_dmac[which];
+    memset(d, 0, sizeof *d);
+    d->soc = s;
+    d->name = which ? "dmac2" : "dmac1";
+    d->base = which ? 0x01070000u : 0x60000000u;
+    d->nch = which ? 2 : 6;
+    d->irq = which ? 40 : 6;
+    /* DMAC2 masters through core B's address map. The stock FLAC module hands it HIGHRAM addresses at 0x0100xxxx-
+     * 0x0105xxxx (stream buffer 0x01038948; AP30 dualcore.md § DMA transfer), which both maps hold; core B's
+     * HIGHRAM0 alias at 0 is accepted too [inferred: unknown whether DMAC2 decodes it] */
+    cpu_init(&d->master, s->emu, 2 + which, d->name, s->emu->map[which]);
+    d->master.state = CORE_RUN;
+    for (unsigned n = 0; n < MAXCH; n++) {
+        d->ch[n].d = d;
+        d->ch[n].n = n;
+        event_init(&d->ch[n].ev, step, &d->ch[n]);
+    }
+    dev->name = d->name; dev->base = d->base; dev->size = 0x10000; dev->ctx = d;
+    dev->read = dmac_read; dev->write = dmac_write;
+}
+
+void dmac_reset(soc_t *s, unsigned which)
+{
+    dmac_t *d = &g_dmac[which];
+    for (unsigned n = 0; n < MAXCH; n++) {
+        event_cancel(s->emu, &d->ch[n].ev);
+        dmach_t *c = &d->ch[n];
+        c->sar = c->dar = c->llp = c->ctl_lo = c->cfg_hi = 0;
+        c->ctl_hi = 0; c->cfg_lo = 0; c->active = false;
+    }
+    memset(d->raw, 0, sizeof d->raw);
+    memset(d->mask, 0, sizeof d->mask);
+    d->cfg = 0;
+    d->chen = 0;
+    irq_set(s->emu, d->irq, false);
+}

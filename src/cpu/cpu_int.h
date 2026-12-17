@@ -1,0 +1,134 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/* Internal interface between the executor (exec.c) and the core (cpu.c). */
+#ifndef AP30EMU_CPU_INT_H
+#define AP30EMU_CPU_INT_H
+
+#include "cpu.h"
+
+#include <string.h>
+
+/* ---- decoded-instruction cache (exec.c) ---- */
+typedef unsigned (*exec_fn)(core_t *c, uint32_t h1, uint32_t h2);
+struct dc_entry {
+    exec_fn fn;                                  /* NULL: not decoded */
+    uint16_t h1, h2;
+    uint8_t wide;
+    uint8_t fstall;                              /* 1: a fetch wait is due (a word boundary is crossed) */
+    uint8_t kind;                                /* DC_COMPLEX, DC_SIMPLE or DC_BRANCH: see dc_kind() */
+    uint8_t hits;                                /* run-loop arrivals here without a compiled block (JIT) */
+};
+enum { DC_COMPLEX, DC_SIMPLE, DC_BRANCH };
+void dc_fill(core_t *c, struct dc_entry *e, uint32_t o);   /* decode the entry for fetch offset o */
+
+/* what the JIT can emit inline for an entry (dc_jop); JOP_CALL: call the handler */
+enum {
+    JOP_CALL, JOP_NOP, JOP_MOVS8, JOP_CMP8, JOP_ADDS8, JOP_SUBS8, JOP_ADDSUB3, JOP_SHIFT, JOP_DP16,
+    JOP_MOVHI, JOP_ADDHI, JOP_CMPHI, JOP_SXTH, JOP_SXTB, JOP_UXTH, JOP_UXTB, JOP_ADDSP, JOP_SUBSP, JOP_ADDRSP,
+    JOP_AND_LSL, JOP_BIC_LSL, JOP_ORR_LSL, JOP_EOR_LSL, JOP_ADD_LSL, JOP_SUB_LSL, JOP_MOV_W,
+    JOP_AND_IMM, JOP_BIC_IMM, JOP_ORR_IMM, JOP_EOR_IMM, JOP_ADD_IMM, JOP_SUB_IMM, JOP_MOV_IMM, JOP_MVN_IMM, JOP_CMP_IMM,
+    JOP_BCC, JOP_CBZ, JOP_B16, JOP_BL,
+    JOP_LDST16, JOP_LDST12,
+    JOP_PUSH, JOP_POP, JOP_STM16, JOP_LDM16, JOP_LDM32,  /* multiple loads / stores, same fast path */                      /* single loads / stores: inline RAM fast path, handler otherwise */
+};
+unsigned dc_jop(exec_fn fn);
+uint32_t dc_expand_imm(uint32_t h1, uint32_t h2);
+unsigned dc_it_step(core_t *c, uint32_t h1, uint32_t h2);   /* an instruction inside an IT block */          /* Thumb-2 modified immediate (no carry) */
+
+/* ---- JIT (jit_x64.c; stubs elsewhere) ---- */
+struct jit_block;
+/* run compiled code from c->r[15]: 0 = left normally (c->r[15] is the next PC), 1 = the next instructions must run
+ * in the interpreter (the cycle target falls inside a straight run), -1 = no block here */
+int jit_run(core_t *c, uint64_t target, struct dc_entry *e);
+void jit_invalidate(ram_t *r, uint32_t off, uint32_t len);
+
+/* data access; false = the access faulted (exception already raised) or stalled */
+bool mem_read_slow(core_t *c, uint32_t addr, int size);     /* value in c->mv */
+bool mem_write_slow(core_t *c, uint32_t addr, int size, uint32_t v);
+int32_t mem_fetch16_slow(core_t *c, uint32_t addr);           /* halfword, or -1 */
+
+/* fast paths: RAM in the region of the previous access, no trap on misalignment */
+static inline bool mem_read(core_t *c, uint32_t addr, int size, uint32_t *v)
+{
+    if (!(c->unalign_trp && (addr & (uint32_t)(size - 1)))) {
+        const uint8_t *p = 0;
+        uint32_t o = addr - c->data_base, o2 = addr - c->data2_base;
+        if (o <= c->data_size - (uint32_t)size && c->data_size) { p = c->data_ptr + o; c->stall += c->data_wait; }
+        else if (o2 <= c->data2_size - (uint32_t)size && c->data2_size) { p = c->data2_ptr + o2; c->stall += c->data2_wait; }
+        if (p) {
+            if (size == 4) { uint32_t x; memcpy(&x, p, 4); *v = x; }
+            else if (size == 2) { uint16_t x; memcpy(&x, p, 2); *v = x; }
+            else *v = *p;
+            return true;
+        }
+    }
+    if (!mem_read_slow(c, addr, size)) return false;
+    *v = c->mv;
+    return true;
+}
+
+static inline bool mem_write(core_t *c, uint32_t addr, int size, uint32_t v)
+{
+    uint8_t *p = 0;
+    ram_t *r = 0;
+    uint32_t ro = 0;
+    if (!(c->unalign_trp && (addr & (uint32_t)(size - 1)))) {
+        uint32_t o = addr - c->data_base, o2 = addr - c->data2_base;
+        if (o <= c->data_size - (uint32_t)size && c->data_size && c->data_writable) {
+            p = c->data_ptr + o; r = c->data_ram; ro = c->data_ramoff + o;
+        } else if (o2 <= c->data2_size - (uint32_t)size && c->data2_size && c->data2_writable) {
+            p = c->data2_ptr + o2; r = c->data2_ram; ro = c->data2_ramoff + o2;
+        }
+    }
+    if (p) {
+        if (size == 4) memcpy(p, &v, 4);
+        else if (size == 2) { uint16_t x = (uint16_t)v; memcpy(p, &x, 2); }
+        else *p = (uint8_t)v;
+        ram_written(r, ro, (uint32_t)size);
+        return true;                             /* stores: write buffer, no wait */
+    }
+    return mem_write_slow(c, addr, size, v);
+}
+
+/* halfword at addr, or -1 if the fetch faulted (exception raised) or stalled */
+static inline int32_t mem_fetch16(core_t *c, uint32_t addr)
+{
+    uint32_t o = addr - c->fetch_base;
+    if (o < c->fetch_size - 1 && c->fetch_size) {
+        uint16_t hw;
+        memcpy(&hw, c->fetch_ptr + o, 2);
+        if (!(addr & 2)) c->stall += c->fetch_wait;        /* the core fetches 32-bit words */
+        return hw;
+    }
+    return mem_fetch16_slow(c, addr);
+}
+
+/* instruction handler: halfwords h1 (and h2 for 32-bit encodings); returns cycles, 0 if it faulted */
+/* decoded-instruction entries for a RAM region starting at ram_off (exec.c); NULL if unavailable */
+struct dc_entry *dc_for_region(ram_t *r, uint32_t ram_off);
+
+/* raise a synchronous fault for the instruction at c->insn_pc */
+void cpu_fault(core_t *c, unsigned exc, uint32_t cfsr_bits);
+/* SVC: take exception 11 with the next instruction as return address */
+void cpu_svc(core_t *c);
+/* BKPT: debug halt (reported, core stopped) */
+void cpu_bkpt(core_t *c, unsigned imm);
+
+/* PC writes that may be an exception return or change the Thumb bit */
+void cpu_bx_write_pc(core_t *c, uint32_t v);
+static inline void cpu_branch(core_t *c, uint32_t v) { c->r[15] = v & ~1u; }
+
+/* special registers */
+uint32_t cpu_mrs(core_t *c, unsigned sysm);
+void cpu_msr(core_t *c, unsigned sysm, unsigned mask, uint32_t v);
+void cpu_cps(core_t *c, bool disable, bool i, bool f);
+void cpu_wfi(core_t *c);
+void cpu_wfe(core_t *c);
+void cpu_sev_all(core_t *c);
+bool cpu_privileged(const core_t *c);
+
+/* execute one instruction at c->r[15]; returns the cycles it took (0 if it faulted) */
+unsigned exec_one(core_t *c);
+void exec_run(core_t *c, uint64_t target);
+
+#endif

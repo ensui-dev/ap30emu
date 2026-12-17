@@ -1,0 +1,438 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) the ap30emu contributors
+"""Run the built MUNIX test images headless and check their results (`make check MUNIX=../munix`).
+
+T0: the UART report (first round, ~0.1 s) must show the values the device reported in its
+recorded run. M2: blink code from the GPIO trace, checked against MUNIX docs/m2.md's pass criteria.
+Images the emulator cannot run yet are reported as not supported. Images that are not built are
+skipped. MUNIX is GPL-2.0: this script only runs its images and reads its records as data.
+"""
+import argparse
+import math
+import os
+import re
+import subprocess
+import sys
+import struct
+import tempfile
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EMU = os.path.join(HERE, "..", "build", "ap30emu")
+sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+import blinktrace  # noqa: E402
+
+
+def run(image, until, trace=None, extra=()):
+    cmd = [EMU, image, "--headless", "--until", until, "--log-level", "2"] + list(extra)
+    if trace:
+        cmd += ["--gpio-trace", trace]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    return p.returncode, p.stderr
+
+
+def check_t0(munix):
+    rc, log = run(os.path.join(munix, "build/t0/T0.IMG"), "0.5s")
+    vals = dict(re.findall(r"uart1> T0 (\w+)=(0x[0-9A-F]+)", log))
+    want = {"MPU_DREGION": 0x00, "ICTR": 0x7, "NVIC_IPR_READBACK": 0xF8, "CPUID": 0x412FC230,
+            "PMU_SYS_REG3": 0x18DF, "CORE_MHZ": 0x30}      # as reported by the device (MUNIX tests/results)
+    bad = ["%s=%s (device %#x)" % (k, vals.get(k), v) for k, v in want.items()
+           if k not in vals or int(vals[k], 16) != v]
+    return not bad, "; ".join(bad) or "UART report matches the device's recorded values (%d lines)" % len(vals)
+
+
+def check_t0_keys(munix):
+    """T0 key actions through an input script: Function (left pill) -> bit-band test, Up -> SYSRESETREQ,
+    and the next boot reports the action as surviving in PMU_SYS_REG0 (MUNIX docs/t0.md § Keys)."""
+    with tempfile.TemporaryDirectory() as d:
+        sc = os.path.join(d, "keys.txt")
+        with open(sc, "w") as f:
+            f.write("6s tap function 400ms\n9s tap up 400ms\n11s quit\n")
+        rc, log = run(os.path.join(munix, "build/t0/T0.IMG"), "20s", extra=["--input", sc])
+    want = ["T0 KEY=SELECT", "T0 KEY=UP", "T0 ACTION=SYSRESETREQ", "system reset (AIRCR.SYSRESETREQ)",
+            "T0 PREV_LAST_ACTION=0x00000001", "T0 REG0_ACTION=0x00000001"]
+    missing = [w for w in want if w not in log]
+    return not missing and rc == 0, ("missing: " + "; ".join(missing)) if missing else \
+        "Function and Up via script; SYSRESETREQ; the action survives in PMU_SYS_REG0"
+
+
+def check_m2(munix):
+    with tempfile.TemporaryDirectory() as d:
+        tr = os.path.join(d, "m2.trace")
+        rc, log = run(os.path.join(munix, "build/m2/M2.IMG"), "400s", tr)
+        rounds = blinktrace.decode(blinktrace.pulses(tr, "2_4"))
+    if len(rounds) < 3:
+        return False, "only %d report rounds decoded" % len(rounds)
+    problems, boots = [], []
+    for r in rounds:
+        if len(r) != 6:
+            problems.append("round with %d values" % len(r))
+            continue
+        rec, boot, ipc_min, ipc_avg, notify, late = (int(x, 16) for x in r)
+        boots.append((rec, boot))
+        if rec >> 4 not in (0, 1):
+            problems.append("boot record %02x" % rec)
+        if not (ipc_min <= ipc_avg <= 2400):
+            problems.append("IPC %d / %d ticks" % (ipc_min, ipc_avg))
+        if not notify < ipc_min:
+            problems.append("notify %d not below IPC %d" % (notify, ipc_min))
+        if late > 2400:
+            problems.append("timer lateness %d" % late)
+    wd = [i for i, (rec, boot) in enumerate(boots) if rec == 0x13]
+    if not wd or wd[0] == 0 or boots[wd[0]][1] != boots[wd[0] - 1][1] + 1:
+        problems.append("watchdog test not seen (records %s)" % boots)
+    return not problems, "; ".join(problems) or "rounds %s" % " | ".join(" ".join(r) for r in rounds[:3])
+
+
+def read_png(path):
+    """(w, h, rows of (r, g, b)) from an 8-bit RGB PNG (as ap30emu writes them)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    pos, idat = 8, b""
+    w = h = 0
+    while pos < len(data):
+        n, typ = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        if typ == b"IHDR":
+            w, h = struct.unpack(">II", body[:8])
+        elif typ == b"IDAT":
+            idat += body
+        pos += 12 + n
+    raw = zlib.decompress(idat)
+    rows = []
+    for y in range(h):
+        line = raw[y * (1 + 3 * w) + 1:(y + 1) * (1 + 3 * w)]
+        rows.append([tuple(line[3 * x:3 * x + 3]) for x in range(w)])
+    return w, h, rows
+
+
+def check_m3(munix):
+    """M3 (core B): blink report checked against MUNIX docs/m3.md's pass criteria, and the 'answer' values
+    against the device's recorded run (mailbox probe bits, HIGHRAM retention, exclusives)."""
+    with tempfile.TemporaryDirectory() as d:
+        tr = os.path.join(d, "m3.trace")
+        rc, log = run(os.path.join(munix, "build/m3/M3.IMG"), "600s", tr)
+        rounds = blinktrace.decode(blinktrace.pulses(tr, "2_4"))
+    rounds = [r for r in rounds if len(r) == 22]
+    if not rounds:
+        return False, "no complete 22-value report round decoded"
+    v = [int(x, 16) for x in rounds[0]]
+    prev, fstat, hang, _, skipped = v[0], v[1], v[2], v[3], v[4]
+    problems = []
+    if prev != 0: problems.append("previous boot record %02x" % prev)
+    if hang != 0 or skipped != 0: problems.append("hang point %02x / skipped %02x" % (hang, skipped))
+    if fstat >> 4: problems.append("failed step %X" % (fstat >> 4))
+    if fstat & 4: problems.append("core B locked up")
+    if (v[12] & 0xFF0FFFF0) != 0x410FC230: problems.append("core B CPUID %08x" % v[12])
+    if v[13] not in (0, 8): problems.append("MPU DREGION %d" % v[13])
+    if v[14] >> 4 != 1: problems.append("core B GRF_CPU_ID %d" % (v[14] >> 4))
+    if v[15] >= 0xFFFF or v[21] >= 0xFFFF: problems.append("start / restart not under 2.7 ms")
+    if not 900 <= v[16] <= 1100: problems.append("heartbeat %d" % v[16])
+    if not (v[17] <= v[18] <= 2400): problems.append("echo %d / %d ticks" % (v[17], v[18]))
+    if not v[19] & 1: problems.append("exclusives control run failed")
+    if v[20] != 6: problems.append("fault exception %d" % v[20])
+    device = {1: 0x02, 7: 0x44, 10: 0xFFF, 11: 0x000, 19: 0x01}    # MUNIX tests/results/2026-11-25-m3-ap30.toml
+    diffs = ["value %d = %X (device %X)" % (k + 1, v[k], dv) for k, dv in device.items() if v[k] != dv]
+    if diffs: problems.append("differs from the device: " + ", ".join(diffs))
+    return not problems, "; ".join(problems) or ("pass; READY %.1f us, echo %.1f / %.1f us, restart %.1f us "
+                                                 "(device 36.2 / 42.2 / 42.9 / 295.2)" %
+                                                 (v[15] / 24, v[17] / 24, v[18] / 24, v[21] / 24))
+
+
+def check_m4(munix):
+    """M4 R11's result screen at 4 s: write-mode bands, half-word blocks, edge frame (MUNIX docs/m4.md)."""
+    with tempfile.TemporaryDirectory() as d:
+        png = os.path.join(d, "m4.png")
+        rc, log = run(os.path.join(munix, "build/m4/M4.IMG"), "4.1s", extra=["--strict", "--dump-frame", "4s:" + png])
+        if rc not in (0,):
+            return False, "exit %d (hardware warning or fault):\n%s" % (rc, log[-600:])
+        w, h, px = read_png(png)
+    red, green, blue, white = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)
+    want = []
+    for band_y in (20, 54, 88, 122):                       # bands A, B, C and the byte reference R
+        for x, c in ((80, red), (140, green), (200, blue), (260, white)):
+            want.append((x, band_y, c))
+    want += [(242, 191, blue), (274, 191, red)]            # half-word blocks: B blue, C red (as on the device)
+    want += [(150, 0, white), (150, 239, white), (0, 120, white), (295, 120, white)]   # edge frame
+    bad = ["(%d,%d) %s want %s" % (x, y, px[y][x], c) for x, y, c in want if px[y][x] != c]
+    return not bad, "; ".join(bad) or "bands A/B/C/R, half-word blocks B blue / C red, edge frame: as on the device"
+
+
+def check_m4d(munix):
+    """M4D's result screen (MUNIX docs/m4d.md): write-mode bands flushed by DMA in three modes, the five
+    200 MHz patch rows; no hardware warning (strict). Times are not compared: no device run yet."""
+    with tempfile.TemporaryDirectory() as d:
+        png = os.path.join(d, "m4d.png")
+        rc, log = run(os.path.join(munix, "build/m4d/M4D.IMG"), "30s", extra=["--strict", "--dump-frame", "29s:" + png])
+        if rc != 0:
+            return False, "exit %d:\n%s" % (rc, log[-600:])
+        w, h, px = read_png(png)
+    red, green, blue, white = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)
+    want = []
+    for band_y in (20, 38, 56):                            # bands A HWS, B STK, C W16
+        for x, c in ((90, red), (140, green), (190, blue), (240, white)):
+            want.append((x, band_y, c))
+    for k in range(5):                                     # patch rows at the 200 MHz timings
+        y = 156 + 10 * k + 4
+        for x, c in ((145, red), (175, green), (205, blue), (235, white)):
+            want.append((x, y, c))
+    bad = ["(%d,%d) %s want %s" % (x, y, px[y][x], c) for x, y, c in want if px[y][x] != c]
+    return not bad, "; ".join(bad) or "DMA bands A/B/C and the five 200 MHz patches drawn, no hardware warning"
+
+
+def bar_split(w, h, px):
+    """M4N slow-beat frame: None if no 24-px bar in every column (label screen, bar at the edge), else the split
+    position as a fraction of the width from the right edge (scan order), or -1 for a whole bar"""
+    starts = []
+    for x in range(2, w - 2, 4):
+        col = [sum(px[y][x]) for y in range(h)]
+        med = sorted(col)[h // 2]
+        bright = [y for y in range(h) if col[y] > med + 150]
+        if len(bright) < 16 or bright[-1] - bright[0] > 30:
+            return None
+        starts.append((x, bright[0]))
+    split = -1
+    for (x, a), (_, b) in zip(starts, starts[1:]):
+        if a != b:
+            split = (w - 1 - x) / w
+    return split
+
+
+def check_m4n(munix):
+    """M4N R2 slow beat (MUNIX docs/m4n.md): with frames taken at the end of each panel scan pass, the bar written
+    with the scan every 16.66 ms must split and the split must drift at the device's rate (0.19 screen widths/s
+    in R2; the model gives about 0.17). The sign is not compared (the device record has no convention)."""
+    with tempfile.TemporaryDirectory() as d:
+        rc, log = run(os.path.join(munix, "build/m4n/M4N.IMG"), "32.5s",
+                      extra=["--strict", "--dump-every", "scan:" + os.path.join(d, "f")])
+        if rc != 0:
+            return False, "exit %d:\n%s" % (rc, log[-600:])
+        frames = []
+        for f in sorted(os.listdir(d)):
+            w, h, px = read_png(os.path.join(d, f))
+            frames.append(bar_split(w, h, px))
+    # segments are separated by 1 s label screens: runs of >= 30 frames without a bar
+    segs, cur, gap = [], [], 0
+    for k, sp in enumerate(frames):
+        if sp is None:
+            gap += 1
+            if gap == 30 and cur:
+                segs.append(cur)
+                cur = []
+            continue
+        gap = 0
+        cur.append((k, sp))
+    if len(segs) < 2:
+        return False, "found %d beat segments, want the 16.60 and 16.66 ms ones" % len(segs)
+    seg = segs[1]                                          # 16.66 ms, with the scan
+    period = 16.69e-3
+    d = [(b[1] - a[1]) / ((b[0] - a[0]) * period) for a, b in zip(seg, seg[1:])
+         if b[0] - a[0] == 1 and a[1] >= 0 and b[1] >= 0 and abs(b[1] - a[1]) < 0.2]
+    if len(d) < 50:
+        return False, "16.66 ms: only %d tracked split steps" % len(d)
+    drift = abs(sum(d) / len(d))
+    ok = 0.12 < drift < 0.26
+    return ok, "16.66 ms beat: tear drifts %.2f screen widths/s (device 0.19), split in %d of %d passes" % (
+        drift, sum(1 for _, sp in seg if sp >= 0), len(seg))
+
+
+def check_m6b(munix):
+    """M6b: partition map, both volumes, PIO vs DMA reads and a file CRC (MUNIX docs/m6b.md). With --strict any
+    FIFO under/overrun or other hardware warning fails the run; the DMA reads must come from both host FIFOs
+    through DMAC1's hardware handshake (16 x 256 sectors each at least, no PIO fallback)."""
+    with tempfile.TemporaryDirectory() as d:
+        sd = os.path.join(d, "sd")
+        os.mkdir(sd)
+        x, out = 1, bytearray()
+        for _ in range(3000000 // 4):                      # deterministic 3 MB file, read through its cluster runs
+            x = (x * 1103515245 + 12345) & 0xFFFFFFFF
+            out += struct.pack("<I", x)
+        with open(os.path.join(sd, "big.bin"), "wb") as f:
+            f.write(out)
+        with open(os.path.join(sd, "readme.txt"), "w") as f:
+            f.write("m6b\n")
+        rc, log = run(os.path.join(munix, "build/m6b/M6B.IMG"), "45s",
+                      extra=["--strict", "--log-level", "3", "--sd-dir", sd])
+    if rc != 0:
+        return False, "exit %d (hardware warning or fault):\n%s" % (rc, log[-600:])
+    sdmmc = len(re.findall(r"dmac1 ch\d: start 0x60020200 ", log))
+    emmc = len(re.findall(r"dmac1 ch\d: start 0x60030200 ", log))
+    ok = sdmmc >= 16 and emmc >= 16
+    return ok, "DMA reads through DMAC1 requests 12 / 13: %d microSD, %d internal transfers, no hardware warning" % (
+        sdmmc, emmc)
+
+
+def check_m7a(munix):
+    """M7a: silent CS43198 bring-up (MUNIX docs/m7a.md). The ID read before the audio lines NAKs (DAC unpowered), the
+    driver resets the I2C block after it; the stock line order GPIO2_1, GPIO2_14, 2 ms, GPIO2_2, 1 ms, GPIO1_4
+    powers the DAC; the line test's GPIO2_2 low NAKs once more; the run reaches the headphone-detect part (only after
+    an ID and a marker read back). --strict: a transfer after a NAK without the block reset fails the run."""
+    with tempfile.TemporaryDirectory() as d:
+        tr = os.path.join(d, "m7a.trace")
+        rc, log = run(os.path.join(munix, "build/m7a/M7A.IMG"), "3s", trace=tr,
+                      extra=["--strict", "--log-level", "3"])
+        with open(tr) as f:
+            ev = [(float(t), pin, lv) for t, pin, lv in (l.split() for l in f)]
+    if rc != 0:
+        return False, "exit %d (hardware warning or fault):\n%s" % (rc, log[-600:])
+    naks = len(re.findall(r"i2c1: NAK", log))
+    resets = len(re.findall(r"i2c1: block reset", log))
+    first = {}
+    for t, pin, lv in ev:
+        if lv == "1" and pin in ("2_1", "2_14", "2_2", "1_4") and pin not in first:
+            first[pin] = t
+    bad = []
+    if naks != 2:
+        bad.append("%d NAKs (want 2: before the lines, GPIO2_2 low)" % naks)
+    if resets < naks:
+        bad.append("%d block resets for %d NAKs" % (resets, naks))
+    if "cs43198: headphone detect on" not in log:
+        bad.append("headphone-detect part not reached")
+    if len(first) != 4:
+        bad.append("audio lines not all driven high: %s" % sorted(first))
+    else:
+        g = first["2_2"] - first["2_14"], first["1_4"] - first["2_2"]
+        if not (first["2_1"] <= first["2_14"] and 0.0019 < g[0] < 0.003 and 0.0009 < g[1] < 0.002):
+            bad.append("line order / gaps %s" % (first,))
+    return not bad, "; ".join(bad) or ("DAC NAKs unpowered (%d NAKs, %d block resets), stock line order powers it, "
+                                       "headphone-detect part reached, no hardware warning" % (naks, resets))
+
+
+def wav_tone(path):
+    """(header rate, frames, zero-crossing Hz and peak of the left channel over 0.5 s, 1 s after the sound starts)"""
+    d = open(path, "rb").read()
+    rate, n = struct.unpack("<I", d[24:28])[0], (len(d) - 44) // 8
+    left = struct.unpack("<%df" % (2 * n), d[44:44 + 8 * n])[0::2]
+    start = next((i for i in range(n) if abs(left[i]) > 1e-5), None)
+    if start is None or start + rate * 3 // 2 > n:
+        return rate, n, 0.0, 0.0
+    seg = left[start + rate:start + rate + rate // 2]
+    return rate, n, sum(1 for a, b in zip(seg, seg[1:]) if a < 0 <= b) / 0.5, max(map(abs, seg))
+
+
+def check_m7b(munix):
+    """M7b: first sound (MUNIX docs/m7b.md). Up steps 48 -> 88.2 -> 96 -> 176.4 -> 192 -> 44.1 kHz, 3 s each; per rate
+    one WAV with the image's tone (1000 Hz in the 48 k family, 1102.5 Hz in the 44.1 k family) at -49.1 dBFS
+    (-6 dBFS tone, -40 dB volume, 1.41 V gain). 176.4 kHz runs +0.68 % as on the device (M7b R1: 177606.1 Hz),
+    so its tone is sharp by the same amount. No underrun; the only hardware warning is that PLL setting."""
+    with tempfile.TemporaryDirectory() as d:
+        sc = os.path.join(d, "in.txt")
+        with open(sc, "w") as f:
+            f.write("6s tap up\n9s tap up\n12s tap up\n15s tap up\n18s tap up\n")
+        rc, log = run(os.path.join(munix, "build/m7b/M7B.IMG"), "21.5s",
+                      extra=["--log-level", "3", "--input", sc, "--wav", os.path.join(d, "o.wav")])
+        names = ["o.wav"] + ["o-%d.wav" % k for k in range(2, 7)]
+        got = [wav_tone(os.path.join(d, n)) if os.path.exists(os.path.join(d, n)) else None for n in names]
+    want = [(48000, 1000.0), (88200, 1102.5), (96000, 1000.0), (177606, 1102.5 * 1.006837), (192000, 1000.0),
+            (44100, 1102.5)]
+    bad = []
+    for (rate, hz), g in zip(want, got):
+        if g is None:
+            bad.append("no WAV for %d Hz" % rate)
+            continue
+        r, n, h, peak = g
+        db = 20 * math.log10(peak) if peak > 0 else -999
+        if abs(r - rate) > 2 or abs(h - hz) > 4 or abs(db + 49.1) > 0.5:
+            bad.append("%d Hz: WAV %d Hz, tone %.1f Hz, %.1f dBFS" % (rate, r, h, db))
+    warns = set(re.findall(r"^\[[^]]*\] warn    (\S+) +x\d+", log, re.M))
+    if warns != {"acodec-pll-vco-range"}:
+        bad.append("hardware warnings %s (want only acodec-pll-vco-range)" % sorted(warns))
+    if "underrun" in log:
+        bad.append("underrun")
+    return not bad, "; ".join(bad) or ("six rates, tone and level as on the device, 176.4 kHz at %d Hz (+0.68 %%), "
+                                       "no underrun" % got[3][0])
+
+
+def wav_left(path):
+    d = open(path, "rb").read()
+    rate, n = struct.unpack("<I", d[24:28])[0], (len(d) - 44) // 8
+    return rate, struct.unpack("<%df" % (2 * n), d[44:44 + 8 * n])[0::2]
+
+
+def check_m7c(munix):
+    """M7c: soak, power cycle, mic probe (MUNIX docs/m7c.md, emulator pre-check). The tone (1000 Hz, -49.1 dBFS at
+    48 kHz) plays until B (PCM_MUTE_A / _B) silences it; A steps the probe through its six settings, reading I2S0 RX
+    (the ADC stand-in); Play long powers the path down (DAC supply off, then a NAK) and up again (supply on, TX
+    restarts, muted from its first frame: the image writes the mute before the output lines since 95c71233);
+    Up / Down step to 88.2 kHz and back. No reset, no hardware warning, no underrun."""
+    with tempfile.TemporaryDirectory() as d:
+        sc = os.path.join(d, "in.txt")
+        with open(sc, "w") as f:
+            f.write("3s tap b\n4s tap a\n6s tap a\n8s tap a\n10s tap a\n12s tap a\n14s tap a\n"
+                    "17s tap play 1200ms\n21s tap play 1200ms\n25s tap up\n28s tap down\n")
+        rc, log = run(os.path.join(munix, "build/m7c/M7C.IMG"), "36s",
+                      extra=["--log-level", "3", "--input", sc, "--wav", os.path.join(d, "o.wav")])
+        wavs = {n: wav_left(os.path.join(d, n)) for n in ("o.wav", "o-2.wav", "o-3.wav")
+                if os.path.exists(os.path.join(d, n))}
+    bad = []
+    if rc != 0:
+        bad.append("exit %d" % rc)
+    warns = set(re.findall(r"^\[[^]]*\] warn    (\S+) +x\d+", log, re.M))
+    if warns:
+        bad.append("hardware warnings %s" % sorted(warns))
+    if "system reset" in log or "underrun" in log:
+        bad.append("reset or underrun")
+    ev = [(float(t), m) for t, m in re.findall(r"^\[ *([\d.]+)\] debug (cs43198: supply o\w+|i2c1: NAK|I2S1: TX start)",
+                                               log, re.M)]
+    off = next((t for t, m in ev if m == "cs43198: supply off"), None)
+    nak = off is not None and any(m == "i2c1: NAK" and off < t < off + 0.1 for t, m in ev)
+    on = off is not None and next((t for t, m in ev if m == "cs43198: supply on" and t > off), None)
+    restart = on and any(m == "I2S1: TX start" and on < t < on + 0.5 for t, m in ev)
+    if not (16 < (off or 0) < 19 and nak and restart):
+        bad.append("power cycle: supply off %s, NAK after it %s, supply on %s, TX restart %s" % (off, nak, on, restart))
+    if set(wavs) != {"o.wav", "o-2.wav", "o-3.wav"} or [wavs[n][0] for n in sorted(wavs)] != [88200, 48000, 48000]:
+        bad.append("WAVs %s (want 48 kHz, 88.2 kHz, 48 kHz)" % {n: w[0] for n, w in wavs.items()})
+    else:
+        rate, left = wavs["o.wav"]
+        tone = left[int(1.0 * rate):int(2.5 * rate)]
+        hz = sum(1 for a, b in zip(tone, tone[1:]) if a < 0 <= b) / 1.5
+        db = 20 * math.log10(max(map(abs, tone)) or 1e-12)
+        if abs(hz - 1000) > 4 or abs(db + 49.1) > 0.5:
+            bad.append("tone %.1f Hz %.1f dBFS (want 1000 Hz, -49.1)" % (hz, db))
+        quiet = max(map(abs, left[int(3.0 * rate):]), default=1)     # after B, through the power cycle
+        if quiet > 1e-6 or any(max(map(abs, w[1]), default=0) > 1e-6 for n, w in wavs.items() if n != "o.wav"):
+            bad.append("not silent after B (or after the power-up / rate steps)")
+    m = re.search(r"I2S0: (\d+) words read \((\d+) non-zero", log)
+    if not m or int(m.group(1)) < 100000 or int(m.group(2)) < 0.95 * int(m.group(1)):
+        bad.append("I2S0 receive: %s" % (m.group(0) if m else "no words read"))
+    return not bad, "; ".join(bad) or ("tone until B, silent after; power cycle: supply off %.2f s, NAK, on, TX "
+                                       "restart; 88.2 kHz and back; I2S0 %s words read; no warning, reset or underrun"
+                                       % (off, m.group(1)))
+
+
+CHECKS = [
+    ("t0", "build/t0/T0.IMG", check_t0),
+    ("t0k", "build/t0/T0.IMG", check_t0_keys),
+    ("m2", "build/m2/M2.IMG", check_m2),
+    ("m3", "build/m3/M3.IMG", check_m3),
+    ("m4", "build/m4/M4.IMG", check_m4),
+    ("m4d", "build/m4d/M4D.IMG", check_m4d),
+    ("m4n", "build/m4n/M4N.IMG", check_m4n),
+    ("m6b", "build/m6b/M6B.IMG", check_m6b),
+    ("m7a", "build/m7a/M7A.IMG", check_m7a),
+    ("m7b", "build/m7b/M7B.IMG", check_m7b),
+    ("m7c", "build/m7c/M7C.IMG", check_m7c),
+]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--munix", default=os.path.join(HERE, "..", "..", "munix"))
+    a = ap.parse_args()
+    failed = 0
+    for name, path, fn in CHECKS:
+        img = os.path.join(a.munix, path)
+        if not os.path.exists(img):
+            print("%-4s SKIP  (not built: %s)" % (name, path))
+            continue
+        if fn is None:
+            print("%-4s TODO  (not supported by the emulator yet)" % name)
+            continue
+        ok, msg = fn(a.munix)
+        print("%-4s %s  %s" % (name, "PASS" if ok else "FAIL", msg))
+        failed += not ok
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
