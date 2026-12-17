@@ -27,6 +27,10 @@
 #include <string.h>
 #include "soc.h"
 
+#ifndef M_PI                                     /* not in strict C11 math.h on every host (MinGW) */
+#define M_PI 3.14159265358979323846
+#endif
+
 #define IRQ_SYNTH 1
 #define IRQ_IMDCT 7
 #define HIFI_MAXN 8192

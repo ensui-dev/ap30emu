@@ -222,7 +222,9 @@ static int build_dir(fatb_t *f, const char *path, uint32_t self, uint32_t parent
     while ((de = readdir(dh))) {
         if (de->d_name[0] == '.') continue;
         if (n == cap) { cap = cap ? 2 * cap : 32; names = realloc(names, cap * sizeof *names); }
-        names[n++] = strdup(de->d_name);
+        size_t len = strlen(de->d_name) + 1;     /* strdup is not in strict C11 on every host */
+        names[n] = malloc(len);
+        memcpy(names[n++], de->d_name, len);
     }
     closedir(dh);
     qsort(names, n, sizeof *names, cmp_str);
