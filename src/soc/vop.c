@@ -16,8 +16,11 @@
  *    four-phase mode (2-phase 1/1/1: 14 cycles per pixel, 4-phase: 26 per two);
  *  - the STATUS busy bit never reads 1; in four-phase mode the line field moves
  *    while the FIFO drains;
- *  - a CON write while entries are still queued corrupts the transfer (warned,
- *    queued bytes dropped); so does a register read straight after a command
+ *  - a CON write while entries are still waiting in the FIFO corrupts the transfer
+ *    (warned, the waiting bytes dropped; M4 R5: bursts still queued). The entry already
+ *    on the bus (its first cycle started) is in the output stage and finishes as stored:
+ *    a command followed at once by a mode change, as in RAMWR then CON = two-phase, is
+ *    sent (assumed; the device evidence only covers whole bursts still waiting); so does a register read straight after a command
  *    store when the software then stores again before the FIFO is empty (R3).
  *    Polling STATUS until the FIFO is empty is fine (the M4 driver's drain).
  * FIFO depth: 64 entries (assumed: rounded up from the ~44-word drain measured).
@@ -35,6 +38,7 @@ typedef struct vop {
     soc_t *soc;
     uint32_t con, timing, lcd_size, fifo_wm, int_en, int_raw, start;
     emu_time_t done[FIFO_DEPTH];                 /* completion time of each queued entry (ring) */
+    emu_time_t bus_start[FIFO_DEPTH];             /* time its first bus cycle starts */
     unsigned head, count;
     emu_time_t busy_until;
     uint64_t bytes_sent;
@@ -99,6 +103,7 @@ static void push(vop_t *v, core_t *c, bool rs, const uint8_t *b, unsigned n)
     for (unsigned i = 0; i < n; i++)
         board_lcd_bus(bd, rs, b[i], start + bp * (i + 1));
     v->busy_until = start + bp * n;
+    v->bus_start[(v->head + v->count) % FIFO_DEPTH] = start;
     v->done[(v->head + v->count) % FIFO_DEPTH] = v->busy_until;
     v->count++;
     v->bytes_sent += n;
@@ -187,12 +192,19 @@ static void vop_write(void *ctx, core_t *c, uint32_t off, uint32_t val, int size
     case 0x00:
         check_suspect(v, now);
         if (pending(v, now) && val != v->con) {
-            emu_hwwarn(v->soc->emu, "vop-con-write-while-busy",
-                       "VOP: CON changed (0x%03x -> 0x%03x) with %u FIFO entries queued (pc 0x%08x): the queued "
-                       "transfer is corrupted on the device; dropping it", v->con, val, v->count, c->insn_pc);
-            board_lcd_drop_after(v->soc->board, now);
-            v->count = 0;
-            v->busy_until = now;
+            /* the head entry may already be on the bus: it finishes as stored */
+            bool on_bus = v->bus_start[v->head] <= now;
+            unsigned waiting = v->count - (on_bus ? 1 : 0);
+            emu_time_t keep = on_bus ? v->done[v->head] : now;
+            if (waiting) {
+                emu_hwwarn(v->soc->emu, "vop-con-write-while-busy",
+                           "VOP: CON changed (0x%03x -> 0x%03x) with %u FIFO entries waiting (pc 0x%08x): the "
+                           "queued transfer is corrupted on the device; dropping it", v->con, val, waiting,
+                           c->insn_pc);
+                board_lcd_drop_after(v->soc->board, keep);
+                v->count -= waiting;
+                v->busy_until = keep;
+            }
         }
         v->con = val & 0xFFFF;
         break;

@@ -556,6 +556,15 @@ class VopPanel(unittest.TestCase):
         log, px = run_image(SOC_PRE + SOC_POST)               # no drain before the CON write
         self.assertIn("vop-con-write-while-busy", log)
 
+    def test_mode_change_after_command_on_bus(self):
+        # RAMWR alone in the FIFO and already on the bus when CON goes two-phase (Aerogel's
+        # panel_io_send_cmd): the command is in the output stage and is sent; pixels land
+        ramwr = "  movs r1, #0x2C\n  str r1, [r5, #0x28]          @ RAMWR\n"
+        assert SOC_PRE.endswith(ramwr)
+        log, px = run_image(SOC_PRE[:-len(ramwr)] + DRAIN + ramwr + "  nop\n  nop\n  nop\n" + SOC_POST)
+        self.assertNotIn("HARDWARE", log)
+        self.assertEqual((px(0, 0), px(1, 0)), ((255, 0, 0), (255, 0, 0)))
+
     def test_command_in_split_mode(self):
         log, px = run_image(SOC_PRE + DRAIN + "  movs r1, #2\n  str r1, [r5]\n" + DRAIN +
                             "  movs r1, #0x2C\n  str r1, [r5, #0x28]\n" + SOC_POST)

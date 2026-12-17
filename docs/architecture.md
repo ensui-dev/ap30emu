@@ -58,8 +58,9 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
 ## 4. Hardware fidelity and warnings
 Modelled from device measurements, each with a warning when software triggers it (counted, listed at exit, fatal
 with `--strict`):
-* VOP: busy bit always 0; FIFO drains on timed beats; CON write or VOP read with words queued corrupts the transfer;
-  a split-mode CMD store sends an extra command cycle; 2/4-phase byte and half-word orders.
+* VOP: busy bit always 0; FIFO drains on timed beats; a CON write with words still waiting in the FIFO, or a VOP
+  read with words queued, corrupts the transfer (the entry already on the bus finishes as stored, assumed); a
+  split-mode CMD store sends an extra command cycle; 2/4-phase byte and half-word orders.
 * Panel: 59.95 Hz refresh (16.68 ms, device M4N; scans physical rows 0 -> 319 = screen columns right to left, ~0.9 of the period over the visible 296; scan-out model: the glass holds a copy of each row taken when the scan reaches it, so updates crossing the scan tear; `--no-tearing` shows GRAM directly); GRAM kept in sleep; 320×240 GRAM with columns 24..319 visible.
 * Backlight: PWM duty is the off time.
 * Mailbox access with PD_HIGH off stalls the core (as observed); HIGHRAM lost across a PD_HIGH power-down.
