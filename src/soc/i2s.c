@@ -5,7 +5,8 @@
  * 4:0, TFS 5, IBM 10:9, FBM 11, SJM 12, HWT 14 (16-bit only), CSR 16:15), CKR (TSD 7:0, RSD
  * 15:8, MDIV 23:16, MSS 27), FIFOLR (TX level 5:0), DMACR (TDL 4:0, TDE 8),
  * INTCR / INTSR (TX empty / underrun; INTSR.TXUI is set when the FIFO runs dry
- * whether or not TXUIE is on [?: the TRM does not say], cleared by INTCR.TXUIC), XFER (bit 0 TX start), CLR, TXDR window
+ * whether or not TXUIE is on [?: the TRM does not say], cleared by INTCR.TXUIC; the
+ * enabled flags drive interrupt 32, level, active high: TRM table 2-1), XFER (bit 0 TX start), CLR, TXDR window
  * 0x400-0x7FC, and TXDR at 0x24 as well: the stock firmware's DMA writes there
  * and plays on the device; the TRM lists only the window (older Rockchip I2S
  * blocks have TXDR at 0x24) [AP30, inferred from emulation]. A 32-word TX FIFO drains one word per channel slot at the frame
@@ -24,6 +25,7 @@
 #include "../board/board.h"
 
 #define FIFO 32
+#define I2S1_IRQ 32                              /* TRM table 2-1: int32 = i2s1_int */
 
 typedef struct i2s {
     soc_t *soc;
@@ -39,7 +41,7 @@ typedef struct i2s {
     uint32_t last_word[2];                       /* the last two words played (one frame) */
     bool in_underrun;
     event_t ev;
-    bool warned_full, warned_tde, warned_irq;
+    bool warned_full, warned_tde, irq_level;
 } i2s_t;
 
 static i2s_t g_i2s;
@@ -108,10 +110,29 @@ static void update_irq_flags(i2s_t *i)
 {
     unsigned tft = (i->intcr >> 4) & 31;
     if (i->count <= tft) i->intsr |= 1; else i->intsr &= ~1u;
-    if ((i->intcr & 3) && !i->warned_irq) {
-        i->warned_irq = true;
-        emu_log(i->soc->emu, LOG_WARN, "I2S1: FIFO interrupts enabled; the I2S interrupt line is not modelled yet");
+    bool level = (i->intsr & i->intcr & 3) != 0;  /* TXEI & TXEIE, TXUI & TXUIE */
+    if (level != i->irq_level) {
+        i->irq_level = level;
+        irq_set(i->soc->emu, I2S1_IRQ, level);
     }
+}
+
+/* next drain event: every 1 ms, sooner when an enabled interrupt condition starts (the FIFO dropping to TFT,
+ * or its first empty slot) so the interrupt rises on time */
+static void schedule(i2s_t *i, emu_time_t now)
+{
+    if (!i->running || !i->period) return;
+    emu_time_t when = now + PS_PER_MS;
+    unsigned tft = (i->intcr >> 4) & 31;
+    if ((i->intcr & 1) && i->count > tft) {
+        emu_time_t t = i->t_next + (emu_time_t)(i->count - tft - 1) * i->period;
+        if (t < when) when = t;
+    }
+    if ((i->intcr & 2) && !(i->intsr & 2)) {
+        emu_time_t t = i->t_next + (emu_time_t)i->count * i->period;
+        if (t < when) when = t;
+    }
+    event_schedule(i->soc->emu, &i->ev, when > now ? when : now + 1);
 }
 
 /* move the FIFO forward to time `now` */
@@ -156,7 +177,7 @@ static void tick(emu_t *e, void *arg)
 {
     i2s_t *i = arg;
     advance(i, e->now);
-    if (i->running && i->period) event_schedule(e, &i->ev, e->now + PS_PER_MS);
+    schedule(i, e->now);
 }
 
 static bool is_cpu(soc_t *s, core_t *c) { return c == &s->emu->core[0] || c == &s->emu->core[1]; }
@@ -191,6 +212,7 @@ static void push(i2s_t *i, core_t *c, uint32_t v)
     i->fifo[(i->head + i->count) % FIFO] = v;
     i->count++;
     update_irq_flags(i);
+    if (i->intcr & 3) schedule(i, now);
 }
 
 static uint32_t i2s_read(void *ctx, core_t *c, uint32_t off, int size)
@@ -247,8 +269,10 @@ static void i2s_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     case 0x10: i->dmacr = v & 0x011F011F; break;
     case 0x14:
         if (v & 4) i->intsr &= ~2u;              /* TXUIC */
+        advance(i, now);
         i->intcr = v & 0x01F301F3;
         update_irq_flags(i);
+        schedule(i, now);
         break;
     case 0x1C: {
         bool start = v & 1;
@@ -260,7 +284,7 @@ static void i2s_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
                 i->running = true;
                 i->right = false;
                 i->t_next = now + i->period;
-                event_schedule(s->emu, &i->ev, now + PS_PER_MS);
+                schedule(i, now);
                 emu_log(s->emu, LOG_DEBUG, "I2S1: TX start, %.1f Hz, %u-bit%s", i->fs, (i->txcr & 31) + 1,
                         words_per_frame(i) == 1 ? " (two per word)" : "");
             }
@@ -275,6 +299,7 @@ static void i2s_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
             stop_tx(i, now);
             i->head = i->count = 0;
             i->right = false;
+            update_irq_flags(i);
         }
         break;
     default: break;
@@ -296,6 +321,7 @@ void i2s_reset(soc_t *s)
     i2s_t *i = &g_i2s;
     event_cancel(s->emu, &i->ev);
     i->txcr = 0x0F; i->rxcr = 0x0F; i->ckr = 0x00071F1F; i->dmacr = 0x001F0000; i->intcr = i->intsr = i->xfer = 0;
+    if (i->irq_level) { i->irq_level = false; irq_set(s->emu, I2S1_IRQ, false); }
     i->head = i->count = 0;
     i->running = false;
     i->fs = 0;

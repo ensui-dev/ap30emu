@@ -162,6 +162,24 @@ int main(void)
     }
     CHECK(got.audible == 0, "GPIO1_4 low (amp off) silences the output");
 
+    /* I2S1 interrupt (TRM table 2-1: int32, level): TX empty at TFT 15. From a full FIFO (32 words) the 17th
+     * word leaves after ~193 us at 88.2 k words/s; the line must rise then, not at the next 1 ms drain tick */
+    {
+        unsigned lvl = rd(I2S1 + 0x0C) & 0x3F;
+        for (; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
+    }
+    wr(I2S1 + 0x14, (15u << 4) | 1);             /* TFT 15, TXEIE */
+    run_us(150);
+    CHECK(!(rd(0xE000E204) & 1), "I2S1 interrupt: not pending while the FIFO is above TFT");
+    run_us(60);
+    CHECK(rd(0xE000E204) & 1, "I2S1 interrupt pending on time when the FIFO drops to TFT");
+    CHECK(rd(I2S1 + 0x18) & 1, "INTSR.TXEI set");
+    for (unsigned lvl = rd(I2S1 + 0x0C) & 0x3F; lvl + 2 <= 32; lvl += 2) {
+        wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u);
+    }
+    CHECK(!(rd(I2S1 + 0x18) & 1), "refilled: INTSR.TXEI clear");
+    wr(I2S1 + 0x14, 0);
+
     /* PDN_HP on: PDN_DONE (INT_STATUS1 bit 0) about 48 ms later (M7b R1) */
     dac_write(0x020000, 0x10);
     run_us(40000);

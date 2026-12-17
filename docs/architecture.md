@@ -74,7 +74,7 @@ with `--strict`):
 * microSD: a FAT image or a host directory exported read-only.
 
 ## 6. Audio
-I2S1 model (TX FIFO, DMA request 2, sample rate from the ACODEC PLL dividers), I2C1 controller + CS43198 register model
+I2S1 model (TX FIFO, DMA request 2, FIFO interrupts on line 32, sample rate from the ACODEC PLL dividers), I2C1 controller + CS43198 register model
 (volume and mute applied), PCM to SDL audio or a WAV file (exact even when slower than real time).
 
 ## 7. Inputs and configuration
