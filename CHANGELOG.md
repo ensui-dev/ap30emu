@@ -7,6 +7,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* microSD from a host folder (`--sd-dir`): names starting with a dot are now on the card too (only `.` and `..` are
+  skipped). Aerogel keeps its add-on code and decoders in `/.rechord`; without it the card looked empty to it.
+
 ## [0.1.0] - 2026-12-17
 
 First release. Downloads for Linux (x86-64, AArch64), macOS (universal) and Windows (x86-64).

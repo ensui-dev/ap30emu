@@ -220,7 +220,7 @@ static int build_dir(fatb_t *f, const char *path, uint32_t self, uint32_t parent
     unsigned n = 0, cap = 0;
     struct dirent *de;
     while ((de = readdir(dh))) {
-        if (de->d_name[0] == '.') continue;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;   /* hidden names are ordinary files on a card */
         if (n == cap) { cap = cap ? 2 * cap : 32; names = realloc(names, cap * sizeof *names); }
         size_t len = strlen(de->d_name) + 1;     /* strdup is not in strict C11 on every host */
         names[n] = malloc(len);
@@ -305,7 +305,7 @@ static uint64_t tree_bytes(const char *path, int depth)
     uint64_t total = 0;
     struct dirent *de;
     while ((de = readdir(dh))) {
-        if (de->d_name[0] == '.') continue;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;   /* hidden names are ordinary files on a card */
         char full[4096];
         snprintf(full, sizeof full, "%s/%s", path, de->d_name);
         struct stat st;
