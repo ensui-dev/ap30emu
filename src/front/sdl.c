@@ -17,8 +17,18 @@
 
 #ifdef HAVE_SDL
 #include <SDL3/SDL.h>
+#define SDL_MAIN_HANDLED                         /* main() is ours */
+#include <SDL3/SDL_main.h>
 
 bool gui_available(void) { return true; }
+
+/* the window's part of SDL; audio (audio_close) quits its own, the last one out quits SDL. A plain SDL_Quit
+ * here freed the audio stream under audio_close (crash on closing the window with sound on) */
+static void gui_quit_video(void)
+{
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    if (!SDL_WasInit(0)) SDL_Quit();
+}
 
 typedef struct bind { SDL_Keycode key; int mouse; action_t a; } bind_t;   /* mouse: +1 wheel up, -1 down */
 
@@ -42,6 +52,7 @@ static unsigned build_binds(const config_t *cfg, bind_t *out, unsigned max, emu_
 
 int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
 {
+    SDL_SetMainReady();                          /* our own main(), not SDL_main */
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "ap30emu: SDL_Init: %s\n", SDL_GetError());
         return 1;
@@ -52,7 +63,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
     if (!SDL_CreateWindowAndRenderer("ap30emu", SCREEN_W * (int)zoom, SCREEN_H * (int)zoom, SDL_WINDOW_RESIZABLE,
                                      &win, &ren)) {
         fprintf(stderr, "ap30emu: window: %s\n", SDL_GetError());
-        SDL_Quit();
+        gui_quit_video();
         return 1;
     }
     SDL_SetRenderLogicalPresentation(ren, SCREEN_W * (int)zoom, SCREEN_H * (int)zoom, SDL_LOGICAL_PRESENTATION_INTEGER_SCALE);
@@ -165,7 +176,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
     SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
-    SDL_Quit();
+    gui_quit_video();
     return rc ? rc : e->exit_code;
 }
 

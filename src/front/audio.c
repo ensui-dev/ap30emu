@@ -130,7 +130,12 @@ void audio_close(audio_t *a)
     if (!a) return;
     wav_finish(a);
 #ifdef HAVE_SDL
-    if (a->stream) { audio_flush(a); SDL_DestroyAudioStream(a->stream); }
+    if (a->stream) {
+        audio_flush(a);
+        SDL_DestroyAudioStream(a->stream);
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        if (!SDL_WasInit(0)) SDL_Quit();
+    }
 #endif
     free(a);
 }
