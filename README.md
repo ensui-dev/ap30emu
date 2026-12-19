@@ -59,7 +59,8 @@ python3 -I tools/blinktrace.py FILE    # decode a MUNIX blink code from a GPIO t
 Default keys: arrows = D-pad, X = A, Z = B, Tab = Function (left pill), Space = Play (right pill), P or W = Power
 (wheel push), PageUp / PageDown or the mouse wheel = volume wheel; F5 USB power, F6 / F7 3.5 mm / 4.4 mm plug,
 F8 microSD; F1 help, F2 glass mask (rounded corners, radius 60 px), F3 outline lines (measured edge and the 62 px
-layout circle), F9 pause, F12 screenshot, F11 / F10 save / load state, Esc quit.
+layout circle), F4 status line, F9 pause, F12 screenshot, R record a GIF, F11 / F10 save / load state, Esc quit.
+Drop an image on the window to restart with it (same options), or a `.state` file to load it.
 
 Bindings and start-up settings come from `ap30emu.toml` in the current directory, else
 `~/.config/ap30emu/config.toml` (Windows: `%APPDATA%\ap30emu\config.toml`), else `--config FILE`; `ap30emu --print-config > ap30emu.toml` writes the defaults
@@ -72,6 +73,7 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 2s   tap play 300ms   # press + release (default 100 ms)
 3s   wheel +5         # volume wheel steps, + = the firmware's "volume up"
 4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off
+5s   battery 3300 60s # battery voltage in mV: now, or a linear change over a time
 9s   dump out.png     # panel picture
 10s  quit
 ```

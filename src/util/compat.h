@@ -24,6 +24,9 @@ int     compat_rename_replace(const char *from, const char *to);  /* rename over
  * unique suffix; its path in buf. 0 on success */
 int     compat_temp_dir(char *buf, size_t n, const char *prefix);
 
+/* replace this process with `path` (searched on PATH; on Windows the C runtime starts it and exits) */
+int     compat_execv(const char *path, char *const argv[]);
+
 /* gmtime_r / localtime_r / timegm (not in the Windows C runtime) */
 void    compat_gmtime(time_t t, struct tm *tm);
 void    compat_localtime(time_t t, struct tm *tm);

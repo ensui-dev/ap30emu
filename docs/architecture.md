@@ -96,7 +96,8 @@ ap30emu IMAGE.IMG [--emmc dump.bin | --user-fat fat.img] [--sd sd.img|DIR] [--he
         [--dump-every 20ms|scan:PREFIX] [--no-tearing]
         [--trace vop,dmac,mmc] [--wav out.wav] [--strict] [--persist DIR] [--config ap30emu.toml]
 ```
-* Input script: one event per line (`1.5s press A`, `1.6s release A`, `3s wheel +5`, `4s vbus on`).
+* Input script: one event per line (`1.5s press A`, `1.6s release A`, `3s wheel +5`, `4s vbus on`,
+  `5s battery 3300 60s`).
 * Exit status: 0 at `--until`; non-zero for a fault, watchdog reset (if requested), strict warning or timeout.
 * `make` builds `build/ap30emu` (headless-only build with `make HEADLESS=1`, no SDL); `make test` runs the C unit
   and instruction tests; `make check MUNIX=../munix` runs the built MUNIX images headless (T0 / M2 / M3: blink code
@@ -456,7 +457,8 @@ built layout; USB and the Bluetooth module protocol on UART1.
   a core asleep in WFI/WFE no longer forces 1 us interleaving; a wake-up brings it in at the waker's time and
   cuts the step to one quantum; passes repeat so a core woken by the other one still runs within the step (M3
   timings unchanged within 1 us). CRU: PLL fractional mode (DSMPD = 0: FBDIV + FRAC / 2^24).
-  --profile FILE samples core PCs every ~1000 cycles (guest time).
+  --profile FILE samples core PCs every 997 cycles of running (guest time; sleep takes no samples, and the count
+  carries over between time slices, so short slices with both cores running neither add nor lose samples).
   Finding: the stock firmware runs core A at 200-225 MHz (PLL 1350 MHz fractional / 6) and core B at up to
   450 MHz during operation, and its main loop polls messages without WFI. Real time therefore needs ~200-225
   million emulated core-A instructions per second; the interpreter does ~55 million (122 host instructions per

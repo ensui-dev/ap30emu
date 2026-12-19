@@ -2,7 +2,9 @@
 /* Copyright (c) the ap30emu contributors */
 /* ap30emu command line (headless front end). */
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +13,7 @@
 #include "board/board.h"
 #include "board/panel.h"
 #include "util/png.h"
+#include "util/gif.h"
 #include "util/compat.h"
 #include "state.h"
 #include "front/front.h"
@@ -24,9 +27,7 @@
 #define AP30EMU_VERSION "unknown"
 #endif
 
-static void usage(FILE *f)
-{
-    fprintf(f,
+static const char USAGE[] =
         "usage: ap30emu IMAGE.IMG [options]\n"
         "  --headless          no window (default when built without SDL3)\n"
         "  --zoom N            window scale (default 3)\n"
@@ -48,11 +49,11 @@ static void usage(FILE *f)
         "  --no-audio          no sound in the window\n"
         "  --rtc \"Y-M-D H:M:S\" RTC time at power-on (default: the host's local time)\n"
         "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (debugging)\n"
-        "  --watch A[,A..]     log every CPU store that changes one of these words (debugging; slow)\n"
+        "  --watch A[,A..]     log every CPU store that changes one of these words (up to 16; debugging; slow)\n"
         "  --sd-dir DIR        microSD card built from a host directory (FAT32, long names; implies --microsd)\n"
         "  --export-sd FILE / --export-emmc FILE   at exit, write the card / internal flash as seen by the\n"
         "                      firmware (base + its writes) to a sparse raw image\n"
-        "  --profile FILE      write core A / B PC samples (every ~1000 cycles) as 'core pc count' lines\n"
+        "  --profile FILE      write core A / B PC samples (every 997 running cycles) as 'core pc' lines\n"
         "  --persist DIR       keep what the firmware writes in DIR/internal.cow and DIR/microsd-<card>.cow\n"
         "                      (one per card) across runs\n"
         "                      (backing files are never written; without --persist writes vanish at exit)\n"
@@ -64,9 +65,12 @@ static void usage(FILE *f)
         "                      --microsd); all times (--until, --dump-*, the input script) then count from it\n"
         "  --state FILE        the window's quick save / load file (F11 / F10; default ap30emu.state)\n"
         "  --dump-on-exit FILE write the panel picture when the run ends\n"
+        "  --gif FILE          record the screen as an animated GIF, 25 frames per emulated second (headless)\n"
         "  --dump-every T:PREFIX  write the panel picture every T of emulated time as PREFIXnnnnnn.png\n"
         "                      (T = scan: at the end of every panel scan pass)\n"
         "  --no-jit            interpreter only (default on x86-64: hot code is compiled to host code)\n"
+        "  --ram-init MODE     RAM at power-on: zero (default) or random[:SEED] (noise, as on a device: finds\n"
+        "                      reads of never-written RAM; the same seed gives the same run)\n"
         "  --no-tearing        show panel memory directly (default: rows appear as the 59.9 Hz scan reaches them)\n"
         "  --log-level N       0 error, 1 warn, 2 info (default), 3 debug\n"
         "  --log FILE          write the log to FILE instead of stderr\n"
@@ -75,7 +79,66 @@ static void usage(FILE *f)
         "  -h, --help          this text\n"
         "  --version           print the version\n"
         "Exit status: 0 time limit reached, 1 usage, 2 image rejected, 3 strict warning,\n"
-        "             4 reset (with --stop-on-reset), 5 core A locked up / halted, 6 powered off.\n");
+        "             4 reset (with --stop-on-reset), 5 core A locked up / halted, 6 powered off.\n";
+
+static void usage(FILE *f) { fputs(USAGE, f); }
+
+/* the option is one of USAGE's (as '  --opt ', '/ --opt' or '--opt,') */
+static bool option_known(const char *a)
+{
+    size_t n = strlen(a);
+    for (const char *p = strstr(USAGE, a); p; p = strstr(p + 1, a))
+        if ((p[-1] == ' ' || p[-1] == '/') && (p[n] == ' ' || p[n] == '\n' || p[n] == ','))
+            return true;
+    return false;
+}
+
+/* a start-up error: on the terminal, and in a message box when a window was asked for (a double-clicked or
+ * dropped image on Windows has no terminal to read) */
+static bool g_window;
+static int fail(const char *fmt, ...)
+{
+    char msg[1200];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "ap30emu: %s\n", msg);
+    if (g_window) gui_message("ap30emu", msg);
+    return 1;
+}
+
+/* the image file: there, a file, an RKnanoFW image, complete; 0 or a message */
+static int check_image(const char *path, char *msg, size_t n)
+{
+    struct stat st;
+    if (stat(path, &st)) { snprintf(msg, n, "cannot open the firmware image '%s': %s", path, strerror(errno)); return -1; }
+    if (S_ISDIR(st.st_mode)) {
+        snprintf(msg, n, "'%s' is a folder: give the firmware image file itself (an official HIFIYFnn.IMG, a MUNIX "
+                 "M*.IMG, ...)", path);
+        return -1;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) { snprintf(msg, n, "cannot open the firmware image '%s': %s", path, strerror(errno)); return -1; }
+    uint8_t h[0x200] = { 0 };
+    size_t got = fread(h, 1, sizeof h, f);
+    fclose(f);
+    if (got >= 4 && !memcmp(h, "PK\x03\x04", 4)) {
+        snprintf(msg, n, "'%s' is a ZIP archive: unpack it and give the .IMG inside", path);
+        return -1;
+    }
+    if (got < 0x200 || memcmp(h + 0x1F8, "RKnanoFW", 8)) {
+        snprintf(msg, n, "'%s' is not an AP30 firmware image (an RKnanoFW image has 'RKnanoFW' at byte 0x1F8; "
+                 "official images are named HIFIYFnn.IMG)", path);
+        return -1;
+    }
+    uint32_t hs = (uint32_t)(h[0x1F4] | h[0x1F5] << 8 | h[0x1F6] << 16 | (uint32_t)h[0x1F7] << 24);
+    if ((uint64_t)hs + 0x200 > (uint64_t)st.st_size) {
+        snprintf(msg, n, "'%s' is cut short: %lld bytes, but its header describes at least %llu (an incomplete "
+                 "download or copy?)", path, (long long)st.st_size, (unsigned long long)hs + 0x200);
+        return -1;
+    }
+    return 0;
 }
 
 static bool parse_time(const char *s, emu_time_t *out)
@@ -125,6 +188,11 @@ int main(int argc, char **argv)
     gui_opts_t go = { .zoom = 3, .overlays = 0, .speed = 1.0, .until = 0 };
     struct { emu_time_t t; const char *path; } dumps[32], save_at = { 0, 0 };
     const char *load_path = 0, *state_path = "ap30emu.state";
+    int image_arg = 0;
+    const char *gif_path = 0;
+    bool ram_random = false;
+    uint32_t ram_seed = 1;
+    static char drop_image[4096];
     unsigned ndumps = 0;
     const char *dump_exit = 0, *seq_prefix = 0;
     emu_time_t seq_every = 0, seq_next = 0;
@@ -194,6 +262,15 @@ int main(int argc, char **argv)
             i++;
         }
         else if (!strcmp(a, "--load-state") && v) { load_path = v; i++; }
+        else if (!strcmp(a, "--gif") && v) { gif_path = v; i++; }
+        else if (!strcmp(a, "--ram-init") && v) {
+            if (!strcmp(v, "zero")) ram_random = false;
+            else if (!strncmp(v, "random", 6) && (!v[6] || v[6] == ':')) {
+                ram_random = true;
+                ram_seed = v[6] ? (uint32_t)strtoul(v + 7, 0, 0) : 1;
+            } else goto bad;
+            i++;
+        }
         else if (!strcmp(a, "--state") && v) { state_path = v; i++; }
         else if (!strcmp(a, "--dump-every") && v) {
             const char *colon = strchr(v, ':');
@@ -217,12 +294,22 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--vbus")) vbus = true;
         else if (!strcmp(a, "--stop-on-reset")) stop_on_reset = true;
         else if (a[0] == '-') goto bad;
-        else if (!image) image = a;
+        else if (!image) { image = a; image_arg = i; }
         else goto bad;
         continue;
 bad:
-        fprintf(stderr, "ap30emu: bad argument '%s'\n", a);
-        usage(stderr);
+        if (a[0] == '-' && !option_known(a))
+            fprintf(stderr, "ap30emu: unknown option '%s' (ap30emu --help lists them)\n", a);
+        else if (a[0] == '-' && (!v || v[0] == '-'))
+            fprintf(stderr, "ap30emu: %s needs a value (ap30emu --help)\n", a);
+        else if (a[0] == '-' && (!strcmp(a, "--until") || !strcmp(a, "--quantum") || !strcmp(a, "--save-state") ||
+                                 !strcmp(a, "--dump-frame") || !strcmp(a, "--dump-every")))
+            fprintf(stderr, "ap30emu: %s %s: not understood (times are like 10s, 500ms, 2.5s, 250ns; ap30emu --help)\n",
+                    a, v);
+        else if (a[0] == '-')
+            fprintf(stderr, "ap30emu: %s %s: not understood (ap30emu --help)\n", a, v);
+        else
+            fprintf(stderr, "ap30emu: '%s': only one image can be given (ap30emu --help)\n", a);
         return 1;
     }
     /* configuration: built-in defaults, then the file, then the command line */
@@ -266,14 +353,19 @@ bad:
     if (!image) { usage(stderr); return 1; }
 
     emu_t *e = emu_new();
+    e->ram_random = ram_random;
+    e->ram_seed = ram_seed;
     e->log_level = log_level;
     e->strict = strict;
     e->no_jit = no_jit;
     if (quantum) e->quantum = quantum;
     if (logpath && !(e->logf = fopen(logpath, "w"))) { perror(logpath); return 1; }
+    g_window = !headless;
+    char imsg[1200];
+    if (check_image(image, imsg, sizeof imsg)) return fail("%s", imsg);
     soc_t *s = soc_new(e);
     s->image = read_file(image, &s->image_size);
-    if (!s->image) { perror(image); return 1; }
+    if (!s->image) return fail("cannot read the firmware image '%s': %s", image, strerror(errno));
     s->boot_slot = fw2 ? 2 : 1;
 
     /* storage: internal SD-NAND and the microSD card, copy-on-write over read-only bases */
@@ -282,7 +374,7 @@ bad:
     disk_t *disks[2] = { 0, 0 };
     if (emmc_path) {
         FILE *f = fopen(emmc_path, "rb");
-        if (!f) { perror(emmc_path); return 1; }
+        if (!f) return fail("cannot open the internal flash dump '%s' (--emmc): %s", emmc_path, strerror(errno));
         fseek(f, 0, SEEK_END);
         uint64_t n = (uint64_t)ftell(f) / SECTOR / 1024 * 1024;
         fclose(f);
@@ -294,7 +386,7 @@ bad:
     }
     if (sd_path) {
         FILE *f = fopen(sd_path, "rb");
-        if (!f) { perror(sd_path); return 1; }
+        if (!f) return fail("cannot open the microSD image '%s' (--sd): %s", sd_path, strerror(errno));
         fseek(f, 0, SEEK_END);
         uint64_t n = (uint64_t)ftell(f) / SECTOR / 1024 * 1024;
         fclose(f);
@@ -306,7 +398,7 @@ bad:
         unsigned nfiles = 0;
         disks[0] = disk_new("microSD", n);
         if (fat32_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, derr, sizeof derr, &nfiles)) {
-            fprintf(stderr, "ap30emu: --sd-dir: %s\n", derr);
+            fail("the microSD folder (--sd-dir): %s", derr);
             return 1;
         }
         emu_log(e, LOG_INFO, "microSD: %u files from %s, %llu MiB card", nfiles, sd_dir, (unsigned long long)(n >> 11));
@@ -342,8 +434,11 @@ bad:
         char *end;
         unsigned long a = strtoul(p, &end, 0);
         if (end == p) { fprintf(stderr, "ap30emu: --watch: bad address list\n"); return 1; }
-        for (int k = 0; k < 2; k++)
-            if (e->core[k].nwatch < 4) e->core[k].watch[e->core[k].nwatch++] = (uint32_t)a & ~3u;
+        for (int k = 0; k < 2; k++) {
+            if (e->core[k].nwatch >= CPU_MAX_WATCH)
+                return fail("--watch: at most %d addresses (more were given)", CPU_MAX_WATCH);
+            e->core[k].watch[e->core[k].nwatch++] = (uint32_t)a & ~3u;
+        }
         p = *end == ',' ? end + 1 : end;
     }
     for (const char *p = trace_pcs; p && *p;) {
@@ -387,6 +482,8 @@ bad:
         go.until = until_set ? until : 0;
         go.disks = disks;
         go.state_path = state_path;
+        go.drop_image = drop_image;
+        go.drop_cap = sizeof drop_image;
         go.audio = audio;
         int grc = gui_run(e, s, &go);
         emu_report(e);
@@ -397,15 +494,32 @@ bad:
             if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
         if (gt) fclose(gt);
         emu_free(e);
+        if (drop_image[0]) {                     /* an image dropped on the window: the same options, that image */
+            char **nargv = calloc((size_t)argc + 1, sizeof *nargv);
+            int n = 0;
+            for (int k = 0; k < argc; k++) {
+                if (!strcmp(argv[k], "--load-state") && k + 1 < argc) { k++; continue; }   /* for the old image */
+                nargv[n++] = k == image_arg ? drop_image : argv[k];
+            }
+            if (!image_arg) nargv[n++] = drop_image;
+            nargv[n] = 0;
+            fflush(0);
+            compat_execv(argv[0], nargv);
+            return fail("cannot restart with %s: %s", drop_image, strerror(errno));
+        }
         return grc;
     }
     unsigned resets0 = e->resets;
     static uint32_t frame[SCREEN_W * SCREEN_H];
+    gif_t *gif = 0;
+    emu_time_t gif_next = e->now;
+    if (gif_path && !(gif = gif_open(gif_path, SCREEN_W, SCREEN_H))) return fail("%s: cannot write", gif_path);
     while (!e->stop && e->now < until) {
         emu_time_t step = e->now + PS_PER_MS;
         for (unsigned k = 0; k < ndumps; k++)
             if (dumps[k].path && dumps[k].t > e->now && dumps[k].t < step) step = dumps[k].t;
         if (save_at.path && save_at.t > e->now && save_at.t < step) step = save_at.t;
+        if (gif && gif_next > e->now && gif_next < step) step = gif_next;
         if (seq_prefix && seq_next < step) step = seq_next > e->now ? seq_next : e->now;
         emu_run(e, step < until ? step : until);
         if (seq_prefix && seq_next <= e->now) {
@@ -423,6 +537,11 @@ bad:
                              board_backlight(s->board));
                 dumps[k].path = 0;
             }
+        if (gif && gif_next <= e->now) {          /* 25 frames per emulated second */
+            board_render(s->board, e->now, frame);
+            if (gif_frame(gif, frame, 4)) { fprintf(stderr, "ap30emu: %s: write failed\n", gif_path); gif_close(gif); gif = 0; }
+            gif_next += 40 * PS_PER_MS;
+        }
         if (save_at.path && save_at.t <= e->now) {
             if (state_save(e, s, disks, save_at.path, derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
             else emu_log(e, LOG_INFO, "state saved to %s (emulated time %.3f s)", save_at.path, (double)e->now / PS_PER_S);
@@ -439,6 +558,11 @@ bad:
     }
     if (e->exit_code == 0 && e->stop && !e->strict && e->now < until && !script_quit_requested(script))
         e->exit_code = 2;
+    if (gif) {
+        unsigned n = gif_frames(gif);
+        if (gif_close(gif)) fprintf(stderr, "ap30emu: %s: write failed\n", gif_path);
+        else emu_log(e, LOG_INFO, "%s: %u frames", gif_path, n);
+    }
     if (dump_exit) {
         board_render(s->board, e->now, frame);
         if (png_write(dump_exit, frame, SCREEN_W, SCREEN_H)) perror(dump_exit);

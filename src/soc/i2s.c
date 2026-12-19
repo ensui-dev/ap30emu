@@ -357,3 +357,9 @@ void i2s_state(st_t *st)
 {
     ST_STRUCT(st, "i2s1", &g_i2s, ST_KEEP(i2s_t, soc), ST_KEEP(i2s_t, ev.fn), ST_KEEP(i2s_t, ev.arg));
 }
+
+double i2s_out_rate(soc_t *s)
+{
+    (void)s;
+    return g_i2s.running ? g_i2s.fs : 0;
+}

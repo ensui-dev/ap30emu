@@ -998,10 +998,19 @@ void cpu_run(core_t *c, emu_time_t until)
             }
             continue;
         }
-        if (c->prof_pc) {                        /* profiling: sample the PC every ~1000 cycles */
-            uint64_t t2 = c->cycles + 997 < target ? c->cycles + 997 : target;
+        if (c->prof_pc) {                        /* profiling: sample the PC every 997 cycles of running */
+            /* Only cycles spent running count towards the next sample, carried over between slices: a slice that
+               ends early (another core's quantum, a step end, WFI) neither takes a sample of its own nor loses
+               the cycles it ran. Sleep doesn't advance c->cycles inside exec_run, so it never counts. */
+            uint64_t left = c->prof_left ? c->prof_left : 997, c0 = c->cycles;
+            uint64_t t2 = c->cycles + left < target ? c->cycles + left : target;
             exec_run(c, t2);
-            if (c->cycles >= t2 && c->prof_n < c->prof_cap) c->prof_pc[c->prof_n++] = c->r[15];
+            uint64_t ran = c->cycles - c0;
+            if (ran >= left) {
+                if (c->prof_n < c->prof_cap) c->prof_pc[c->prof_n++] = c->r[15];
+                c->prof_left = 0;
+            } else
+                c->prof_left = left - ran;
             continue;
         }
         exec_run(c, target);
@@ -1035,7 +1044,7 @@ void cpu_state(st_t *st, core_t *c)
               ST_KEEP(core_t, data_ptr), ST_KEEP(core_t, data_ram), ST_KEEP(core_t, data2_ptr),
               ST_KEEP(core_t, data2_ram), ST_KEEP(core_t, ntrace), ST_KEEP(core_t, trace_pc),
               ST_KEEP(core_t, trace_hits), ST_KEEP(core_t, prof_pc), ST_KEEP(core_t, prof_n),
-              ST_KEEP(core_t, prof_cap), ST_KEEP(core_t, nwatch), ST_KEEP(core_t, watch));
+              ST_KEEP(core_t, prof_cap), ST_KEEP(core_t, prof_left), ST_KEEP(core_t, nwatch), ST_KEEP(core_t, watch));
     if (!st->err) {                              /* save and load: the code caches restart cold (state.c) */
         c->fetch_size = c->data_size = c->data2_size = 0;   /* fast paths refill on the next access */
         c->fetch_dc = 0;

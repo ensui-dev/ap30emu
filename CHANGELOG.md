@@ -7,6 +7,22 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Window: F4 shows a status line (audio rate, USB, card, headphones, core B); R records the screen as an animated GIF;
+  dropping an image on the window restarts with it, dropping a `.state` file loads it. Headless: `--gif FILE`.
+* `--ram-init random[:SEED]` fills RAM with seeded noise at power-on instead of zeros, as a cold device has, so
+  firmware reading never-written RAM shows up.
+* `--watch` takes up to 16 addresses (was 4) and refuses more with an error; extra addresses used to be
+  dropped silently.
+* Input scripts: `battery MV` sets the battery voltage during a run, `battery MV TIME` changes it linearly over TIME
+  (10 ms steps), so low-battery paths that start mid-session can be tested. `--battery` only set it at start-up.
+* `--profile` counted a core as busy far too often while both cores ran: every time slice, even one of ~50 cycles,
+  took a sample (playback read ~20 % / ~26 % instead of ~3 % / ~9 %). Samples now come every 997 cycles of running,
+  counted across slices, so the result no longer depends on `--quantum`.
+* `--sd-dir` reports every entry it leaves off the card (a broken link, a file gone during the scan, a path over
+  4095 bytes, more than 16 folder levels, a file over 4 GiB) instead of skipping it silently.
+* Clearer start-up errors: a missing image, a folder, a ZIP archive, a file that is no firmware image or is cut short,
+  unknown options, missing or bad values each get their own message; in window mode also in a message box.
+
 * CS43198: volume and mute changes ramp at about 1 dB/ms when PCM_SZC selects the soft ramp (the reset value), as
   the data sheet describes; they used to step at once. PDN_DONE comes when a ramp in progress has ended, not a fixed
   48 ms after PDN_HP (MUNIX M7b and M7c measured 50 ms and 0 ms).

@@ -37,6 +37,8 @@ struct emu {
     bool strict;
     bool no_jit;                                 /* --no-jit: interpreter only */
     uint8_t jit_hot;                             /* arrivals before compiling (0 = default; tests use 1) */
+    bool ram_random;                             /* --ram-init random: RAM holds noise at power-on, as on a device */
+    uint32_t ram_seed;
     FILE *logf;
     unsigned trace_mask;                         /* bit per device trace id */
 

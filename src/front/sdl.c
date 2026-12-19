@@ -10,6 +10,7 @@
 #include <string.h>
 #include "front.h"
 #include "../state.h"
+#include "../util/gif.h"
 #include "../board/board.h"
 #include "../board/panel.h"
 #include "../util/png.h"
@@ -22,6 +23,7 @@
 #include <SDL3/SDL_main.h>
 
 bool gui_available(void) { return true; }
+void gui_message(const char *title, const char *text) { SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, text, 0); }
 
 /* the window's part of SDL; audio (audio_close) quits its own, the last one out quits SDL. A plain SDL_Quit
  * here freed the audio stream under audio_close (crash on closing the window with sound on) */
@@ -71,7 +73,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
     SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, SCREEN_W, SCREEN_H);
     SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
     static uint32_t frame[SCREEN_W * SCREEN_H];
-    bool quit = false, paused = false, show_help = true;
+    bool quit = false, paused = false, show_help = true, show_status = false;
     static bind_t binds[A_COUNT * BIND_MAX];
     unsigned nbinds = build_binds(o->cfg, binds, sizeof binds / sizeof binds[0], e);
     static char help[A_COUNT][64];
@@ -87,13 +89,31 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
     double speed = o->speed > 0 ? o->speed : 1.0, shown_speed = 0;
     uint64_t last_title = 0;
     emu_time_t last_emu = e->now;
-    unsigned shots = 0;
+    unsigned shots = 0, clips = 0;
+    gif_t *rec = 0;                              /* R: recording the composed screen */
+    uint64_t rec_last = 0;
     int rc = 0;
 
     while (!quit) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_EVENT_QUIT) quit = true;
+            if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data) {    /* a state loads here, an image restarts */
+                const char *path = ev.drop.data;
+                size_t n = SDL_strlen(path);
+                if (n > 6 && !SDL_strcasecmp(path + n - 6, ".state")) {
+                    char err[512];
+                    if (state_load(e, s, o->disks, path, err, sizeof err)) emu_log(e, LOG_ERR, "%s", err);
+                    else emu_log(e, LOG_INFO, "state loaded from %s (emulated time %.3f s)", path,
+                                 (double)e->now / PS_PER_S);
+                    wall0 = SDL_GetTicksNS();
+                    emu0 = e->now;
+                } else if (o->drop_image && n < o->drop_cap) {
+                    SDL_strlcpy(o->drop_image, path, o->drop_cap);
+                    emu_log(e, LOG_INFO, "restarting with %s", path);
+                    quit = true;
+                }
+            }
             if (ev.type == SDL_EVENT_MOUSE_WHEEL && ev.wheel.y != 0) {
                 for (unsigned i = 0; i < nbinds; i++)
                     if (binds[i].mouse && (binds[i].mouse > 0) == (ev.wheel.y > 0))
@@ -111,6 +131,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                     switch (a) {
                     case A_QUIT: quit = true; break;
                     case A_HELP: show_help = !show_help; break;
+                    case A_STATUS: show_status = !show_status; break;
                     case A_MASK: overlays ^= OVL_MASK; break;
                     case A_LINES: overlays ^= OVL_LINES; break;
                     case A_PAUSE:
@@ -130,6 +151,21 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                         emu0 = e->now;
                         break;
                     }
+                    case A_RECORD:
+                        if (rec) {
+                            unsigned n = gif_frames(rec);
+                            if (gif_close(rec)) emu_log(e, LOG_ERR, "recording: write failed");
+                            else emu_log(e, LOG_INFO, "recording stopped: %u frames", n);
+                            rec = 0;
+                        } else {
+                            char name[64];
+                            SDL_snprintf(name, sizeof name, "ap30emu-%03u.gif", clips++);
+                            rec = gif_open(name, SCREEN_W, SCREEN_H);
+                            rec_last = 0;
+                            if (rec) emu_log(e, LOG_INFO, "recording to %s (R again to stop)", name);
+                            else emu_log(e, LOG_ERR, "%s: cannot write", name);
+                        }
+                        break;
                     case A_SCREENSHOT: {
                         char name[64];
                         SDL_snprintf(name, sizeof name, "ap30emu-%03u.png", shots++);
@@ -169,6 +205,14 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
             last_emu = e->now;
         }
         front_compose(s, e->now, frame, overlays);
+        if (rec) {                               /* 25 frames per second of wall time, each with its real delay */
+            uint64_t t = SDL_GetTicksNS();
+            if (!rec_last || t - rec_last >= 40000000ull) {
+                unsigned cs = rec_last ? (unsigned)((t - rec_last + 5000000ull) / 10000000ull) : 4;
+                if (gif_frame(rec, frame, cs)) { emu_log(e, LOG_ERR, "recording: write failed"); gif_close(rec); rec = 0; }
+                rec_last = t;
+            }
+        }
         SDL_UpdateTexture(tex, 0, frame, SCREEN_W * 4);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
@@ -182,9 +226,31 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
             for (unsigned i = 0; i < nhelp; i++)
                 SDL_RenderDebugText(ren, 12, 12 + 10.0f * (float)i, help[i]);
         }
+        if (show_status) {                       /* one line at the bottom: what the title bar does not show */
+            char line[160];
+            double fs = i2s_out_rate(s);
+            char rate[24];
+            if (fs > 0) snprintf(rate, sizeof rate, "%.1f kHz", fs / 1000.0); else snprintf(rate, sizeof rate, "no audio");
+            snprintf(line, sizeof line, "%.1f s %3.0f%%  %s  USB %s  SD %s  3.5 %s  core B %s%s", (double)e->now / PS_PER_S,
+                     shown_speed, rate, board_vbus(s->board) ? "on" : "off", board_sd(s->board) ? "in" : "out",
+                     board_headphone(s->board, 0) ? "in" : "out", cpu_state_name(e->core[1].state),
+                     paused ? "  PAUSED" : "");
+            int w = 0, h = 0;
+            SDL_GetRenderOutputSize(ren, &w, &h);
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(ren, 0, 0, 0, 180);
+            SDL_FRect bar = { 0, (float)h - 14, (float)w, 14 };
+            SDL_RenderFillRect(ren, &bar);
+            SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+            SDL_RenderDebugText(ren, 4, (float)h - 11, line);
+        }
         SDL_RenderPresent(ren);
         if (o->audio) audio_flush(o->audio);
         SDL_Delay(5);
+    }
+    if (rec) {
+        unsigned n = gif_frames(rec);
+        if (!gif_close(rec)) emu_log(e, LOG_INFO, "recording stopped: %u frames", n);
     }
     SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
@@ -195,5 +261,6 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
 
 #else
 bool gui_available(void) { return false; }
+void gui_message(const char *title, const char *text) { (void)title; (void)text; }
 int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o) { (void)e; (void)s; (void)o; return 1; }
 #endif

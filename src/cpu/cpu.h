@@ -111,8 +111,10 @@ struct core {
     uint64_t loops_skipped;                      /* countdown-loop passes skipped */
     uint32_t *prof_pc;                           /* --profile: PC samples every ~1000 cycles */
     uint64_t prof_n, prof_cap;
+    uint64_t prof_left;                          /* --profile: running cycles until the next sample (0 = a full period) */
     unsigned nwatch;                             /* --watch: words whose changes are logged (no RAM fast path) */
-    uint32_t watch[4];
+#define CPU_MAX_WATCH 16
+    uint32_t watch[CPU_MAX_WATCH];
     uint32_t stall;                              /* extra cycles accumulated by the current instruction */
     uint8_t apb_rd_extra;                        /* extra cycles of a read from an APB peripheral (set by the SoC) */
     uint8_t exit_pending;                        /* exception return cost not charged yet (tail-chaining replaces it) */

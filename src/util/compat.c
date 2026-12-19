@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
+#include <process.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <windows.h>
@@ -66,6 +67,11 @@ int compat_temp_dir(char *buf, size_t n, const char *prefix)
     return -1;
 }
 
+int compat_execv(const char *path, char *const argv[])
+{
+    return (int)_execvp(path, (const char *const *)argv);
+}
+
 void compat_gmtime(time_t t, struct tm *tm) { gmtime_s(tm, &t); }
 void compat_localtime(time_t t, struct tm *tm) { localtime_s(tm, &t); }
 time_t compat_timegm(struct tm *tm) { return _mkgmtime(tm); }
@@ -99,6 +105,8 @@ int compat_temp_dir(char *buf, size_t n, const char *prefix)
     if ((size_t)snprintf(buf, n, "%s/%sXXXXXX", base, prefix) >= n) return -1;
     return mkdtemp(buf) ? 0 : -1;
 }
+
+int compat_execv(const char *path, char *const argv[]) { return execvp(path, argv); }
 
 void compat_gmtime(time_t t, struct tm *tm) { gmtime_r(&t, tm); }
 void compat_localtime(time_t t, struct tm *tm) { localtime_r(&t, tm); }

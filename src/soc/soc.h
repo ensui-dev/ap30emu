@@ -201,6 +201,7 @@ void i2s0_reset(soc_t *s);
 void i2s0_report(soc_t *s);
 void i2s_reset(soc_t *s);
 void i2s_report(soc_t *s);
+double i2s_out_rate(soc_t *s);                   /* the I2S1 frame rate while it runs, else 0 */
 /* CRU / ACODEC clock change: I2S1 recomputes its rate */
 void soc_audio_clock_changed(soc_t *s);
 void mshc_init(soc_t *s, device_t *d, unsigned which);

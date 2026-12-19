@@ -48,6 +48,7 @@ emu_time_t board_next_pass_end(board_t *b, emu_time_t t);
 bool board_powered_off(const board_t *b);
 /* battery voltage on SAR-ADC channel 0 (2:1 divider, 2.5 V reference: code = mV * 1024 / 5000) */
 void board_set_battery_mv(board_t *b, unsigned mv);
+unsigned board_battery_mv(const board_t *b);
 /* USB power present (GRF_SOC_USB_STATUS bits 0/1) */
 void board_set_vbus(board_t *b, bool on);
 bool board_vbus(const board_t *b);

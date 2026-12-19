@@ -702,6 +702,91 @@ class SaveStates(unittest.TestCase):
             p3, _ = go("--until", "0.1s", "--load-state", os.path.join(d, "missing.state"))
             self.assertNotEqual(p3.returncode, 0)
 
+    def test_gif_recording(self):
+        with tempfile.TemporaryDirectory() as d:
+            img, gif = os.path.join(d, "t.img"), os.path.join(d, "t.gif")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(STATE_DRAW))
+            p = subprocess.run([EMU, img, "--headless", "--until", "0.2s", "--gif", gif], capture_output=True,
+                               text=True, timeout=120)
+            with open(gif, "rb") as f:
+                data = f.read()
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue(data.startswith(b"GIF89a") and data.endswith(b"\x3b"))
+            # one graphic control extension + image descriptor per frame: 25 per emulated second from the start
+            self.assertGreaterEqual(data.count(b"\x21\xf9\x04\x04"), 5)
+            self.assertIn(": 6 frames", p.stderr)              # 0, 40, ... 200 ms
+
+
+# SAR-ADC channel 0 (battery), printed as three hex digits on UART1 whenever the code changes
+BATTERY_PRINT = """
+  ldr r4, =0x400D0000          @ SAR-ADC
+  ldr r5, =0x400B0000          @ UART1
+  ldr r7, =0xFFFF              @ last code printed
+1:movs r1, #0x18
+  str r1, [r4, #8]             @ channel 0, power, start
+2:ldr r1, [r4, #4]
+  lsls r1, r1, #31
+  bne 2b                       @ busy
+  ldr r6, [r4]
+  cmp r6, r7
+  beq 1b
+  mov r7, r6
+  movs r2, #8
+3:lsr r1, r6, r2
+  and r1, r1, #15
+  cmp r1, #10
+  ite lo
+  addlo r1, #'0'
+  addhs r1, #('a' - 10)
+  str r1, [r5]
+  subs r2, #4
+  bpl 3b
+  movs r1, #10
+  str r1, [r5]
+  b 1b
+"""
+
+
+# both cores spin for good: core B gets a vector table and a `b .` in HIGHRAM0 (its address 0) and is released
+TWO_CORES_SPIN = """
+  ldr r4, =0x01000000          @ HIGHRAM0 = core B's address 0
+  ldr r1, =0x00010000
+  str r1, [r4]                 @ initial SP
+  ldr r1, =0x00000101
+  str r1, [r4, #4]             @ reset vector: 0x100, Thumb
+  ldr r1, =0xE7FEE7FE
+  str r1, [r4, #0x100]         @ b .
+  ldr r4, =0x40180000          @ CRU
+  ldr r1, =0x00040000
+  str r1, [r4, #0xCC]          @ SOFTRST3 bit 2 = 0: release core B
+1:adds r0, #1
+  b 1b
+"""
+
+
+@unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")
+class Profile(unittest.TestCase):
+    def test_samples_do_not_depend_on_the_quantum(self):
+        # one sample per 997 cycles of running, whatever the slice length: with both cores running the default
+        # quantum gives slices of ~50 cycles; a sample per slice once counted every core as busy ~20 times over
+        counts = []
+        with tempfile.TemporaryDirectory() as d:
+            img, prof = os.path.join(d, "t.img"), os.path.join(d, "p.txt")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(TWO_CORES_SPIN))
+            for q in ([], ["--quantum", "100us"]):
+                p = subprocess.run([EMU, img, "--headless", "--until", "0.05s", "--profile", prof] + q,
+                                   capture_output=True, text=True, timeout=120)
+                self.assertIn("coreB: released from reset", p.stderr)
+                with open(prof) as f:
+                    cores = [line.split()[0] for line in f]
+                counts.append((cores.count("0"), cores.count("1")))
+        (a1, b1), (a2, b2) = counts
+        self.assertGreater(b1, 1000, counts)
+        for x, y in ((a1, a2), (b1, b2)):
+            self.assertLess(abs(x - y), max(x, y) * 0.01 + 2, counts)
+
 
 @unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")
 class Inputs(unittest.TestCase):
@@ -710,6 +795,49 @@ class Inputs(unittest.TestCase):
         steps = re.findall(r"uart1> ([UD])$", log, re.M)
         self.assertEqual("".join(steps), "UUUDD")
         self.assertEqual(rc, 0)
+
+    def test_battery_step_and_ramp(self):
+        # SAR-ADC channel 0 printed in hex whenever it changes: 3950 mV at start (code 808), a step to 3000 mV
+        # (614), then a 100 ms ramp to 4000 mV (819) in 10 ms steps
+        rc, log = run_script(BATTERY_PRINT, "0.1s battery 3000\n0.2s battery 4000 100ms\n0.4s quit\n", until="1s")
+        codes = [int(x, 16) for x in re.findall(r"uart1> ([0-9a-f]{3})$", log, re.M)]
+        self.assertEqual(codes[:2], [808, 614], log)
+        self.assertEqual(codes[-1], 819, log)
+        ramp = codes[2:]
+        self.assertGreaterEqual(len(ramp), 8, codes)
+        self.assertEqual(ramp, sorted(ramp), codes)
+        self.assertIn("input: battery 3000 -> 4000 mV over 0.100 s", log)
+
+    def test_ram_init(self):
+        # a word of SYSRAM0 the program never writes: 0 by default, noise with --ram-init random, the same per seed
+        body = """
+  ldr r5, =0x400B0000          @ UART1
+  ldr r0, =0x03040000
+  ldr r1, [r0]
+  movs r2, #8
+1:
+  lsr r3, r1, #28
+  cmp r3, #10
+  ite lt
+  addlt r3, r3, #'0'
+  addge r3, r3, #('A' - 10)
+  str r3, [r5]
+  lsl r1, r1, #4
+  subs r2, #1
+  bne 1b
+  movs r3, #10
+  str r3, [r5]
+2:
+  b 2b
+"""
+        words = {}
+        for mode in ("zero", "random", "random:7", "random:7"):
+            rc, log = run_script(body, "0.1s quit\n", extra=["--ram-init", mode])
+            words.setdefault(mode, []).append(re.findall(r"uart1> ([0-9A-F]{8})$", log, re.M))
+        self.assertEqual(words["zero"][0], ["00000000"])
+        self.assertNotEqual(words["random"][0], ["00000000"])
+        self.assertNotEqual(words["random"][0], words["random:7"][0])
+        self.assertEqual(words["random:7"][0], words["random:7"][1])
 
     def test_script_errors(self):
         rc, log = run_script("  b .\n", "1s press nothing\n")

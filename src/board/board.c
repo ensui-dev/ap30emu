@@ -345,6 +345,8 @@ void board_set_battery_mv(board_t *b, unsigned mv)
     b->soc->saradc.level[0] = (uint16_t)(code > 1023 ? 1023 : code);
 }
 
+unsigned board_battery_mv(const board_t *b) { return b->battery_mv; }
+
 void board_set_vbus(board_t *b, bool on)
 {
     b->vbus = on;

@@ -8,6 +8,8 @@
  *   2s   tap play         press, release 100 ms later (or "tap play 300ms")
  *   3s   wheel +5         volume wheel steps (+ up, - down)
  *   4s   vbus on          also: headphone_35 / headphone_44 / microsd on|off
+ *   5s   battery 3600     battery voltage in mV, from now on
+ *   6s   battery 3300 60s linear change from the voltage at 6 s to 3300 mV over 60 s (10 ms steps)
  *   9s   dump out.png     panel picture (296x240 PNG)
  *   10s  quit
  */
@@ -26,7 +28,9 @@ static const struct { const char *name, *help; } actions[A_COUNT] = {
     { "power", "Power / wheel push" }, { "wheel_up", "wheel: volume up" }, { "wheel_down", "wheel: volume down" },
     { "vbus", "USB power on/off" }, { "headphone_35", "3.5 mm plug in/out" }, { "headphone_44", "4.4 mm plug in/out" },
     { "microsd", "microSD in/out" }, { "help", "this help" }, { "mask", "glass mask" }, { "lines", "outline lines" },
-    { "pause", "pause" }, { "screenshot", "screenshot (PNG)" }, { "save_state", "save state (quick slot)" },
+    { "status", "status line" },
+    { "pause", "pause" }, { "screenshot", "screenshot (PNG)" },
+    { "record", "record the screen (animated GIF) on / off" }, { "save_state", "save state (quick slot)" },
     { "load_state", "load state (quick slot)" }, { "quit", "quit" },
 };
 
@@ -66,7 +70,8 @@ void config_defaults(config_t *c)
         { A_POWER, { "P", "W" } }, { A_WHEEL_UP, { "PageUp", "MouseWheelUp" } },
         { A_WHEEL_DOWN, { "PageDown", "MouseWheelDown" } }, { A_VBUS, { "F5" } }, { A_HP35, { "F6" } },
         { A_HP44, { "F7" } }, { A_MICROSD, { "F8" } }, { A_HELP, { "F1" } }, { A_MASK, { "F2" } },
-        { A_LINES, { "F3" } }, { A_PAUSE, { "F9" } }, { A_SCREENSHOT, { "F12" } }, { A_SAVE_STATE, { "F11" } },
+        { A_LINES, { "F3" } }, { A_STATUS, { "F4" } }, { A_PAUSE, { "F9" } }, { A_SCREENSHOT, { "F12" } },
+        { A_RECORD, { "R" } }, { A_SAVE_STATE, { "F11" } },
         { A_LOAD_STATE, { "F10" } }, { A_QUIT, { "Escape" } },
     };
     for (unsigned i = 0; i < sizeof d / sizeof d[0]; i++)
@@ -154,11 +159,12 @@ void config_write(const config_t *c, FILE *f)
 }
 
 /* ---- input scripts ------------------------------------------------------------------------- */
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY };
 
 typedef struct sitem {
     emu_time_t t;
     int kind, action, arg;
+    emu_time_t dur;                              /* S_BATTERY: ramp length (0 = a step) */
     char path[200];
 } sitem_t;
 
@@ -169,6 +175,9 @@ struct script {
     soc_t *soc;
     emu_time_t t0;
     bool quit;
+    event_t ramp_ev;                             /* battery ramp: 10 ms steps */
+    emu_time_t ramp_t0, ramp_t1;
+    unsigned ramp_from, ramp_to;
 };
 
 static bool parse_time(const char *s, emu_time_t *out)
@@ -241,6 +250,14 @@ script_t *script_load(const char *path, char *err, int errlen)
             it.action = action_from_name(cmd);
             it.arg = !strcmp(a1, "on");
             add(sc, it);
+        } else if (!strcmp(cmd, "battery") && nf >= 3) {
+            char *e;
+            long mv = strtol(a1, &e, 10);
+            if (e == a1 || *e || mv < 0 || mv > 5000) goto bad;
+            it.kind = S_BATTERY;
+            it.arg = (int)mv;
+            if (nf >= 4 && !parse_time(a2, &it.dur)) goto bad;
+            add(sc, it);
         } else if (!strcmp(cmd, "dump") && nf >= 3) {
             it.kind = S_DUMP;
             snprintf(it.path, sizeof it.path, "%s", a1);
@@ -261,6 +278,17 @@ bad:
     fclose(f);
     qsort(sc->items, sc->n, sizeof *sc->items, cmp_item);
     return sc;
+}
+
+static void ramp_tick(emu_t *e, void *arg)
+{
+    script_t *sc = arg;
+    board_t *b = sc->soc->board;
+    if (e->now >= sc->ramp_t1) { board_set_battery_mv(b, sc->ramp_to); return; }
+    double f = (double)(e->now - sc->ramp_t0) / (double)(sc->ramp_t1 - sc->ramp_t0);
+    board_set_battery_mv(b, (unsigned)((double)sc->ramp_from + f * ((double)sc->ramp_to - (double)sc->ramp_from) + 0.5));
+    emu_time_t next = e->now + 10 * PS_PER_MS;
+    event_schedule(e, &sc->ramp_ev, next < sc->ramp_t1 ? next : sc->ramp_t1);
 }
 
 static void run_item(script_t *sc, const sitem_t *it)
@@ -285,6 +313,21 @@ static void run_item(script_t *sc, const sitem_t *it)
         break;
     }
     case S_QUIT: sc->quit = true; s->emu->stop = true; break;
+    case S_BATTERY:
+        event_cancel(s->emu, &sc->ramp_ev);      /* a new value replaces a ramp still running */
+        if (!it->dur) {
+            board_set_battery_mv(b, (unsigned)it->arg);
+            emu_log(s->emu, LOG_INFO, "input: battery %u mV", (unsigned)it->arg);
+            break;
+        }
+        sc->ramp_from = board_battery_mv(b);
+        sc->ramp_to = (unsigned)it->arg;
+        sc->ramp_t0 = emu_now(s->emu);
+        sc->ramp_t1 = sc->ramp_t0 + it->dur;
+        emu_log(s->emu, LOG_INFO, "input: battery %u -> %u mV over %.3f s", sc->ramp_from, sc->ramp_to,
+                (double)it->dur / (double)PS_PER_S);
+        ramp_tick(s->emu, sc);
+        break;
     default: break;
     }
 }
@@ -305,6 +348,8 @@ void script_start(script_t *sc, soc_t *s)
     sc->next = 0;
     event_init(&sc->ev, script_tick, sc);
     event_host(&sc->ev);                         /* not part of save states */
+    event_init(&sc->ramp_ev, ramp_tick, sc);
+    event_host(&sc->ramp_ev);
     if (sc->n) event_schedule(s->emu, &sc->ev, sc->t0 + sc->items[0].t);
 }
 

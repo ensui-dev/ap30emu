@@ -27,10 +27,14 @@ typedef struct gui_opts {
     emu_time_t until;                            /* 0 = no limit */
     struct disk **disks;                         /* the two cards, for save states */
     const char *state_path;                      /* quick save / load file */
+    char *drop_image;                            /* set to an image dropped on the window (main restarts with it) */
+    size_t drop_cap;
 } gui_opts_t;
 
 /* run with a window until it is closed; returns the exit code */
 int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o);
 bool gui_available(void);
+/* an error message box (window builds; nothing otherwise) */
+void gui_message(const char *title, const char *text);
 
 #endif

@@ -124,6 +124,7 @@ int ap30_flash_from_image(disk_t *d, const char *image_path, char *err, int errl
 
 /* ---- FAT32 volume from a host directory ------------------------------------------------------------ */
 #include <ctype.h>
+#include <errno.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -227,7 +228,7 @@ static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *
 static int build_dir(fatb_t *f, const char *path, uint32_t self, uint32_t parent, int depth, bool root)
 {
     DIR *dh = opendir(path);
-    if (!dh) { snprintf(f->err, (size_t)f->errlen, "%s: cannot open", path); return -1; }
+    if (!dh) { snprintf(f->err, (size_t)f->errlen, "%s: %s", path, strerror(errno)); return -1; }
     char **names = 0;
     unsigned n = 0, cap = 0;
     struct dirent *de;
@@ -269,11 +270,21 @@ static int build_dir(fatb_t *f, const char *path, uint32_t self, uint32_t parent
     int rc = 0;
     for (unsigned i = 0; i < n && !rc; i++) {
         char full[4096];
-        if (snprintf(full, sizeof full, "%s/%s", path, names[i]) >= (int)sizeof full) continue;
+        if (snprintf(full, sizeof full, "%s/%s", path, names[i]) >= (int)sizeof full) {   /* never silently */
+            fprintf(stderr, "ap30emu: microSD folder: skipped %s/%s: path longer than %zu bytes\n", path, names[i],
+                    sizeof full - 1);
+            continue;
+        }
         struct stat st;
-        if (stat(full, &st)) continue;
+        if (stat(full, &st)) {
+            fprintf(stderr, "ap30emu: microSD folder: skipped %s: %s\n", full, strerror(errno));
+            continue;
+        }
         if (S_ISDIR(st.st_mode)) {
-            if (depth > 16) continue;
+            if (depth > 16) {
+                fprintf(stderr, "ap30emu: microSD folder: skipped %s: more than 16 folder levels\n", full);
+                continue;
+            }
             uint32_t c;
             uint32_t entries = 2;
             (void)entries;
@@ -282,7 +293,10 @@ static int build_dir(fatb_t *f, const char *path, uint32_t self, uint32_t parent
             f->dirs++;
             rc = build_dir(f, full, c, root ? 0 : self, depth + 1, false);
         } else if (S_ISREG(st.st_mode)) {
-            if ((uint64_t)st.st_size > 0xFFFFFFFFull) continue;
+            if ((uint64_t)st.st_size > 0xFFFFFFFFull) {
+                fprintf(stderr, "ap30emu: microSD folder: skipped %s: larger than FAT32's 4 GiB limit\n", full);
+                continue;
+            }
             uint32_t ncl = (uint32_t)(((uint64_t)st.st_size + bytes_per_clus - 1) / bytes_per_clus), c;
             if (alloc_chain(f, ncl, &c)) { rc = -1; break; }
             if (ncl && disk_add_file(f->d, clus_lba(f, c), full, 0, (st.st_size + SECTOR - 1) / SECTOR, f->err, f->errlen)) { rc = -1; break; }
