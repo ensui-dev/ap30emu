@@ -17,6 +17,7 @@
  */
 #include <string.h>
 #include "soc.h"
+#include "../state.h"
 
 typedef struct mbox {
     soc_t *soc;
@@ -148,4 +149,9 @@ void mailbox_reset(soc_t *s)
     m->soc = keep;
     update(m);
     (void)s;
+}
+
+void mailbox_state(st_t *st)
+{
+    ST_STRUCT(st, "mailbox", &g_mbox, ST_KEEP(mbox_t, soc));
 }

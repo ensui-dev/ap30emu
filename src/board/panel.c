@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "panel.h"
+#include "../state.h"
 
 struct panel {
     emu_t *e;
@@ -254,4 +255,9 @@ void panel_render(panel_t *p, emu_time_t t, uint32_t *rgb)
             if (ny >= PANEL_NATIVE_H) ny %= PANEL_NATIVE_H;
             rgb[y * SCREEN_W + x] = to_rgb(src[ny][nx], p->idle, p->invert);
         }
+}
+
+void panel_state(st_t *st, panel_t *p)
+{
+    ST_STRUCT(st, "panel", p, ST_KEEP(struct panel, e));
 }

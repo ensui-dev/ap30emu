@@ -12,6 +12,13 @@
 #include <string.h>
 #include "emu_int.h"
 #include "soc/soc.h"
+#include "state.h"
+
+/* ---- event registry: every event in creation order (save states identify events by it) ------------------- */
+#define MAX_REG_EVENTS 128
+static event_t *g_reg[MAX_REG_EVENTS];
+static bool g_reg_host[MAX_REG_EVENTS];
+static unsigned g_nreg;
 
 /* ---- event heap (min-heap on `when`) --------------------------------------------- */
 void event_init(event_t *ev, event_fn fn, void *arg)
@@ -20,6 +27,22 @@ void event_init(event_t *ev, event_fn fn, void *arg)
     ev->fn = fn;
     ev->arg = arg;
     ev->heap_index = -1;
+    for (unsigned i = 0; i < g_nreg; i++)
+        if (g_reg[i] == ev) return;
+    if (g_nreg < MAX_REG_EVENTS) { g_reg_host[g_nreg] = false; g_reg[g_nreg++] = ev; }
+}
+
+unsigned emu_machine_events(void)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < g_nreg; i++) n += !g_reg_host[i];
+    return n;
+}
+
+void event_host(event_t *ev)
+{
+    for (unsigned i = 0; i < g_nreg; i++)
+        if (g_reg[i] == ev) g_reg_host[i] = true;
 }
 
 static void heap_swap(emu_t *e, unsigned a, unsigned b)
@@ -188,6 +211,7 @@ void emu_request_reset(emu_t *e, const char *why)
 emu_t *emu_new(void)
 {
     emu_t *e = calloc(1, sizeof *e);
+    g_nreg = 0;                                  /* one machine per process: its devices register anew */
     /* 250 ns: a core that rings the other one's mailbox doorbell can run at most this far before the other
      * reacts; with 1 us the stock core B overwrote its own unread message in some runs (docs/architecture.md) */
     e->quantum = PS_PER_US / 4;
@@ -273,5 +297,67 @@ void emu_report(emu_t *e)
         emu_log(e, LOG_WARN, "%u kind(s) of hardware warning:", e->nhwwarn);
         for (unsigned i = 0; i < e->nhwwarn; i++)
             emu_log(e, LOG_WARN, "  %-28s x%-6u first: %s", e->hwwarn[i].key, e->hwwarn[i].count, e->hwwarn[i].first);
+    }
+}
+
+/* ---- save states -------------------------------------------------------------------------------------------- */
+void emu_state(st_t *st, emu_t *e)
+{
+    st_bytes(st, "emu now", &e->now, sizeof e->now);
+    st_bytes(st, "emu step", &e->step_until, sizeof e->step_until);
+    st_bytes(st, "emu resets", &e->resets, sizeof e->resets);
+    st_bytes(st, "emu reset", &e->reset_pending, sizeof e->reset_pending);
+    st_bytes(st, "emu reset why", e->reset_why, sizeof e->reset_why);
+    st_bytes(st, "emu hwwarn", e->hwwarn, sizeof e->hwwarn);
+    st_bytes(st, "emu nhwwarn", &e->nhwwarn, sizeof e->nhwwarn);
+}
+
+/* the machine's events (host events left out): each one's time, and the heap array in order (equal times keep their
+ * order); events are identified by their place among the machine's events in creation order */
+void emu_events_state(st_t *st, emu_t *e)
+{
+    event_t *mach[MAX_REG_EVENTS];
+    unsigned nm = 0;
+    for (unsigned i = 0; i < g_nreg; i++)
+        if (!g_reg_host[i]) mach[nm++] = g_reg[i];
+    unsigned n0 = nm;
+    st_bytes(st, "events", &n0, sizeof n0);
+    if (st->err || n0 != nm) { st_fail(st, "a different set of devices"); return; }
+    emu_time_t when[MAX_REG_EVENTS];
+    int16_t order[MAX_EVENTS];
+    unsigned n = 0;
+    if (!st->load) {
+        for (unsigned i = 0; i < nm; i++) when[i] = mach[i]->when;
+        for (unsigned h = 0; h < e->nheap; h++)
+            for (unsigned i = 0; i < nm; i++)
+                if (mach[i] == e->heap[h]) order[n++] = (int16_t)i;
+    }
+    st_bytes(st, "event times", when, nm * sizeof when[0]);
+    st_bytes(st, "event count", &n, sizeof n);
+    if (st->err || n > MAX_EVENTS) { st_fail(st, "bad event list"); return; }
+    st_bytes(st, "event order", order, n * sizeof order[0]);
+    if (!st->load || st->err) return;
+    event_t *host[MAX_EVENTS];                   /* the host's queued events stay queued */
+    unsigned nh = 0;
+    for (unsigned h = 0; h < e->nheap; h++)
+        for (unsigned i = 0; i < g_nreg; i++)
+            if (g_reg[i] == e->heap[h] && g_reg_host[i]) host[nh++] = e->heap[h];
+    for (unsigned i = 0; i < nm; i++) {
+        mach[i]->heap_index = -1;
+        mach[i]->when = when[i];
+    }
+    e->nheap = 0;
+    for (unsigned k = 0; k < n; k++) {
+        if (order[k] < 0 || (unsigned)order[k] >= nm) { st_fail(st, "bad event list"); return; }
+        event_t *ev = mach[order[k]];
+        ev->heap_index = (int)e->nheap;
+        e->heap[e->nheap++] = ev;
+    }
+    for (unsigned i = e->nheap / 2; i-- > 0;)  /* a no-op when no host event was queued at the save */
+        heap_down(e, i);
+    for (unsigned k = 0; k < nh; k++) {
+        host[k]->heap_index = (int)e->nheap;
+        e->heap[e->nheap++] = host[k];
+        heap_up(e, (unsigned)host[k]->heap_index);
     }
 }

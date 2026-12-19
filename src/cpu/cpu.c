@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "cpu_int.h"
+#include "../state.h"
 #include "../emu_int.h"
 
 #define CCR_UNALIGN_TRP (1u << 3)
@@ -1022,4 +1023,22 @@ void cpu_dump(core_t *c, int level)
     emu_log(c->emu, level, "%s: xpsr %08x msp %08x psp %08x primask %u basepri %02x faultmask %u control %u "
             "CFSR %08x HFSR %08x BFAR %08x state %s", c->name, xpsr(c), c->msp, c->psp, c->primask, c->basepri,
             c->faultmask, c->control, c->cfsr, c->hfsr, c->bfar, cpu_state_name(c->state));
+}
+
+/* ---- save states: the architectural state, SysTick and the clock; caches and debugging options stay live ----- */
+void cpu_state(st_t *st, core_t *c)
+{
+    ST_STRUCT(st, c->id ? "core B" : "core A", c,
+              ST_KEEP(core_t, emu), ST_KEEP(core_t, name), ST_KEEP(core_t, map),
+              ST_KEEP(core_t, syst_event.fn), ST_KEEP(core_t, syst_event.arg),
+              ST_KEEP(core_t, fetch_ptr), ST_KEEP(core_t, fetch_dc), ST_KEEP(core_t, fetch_ram),
+              ST_KEEP(core_t, data_ptr), ST_KEEP(core_t, data_ram), ST_KEEP(core_t, data2_ptr),
+              ST_KEEP(core_t, data2_ram), ST_KEEP(core_t, ntrace), ST_KEEP(core_t, trace_pc),
+              ST_KEEP(core_t, trace_hits), ST_KEEP(core_t, prof_pc), ST_KEEP(core_t, prof_n),
+              ST_KEEP(core_t, prof_cap), ST_KEEP(core_t, nwatch), ST_KEEP(core_t, watch));
+    if (!st->err) {                              /* save and load: the code caches restart cold (state.c) */
+        c->fetch_size = c->data_size = c->data2_size = 0;   /* fast paths refill on the next access */
+        c->fetch_dc = 0;
+        c->arb = true;
+    }
 }

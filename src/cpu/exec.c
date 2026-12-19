@@ -1438,6 +1438,15 @@ struct dc_entry *dc_for_region(ram_t *r, uint32_t ram_off)
     return r->dc + ram_off / 2;
 }
 
+void ram_code_reset(ram_t *r)
+{
+    ram_code_invalidate(r, 0, r->size);          /* drops the compiled blocks */
+    free(r->dc);
+    free(r->codepg);
+    r->dc = 0;
+    r->codepg = 0;
+}
+
 void ram_code_invalidate(ram_t *r, uint32_t off, uint32_t len)
 {
     if (!r->dc || !len) return;

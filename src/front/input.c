@@ -26,7 +26,8 @@ static const struct { const char *name, *help; } actions[A_COUNT] = {
     { "power", "Power / wheel push" }, { "wheel_up", "wheel: volume up" }, { "wheel_down", "wheel: volume down" },
     { "vbus", "USB power on/off" }, { "headphone_35", "3.5 mm plug in/out" }, { "headphone_44", "4.4 mm plug in/out" },
     { "microsd", "microSD in/out" }, { "help", "this help" }, { "mask", "glass mask" }, { "lines", "outline lines" },
-    { "pause", "pause" }, { "screenshot", "screenshot (PNG)" }, { "quit", "quit" },
+    { "pause", "pause" }, { "screenshot", "screenshot (PNG)" }, { "save_state", "save state (quick slot)" },
+    { "load_state", "load state (quick slot)" }, { "quit", "quit" },
 };
 
 const char *action_name(action_t a) { return a < A_COUNT ? actions[a].name : "?"; }
@@ -65,7 +66,8 @@ void config_defaults(config_t *c)
         { A_POWER, { "P", "W" } }, { A_WHEEL_UP, { "PageUp", "MouseWheelUp" } },
         { A_WHEEL_DOWN, { "PageDown", "MouseWheelDown" } }, { A_VBUS, { "F5" } }, { A_HP35, { "F6" } },
         { A_HP44, { "F7" } }, { A_MICROSD, { "F8" } }, { A_HELP, { "F1" } }, { A_MASK, { "F2" } },
-        { A_LINES, { "F3" } }, { A_PAUSE, { "F9" } }, { A_SCREENSHOT, { "F12" } }, { A_QUIT, { "Escape" } },
+        { A_LINES, { "F3" } }, { A_PAUSE, { "F9" } }, { A_SCREENSHOT, { "F12" } }, { A_SAVE_STATE, { "F11" } },
+        { A_LOAD_STATE, { "F10" } }, { A_QUIT, { "Escape" } },
     };
     for (unsigned i = 0; i < sizeof d / sizeof d[0]; i++)
         for (int k = 0; k < BIND_MAX && d[i].k[k]; k++)
@@ -302,6 +304,7 @@ void script_start(script_t *sc, soc_t *s)
     sc->t0 = emu_now(s->emu);
     sc->next = 0;
     event_init(&sc->ev, script_tick, sc);
+    event_host(&sc->ev);                         /* not part of save states */
     if (sc->n) event_schedule(s->emu, &sc->ev, sc->t0 + sc->items[0].t);
 }
 

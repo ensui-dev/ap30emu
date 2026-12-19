@@ -7,12 +7,16 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Save states: F11 / F10 in the window (`--state FILE`), `--save-state T:FILE` and `--load-state FILE` headless. The
+  whole machine is saved; a loaded run continues bit for bit as the run that saved it (checked on the official
+  firmware, MUNIX M6B / M7C / M8B and Aerogel). States from another build, image or card are refused unchanged.
+
 * Volume wheel: a detent now moves the phases in the order a real encoder does in each direction (up B then A, down
   A then B). Turning back used to give half a detent first; x4 decoders (MUNIX M5) counted one step short.
 * ACODEC LICFG4 resets to 0x33 (mic amplifiers and input muxes off), as measured on the device; the TRM prints
   LICFG3's value there.
 * `make check` runs MUNIX M5, M5B, M6A and M7D too, reading their results off the screen (`tests/screentext.py`
-  matches MUNIX's console font exactly).
+  matches MUNIX's console font exactly); the M3B and M8 checks now read their screens as well.
 
 * The internal flash answers as the device's chip does (MUNIX M6a): an SD 2.0 standard-capacity card with byte
   addressing, CSD structure 1.0, its manufacturer, product name and SCR. It was modelled as an SDHC card with block

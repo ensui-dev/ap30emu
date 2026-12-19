@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "soc.h"
+#include "../state.h"
 #include "../loader/rkfw.h"
 #include "../board/board.h"
 
@@ -352,4 +353,28 @@ bool soc_boot(soc_t *s)
             s->boot_slot == 2 ? 2 : 1);
     cpu_reset(a, s0.data_pa);
     return a->state == CORE_RUN;
+}
+
+/* ---- save states: the devices held in soc_t (the others serialize themselves) ------------------------------- */
+void soc_state(st_t *st, soc_t *s)
+{
+    ST_STRUCT(st, "cru", &s->cru, { 0, 0 });
+    ST_STRUCT(st, "grf", &s->grf, { 0, 0 });
+    ST_STRUCT(st, "pmu", &s->pmu, ST_KEEP(pmu_t, pd_event.fn), ST_KEEP(pmu_t, pd_event.arg));
+    for (int k = 0; k < 2; k++)
+        ST_STRUCT(st, "timer", &s->timer[k], ST_KEEP(timer_ch_t, ev.fn), ST_KEEP(timer_ch_t, ev.arg),
+                  ST_KEEP(timer_ch_t, soc));
+    ST_STRUCT(st, "wdt", &s->wdt, ST_KEEP(wdt_t, ev.fn), ST_KEEP(wdt_t, ev.arg), ST_KEEP(wdt_t, soc));
+    for (int k = 0; k < 3; k++) ST_STRUCT(st, "gpio", &s->gpio[k], ST_KEEP(gpio_t, soc));
+    for (int k = 0; k < 6; k++) ST_STRUCT(st, "uart", &s->uart[k], ST_KEEP(uart_t, soc));
+    ST_STRUCT(st, "saradc", &s->saradc, ST_KEEP(saradc_t, ev.fn), ST_KEEP(saradc_t, ev.arg), ST_KEEP(saradc_t, soc));
+    ST_STRUCT(st, "acodec", &s->acodec, { 0, 0 });
+    for (int k = 0; k < 2; k++) ST_STRUCT(st, "pwm", &s->pwm[k], ST_KEEP(pwm_t, soc));
+    unsigned ns = s->nstubs;
+    st_bytes(st, "stubs", &ns, sizeof ns);
+    if (ns != s->nstubs) { st_fail(st, "a different set of devices"); return; }
+    for (unsigned k = 0; k < ns; k++) ST_STRUCT(st, "stub", &s->stubs[k], ST_KEEP(stub_t, name), ST_KEEP(stub_t, soc));
+    st_bytes(st, "card present", s->card_present, sizeof s->card_present);
+    st_bytes(st, "coreb noted", &s->noted_coreb_cycle, sizeof s->noted_coreb_cycle);
+    st_bytes(st, "boot slot", &s->boot_slot, sizeof s->boot_slot);
 }

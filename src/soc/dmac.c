@@ -26,6 +26,7 @@
  */
 #include <string.h>
 #include "soc.h"
+#include "../state.h"
 
 #define MAXCH 6
 
@@ -378,4 +379,21 @@ void dmac_reset(soc_t *s, unsigned which)
     d->cfg = 0;
     d->chen = 0;
     irq_set(s->emu, d->irq, false);
+}
+
+void dmac_state(st_t *st)
+{
+    for (int k = 0; k < 2; k++) {
+        dmac_t *d = &g_dmac[k];
+        dmach_t live[MAXCH];
+        memcpy(live, d->ch, sizeof live);
+        ST_STRUCT(st, "dmac", d, ST_KEEP(dmac_t, soc), ST_KEEP(dmac_t, name), ST_KEEP(dmac_t, master));
+        if (st->load && !st->err)
+            for (int n = 0; n < MAXCH; n++) {    /* back-pointer and callback stay this process's */
+                d->ch[n].d = live[n].d;
+                d->ch[n].ev.fn = live[n].ev.fn;
+                d->ch[n].ev.arg = live[n].ev.arg;
+            }
+        cpu_state(st, &d->master);               /* the bus master's clock and wait state */
+    }
 }

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "disk.h"
+#include "../state.h"
 #include "../util/compat.h"
 
 #define CHUNK_SECT   128u                        /* 64 KiB */
@@ -282,4 +283,42 @@ int disk_save_overlay(disk_t *d, const char *path, char *err, int errlen)
     if (fclose(f)) { snprintf(err, (size_t)errlen, "%s: write failed", tmp); return -1; }
     if (compat_rename_replace(tmp, path)) { snprintf(err, (size_t)errlen, "%s: %s", path, strerror(errno)); return -1; }
     return 0;
+}
+
+/* ---- save states: the overlay (what the firmware wrote); the base must be the same (image, dump, card folder) -- */
+void disk_state(st_t *st, disk_t *d)
+{
+    uint64_t id = disk_base_id(d), n = d->overlay.nchunks;
+    uint64_t gid = id;
+    st_bytes(st, "disk base", &gid, sizeof gid);
+    if (st->err) return;
+    if (gid != id) {
+        st_fail(st, "%s: saved with other contents (another image, dump or card folder)", d->name);
+        return;
+    }
+    st_bytes(st, "disk chunks", &n, sizeof n);
+    if (st->err) return;
+    if (!st->load) {
+        for (uint64_t c = 0; c < d->overlay.nleaf * LEAF && !st->err; c++) {
+            uint8_t *k = layer_chunk(&d->overlay, c);
+            if (!k) continue;
+            st_bytes(st, "chunk index", &c, sizeof c);
+            st_bytes(st, "chunk", k, CHUNK_BYTES);
+        }
+        return;
+    }
+    layer_free(&d->overlay);                     /* the state's writes replace this run's */
+    layer_init(&d->overlay, d->nsect);
+    for (uint64_t i = 0; i < n && !st->err; i++) {
+        uint64_t c = 0;
+        st_bytes(st, "chunk index", &c, sizeof c);
+        if (st->err) return;
+        if (c >= d->overlay.nleaf * LEAF) { st_fail(st, "%s: bad chunk", d->name); return; }
+        uint8_t *k = malloc(CHUNK_BYTES);
+        if (!k) { st_fail(st, "out of memory"); return; }
+        st_bytes(st, "chunk", k, CHUNK_BYTES);
+        uint8_t **slot = layer_slot(&d->overlay, c);
+        if (*slot) free(*slot); else d->overlay.nchunks++;
+        *slot = k;
+    }
 }

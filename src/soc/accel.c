@@ -26,6 +26,7 @@
 #include <math.h>
 #include <string.h>
 #include "soc.h"
+#include "../state.h"
 
 #ifndef M_PI                                     /* not in strict C11 math.h on every host (MinGW) */
 #define M_PI 3.14159265358979323846
@@ -329,4 +330,11 @@ void accel_reset(soc_t *s)
     a->hf_nin = a->hf_qhead = a->hf_qtail = 0;
     irq_set_core(s->emu, 1, IRQ_SYNTH, false);
     irq_set_core(s->emu, 1, IRQ_IMDCT, false);
+}
+
+void accel_state(st_t *st)
+{
+    accel_t *a = &g_acc;
+    ST_STRUCT(st, "accel", a, ST_KEEP(accel_t, soc), ST_KEEP(accel_t, im_ev.fn), ST_KEEP(accel_t, im_ev.arg),
+              ST_KEEP(accel_t, sy_ev.fn), ST_KEEP(accel_t, sy_ev.arg));
 }

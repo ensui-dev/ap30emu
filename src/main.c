@@ -12,6 +12,7 @@
 #include "board/panel.h"
 #include "util/png.h"
 #include "util/compat.h"
+#include "state.h"
 #include "front/front.h"
 #include "front/input.h"
 #include "front/audio.h"
@@ -58,6 +59,10 @@ static void usage(FILE *f)
         "  --quantum TIME      longest slice a core runs ahead (default 250ns)\n"
         "  --gpio-trace FILE   write GPIO output transitions to FILE\n"
         "  --dump-frame T:FILE write the panel picture (296x240 PNG) at emulated time T (repeatable)\n"
+        "  --save-state T:FILE save the whole machine at time T (headless; F11 in the window)\n"
+        "  --load-state FILE   start from a saved state (same build and image; the same --sd / --sd-dir /\n"
+        "                      --microsd); all times (--until, --dump-*, the input script) then count from it\n"
+        "  --state FILE        the window's quick save / load file (F11 / F10; default ap30emu.state)\n"
         "  --dump-on-exit FILE write the panel picture when the run ends\n"
         "  --dump-every T:PREFIX  write the panel picture every T of emulated time as PREFIXnnnnnn.png\n"
         "                      (T = scan: at the end of every panel scan pass)\n"
@@ -118,7 +123,8 @@ int main(int argc, char **argv)
     long long rtc_secs = -1;
     const char *config_path = 0, *input_path = 0, *emmc_path = 0, *sd_path = 0, *persist = 0, *sd_dir = 0;
     gui_opts_t go = { .zoom = 3, .overlays = 0, .speed = 1.0, .until = 0 };
-    struct { emu_time_t t; const char *path; } dumps[32];
+    struct { emu_time_t t; const char *path; } dumps[32], save_at = { 0, 0 };
+    const char *load_path = 0, *state_path = "ap30emu.state";
     unsigned ndumps = 0;
     const char *dump_exit = 0, *seq_prefix = 0;
     emu_time_t seq_every = 0, seq_next = 0;
@@ -177,6 +183,18 @@ int main(int argc, char **argv)
             dumps[ndumps++].path = colon + 1;
             i++;
         }
+        else if (!strcmp(a, "--save-state") && v) {
+            const char *colon = strchr(v, ':');
+            char tbuf[32];
+            if (!colon || (size_t)(colon - v) >= sizeof tbuf) goto bad;
+            memcpy(tbuf, v, (size_t)(colon - v));
+            tbuf[colon - v] = 0;
+            if (!parse_time(tbuf, &save_at.t)) goto bad;
+            save_at.path = colon + 1;
+            i++;
+        }
+        else if (!strcmp(a, "--load-state") && v) { load_path = v; i++; }
+        else if (!strcmp(a, "--state") && v) { state_path = v; i++; }
         else if (!strcmp(a, "--dump-every") && v) {
             const char *colon = strchr(v, ':');
             char tbuf[32];
@@ -355,9 +373,20 @@ bad:
     if (!headless && !no_audio && !audio_open_sdl(audio)) emu_log(e, LOG_WARN, "no sound device: running without audio");
     board_set_audio_sink(s->board, audio_sink, audio);
     soc_reset(s, true);
+    if (load_path) {                             /* a loaded run is like a run that starts at the saved moment */
+        if (state_load(e, s, disks, load_path, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
+        emu_time_t t0 = e->now;
+        emu_log(e, LOG_INFO, "state loaded from %s (emulated time %.3f s)", load_path, (double)t0 / PS_PER_S);
+        until += t0;
+        for (unsigned k = 0; k < ndumps; k++) dumps[k].t += t0;
+        if (save_at.path) save_at.t += t0;
+        seq_next += t0;
+    }
     if (script) script_start(script, s);
     if (!headless) {
         go.until = until_set ? until : 0;
+        go.disks = disks;
+        go.state_path = state_path;
         go.audio = audio;
         int grc = gui_run(e, s, &go);
         emu_report(e);
@@ -376,6 +405,7 @@ bad:
         emu_time_t step = e->now + PS_PER_MS;
         for (unsigned k = 0; k < ndumps; k++)
             if (dumps[k].path && dumps[k].t > e->now && dumps[k].t < step) step = dumps[k].t;
+        if (save_at.path && save_at.t > e->now && save_at.t < step) step = save_at.t;
         if (seq_prefix && seq_next < step) step = seq_next > e->now ? seq_next : e->now;
         emu_run(e, step < until ? step : until);
         if (seq_prefix && seq_next <= e->now) {
@@ -393,6 +423,11 @@ bad:
                              board_backlight(s->board));
                 dumps[k].path = 0;
             }
+        if (save_at.path && save_at.t <= e->now) {
+            if (state_save(e, s, disks, save_at.path, derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
+            else emu_log(e, LOG_INFO, "state saved to %s (emulated time %.3f s)", save_at.path, (double)e->now / PS_PER_S);
+            save_at.path = 0;
+        }
         core_t *a = &e->core[0];
         if (a->state == CORE_LOCKUP || a->state == CORE_HELD) {
             emu_log(e, LOG_ERR, "core A %s: stopping", cpu_state_name(a->state));

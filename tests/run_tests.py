@@ -657,6 +657,52 @@ class Mailbox(unittest.TestCase):
         self.assertNotIn("uart1> !", log)
 
 
+# a program whose picture depends on exactly how far it got: pixels from a running counter, read back through the
+# TIMER (an APB peripheral with its own clock), in an endless RAMWR stream
+STATE_DRAW = SOC_PRE + DRAIN + """
+  movs r1, #2
+  str r1, [r5]                 @ two-phase pixels
+  ldr r4, =0x400E0000          @ TIMER channel 0
+  ldr r1, =0xFFFFFFFF
+  str r1, [r4]                 @ load count
+  movs r1, #1
+  str r1, [r4, #0x10]          @ enable, free running
+  movs r6, #0
+4:
+  ldr r2, [r4, #0x08]          @ current value
+  add r6, r6, r2, lsr #7
+  adds r6, #1
+  str r6, [r5, #0x2C]          @ one pixel
+  b 4b
+"""
+
+
+@unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")
+class SaveStates(unittest.TestCase):
+    def test_load_continues_identically(self):
+        with tempfile.TemporaryDirectory() as d:
+            img, st = os.path.join(d, "t.img"), os.path.join(d, "s.state")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(STATE_DRAW))
+            def go(*args):
+                png = os.path.join(d, "%d.png" % len(os.listdir(d)))
+                p = subprocess.run([EMU, img, "--headless", "--dump-on-exit", png] + list(args),
+                                   capture_output=True, text=True, timeout=120)
+                if not os.path.exists(png):
+                    return p, None
+                with open(png, "rb") as f:
+                    return p, f.read()
+            p1, a = go("--until", "0.3s", "--save-state", "0.15s:" + st)
+            self.assertIn("state saved", p1.stderr)
+            p2, b = go("--until", "0.15s", "--load-state", st)
+            self.assertIn("state loaded", p2.stderr)
+            self.assertEqual(a, b, "the picture after loading")
+            counts = [re.findall(r"core[AB]: .* (\d+) instructions", p.stderr) for p in (p1, p2)]
+            self.assertTrue(counts[0] and counts[0] == counts[1], counts)
+            p3, _ = go("--until", "0.1s", "--load-state", os.path.join(d, "missing.state"))
+            self.assertNotEqual(p3.returncode, 0)
+
+
 @unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")
 class Inputs(unittest.TestCase):
     def test_wheel_steps(self):

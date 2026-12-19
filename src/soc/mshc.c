@@ -21,6 +21,7 @@
  */
 #include <string.h>
 #include "soc.h"
+#include "../state.h"
 #include "../storage/sdcard.h"
 
 #define FIFO_WORDS 32
@@ -511,4 +512,12 @@ void mshc_reset(soc_t *s, unsigned which)
     sdcard_t *k = soc_card(s, which);
     if (k) sdcard_power_cycle(k);
     update_irq(m);
+}
+
+void mshc_state(st_t *st)
+{
+    for (int k = 0; k < 2; k++)
+        ST_STRUCT(st, "mshc", &g_mshc[k], ST_KEEP(mshc_t, soc), ST_KEEP(mshc_t, name),
+                  ST_KEEP(mshc_t, cmd_ev.fn), ST_KEEP(mshc_t, cmd_ev.arg), ST_KEEP(mshc_t, data_ev.fn),
+                  ST_KEEP(mshc_t, data_ev.arg), ST_KEEP(mshc_t, busy_ev.fn), ST_KEEP(mshc_t, busy_ev.arg));
 }

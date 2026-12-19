@@ -71,6 +71,8 @@ static inline region_t *bus_lookup(const bus_map_t *m, uint32_t addr)
 /* contents changed: drop decoded instructions that overlap [off, off + len) (cpu/exec.c) */
 void jit_forget_ram(ram_t *r);                 /* cpu/jit_x64.c: drop the RAM's compiled blocks */
 void ram_code_invalidate(ram_t *r, uint32_t off, uint32_t len);
+/* forget all decoded instructions, compiled blocks and their hotness counts (as at power-on) */
+void ram_code_reset(ram_t *r);
 static inline void ram_written(ram_t *r, uint32_t off, uint32_t len)
 {
     if (r->codepg) {

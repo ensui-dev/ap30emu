@@ -25,6 +25,8 @@ typedef struct gui_opts {
     unsigned overlays;
     double speed;                                /* emulated seconds per wall second (1 = real time) */
     emu_time_t until;                            /* 0 = no limit */
+    struct disk **disks;                         /* the two cards, for save states */
+    const char *state_path;                      /* quick save / load file */
 } gui_opts_t;
 
 /* run with a window until it is closed; returns the exit code */

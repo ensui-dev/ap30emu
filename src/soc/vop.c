@@ -27,6 +27,7 @@
  */
 #include <string.h>
 #include "soc.h"
+#include "../state.h"
 #include "../board/board.h"
 
 #define FIFO_DEPTH 64
@@ -236,4 +237,9 @@ void vop_reset(soc_t *s)
     v->con = 0; v->timing = 0; v->lcd_size = 0; v->fifo_wm = 0; v->int_en = 0; v->int_raw = 0; v->start = 0;
     v->count = 0; v->head = 0; v->busy_until = 0;
     (void)s;
+}
+
+void vop_state(st_t *st)
+{
+    ST_STRUCT(st, "vop", &g_vop, ST_KEEP(vop_t, soc));
 }

@@ -24,6 +24,7 @@
  */
 #include <string.h>
 #include "soc.h"
+#include "../state.h"
 
 #define FIFO 32
 
@@ -209,4 +210,9 @@ void i2s0_report(soc_t *s)
     if (i->read || i->lost)
         emu_log(s->emu, LOG_INFO, "I2S0: %llu words read (%llu non-zero, from the ADC stand-in), %llu lost to overruns",
                 (unsigned long long)i->read, (unsigned long long)i->read_live, (unsigned long long)i->lost);
+}
+
+void i2s0_state(st_t *st)
+{
+    ST_STRUCT(st, "i2s0", &g_i2s0, ST_KEEP(i2s0_t, soc));
 }

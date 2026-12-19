@@ -489,7 +489,8 @@ def check_m5b(munix):
             f.write("2.9s dump %s\n3s tap power\n4s dump %s\n5s press power\n7.5s release power\n9s vbus off\n"
                     % (c1, c2))
         rc2, log2 = run(img, "14s", extra=["--vbus", "--input", sc])
-        tc1, tc2 = (screentext.screen_text(p, munix) if os.path.exists(p) else "" for p in (c1, c2))
+        tc1, tc2 = ("\n".join(t for _, _, _, t in screentext.read_text(p, munix, (1, 2, 3))) if os.path.exists(p)
+                    else "" for p in (c1, c2))           # the charge screen's title is drawn large
     bad = []
     for want in ("B SHORT REL", "UP PRESS 120", "UP LONG", "UP LONG REL", "WHEEL +03 TOTAL +003 VOL 53",
                  "WHEEL -02 TOTAL +001 VOL 51", "POWER SHORT REL 100 MS", "INVALID 0", "DROP 0 GLITCH 0 ADC ERR 0"):
@@ -551,9 +552,12 @@ def check_m3b(munix):
     with tempfile.TemporaryDirectory() as d:
         sc = os.path.join(d, "in.txt")
         with open(sc, "w") as f:
-            f.write("5s tap a\n8s tap right\n11s tap right\n17s tap up\n20s tap function\n")
-        rc, log = run(os.path.join(munix, "build/m3b/M3B.IMG"), "23s",
+            q = [os.path.join(d, "p%d.png" % k) for k in (2, 3, 4)]
+            f.write("5s tap a\n8s tap right\n11s tap right\n17s tap up\n20s tap function\n21s dump %s\n"
+                    "21.5s tap function\n22.5s dump %s\n23s tap function\n24s dump %s\n" % tuple(q))
+        rc, log = run(os.path.join(munix, "build/m3b/M3B.IMG"), "24.5s",
                       extra=["--input", sc, "--wav", os.path.join(d, "o.wav")])
+        pages = [screentext.screen_text(p, munix) if os.path.exists(p) else "" for p in q]
         r48 = wav_runs(os.path.join(d, "o.wav"), 48) if os.path.exists(os.path.join(d, "o.wav")) else (0, [])
         r88 = wav_runs(os.path.join(d, "o-2.wav"), 80) if os.path.exists(os.path.join(d, "o-2.wav")) else (0, [])
     bad = []
@@ -568,8 +572,22 @@ def check_m3b(munix):
                                                                          r["breaks"]))
     if "HARDWARE" in log or "underrun" in log:
         bad.append("log: " + "; ".join(l for l in log.splitlines() if "HARDWARE" in l or "underrun" in l)[:200])
+    # page 2: every DMA reach cell answered OK (the model gives every master every RAM: says nothing about the device)
+    cells = re.findall(r"^(?:SYSRAM0|HIGHRAM0|HIGHRAM1|PMUSRAM) +((?:\S\S +){7}\S\S)$", pages[0], re.M)
+    if len(cells) != 8 or any(set(c.split()) != {"OK"} for c in cells):
+        bad.append("DMA reach: %d rows, %s" % (len(cells), [c for c in cells if set(c.split()) != {"OK"}]))
+    # page 3: interrupt routing as the model wires it (TRM table 2-1 lines; core B's view)
+    for want in ("NEW ON B: 6", "NEW ON B: 11", "NEW ON B: 12", "BASELINE     00180000"):
+        if want not in pages[1]:
+            bad.append("routing lacks '%s'" % want)
+    if pages[1].count("NEW ON B: NONE") != 2:
+        bad.append("routing: B->A channels should add nothing on core B")
+    for want in ("CORE B READY", "DMA REACH DONE (IDLE + LOAD)", "IRQ ROUTING DONE", "DAC SETUP OK"):
+        if want not in pages[2]:
+            bad.append("log lacks '%s'" % want)
     return not bad, "; ".join(bad) or ("tone unbroken from HIGHRAM1 (with core B's load), PMU-SRAM and SYSRAM0, 48 and "
-                                       "88.2 kHz; no warning or underrun")
+                                       "88.2 kHz; DMA reach all OK, routing lines 6 / 11 / 12 on core B; no warning or "
+                                       "underrun")
 
 
 def check_m7d(munix):
@@ -612,8 +630,19 @@ def m8_check(munix, name):
         card = os.path.join(d, "card")
         subprocess.run([sys.executable, "-I", os.path.join(munix, "tests/images/m8a/mkwav.py"), card, folder],
                        capture_output=True, check=True, timeout=300)
+        # each page taken at three moments: a dump can catch the page half redrawn; the fullest reading counts
+        q = {(k, j): os.path.join(d, "q%d_%d.png" % (k, j)) for k in (1, 2, 3) for j in range(3)}
+        sc = os.path.join(d, "in.txt")
+        with open(sc, "w") as f:
+            f.write("".join("%.2fs dump %s\n" % (117.6 + 0.4 * j, q[1, j]) for j in range(3)) + "118.8s tap function\n")
+            f.write("".join("%.2fs dump %s\n" % (118.9 + 0.15 * j, q[2, j]) for j in range(3)) + "119.3s tap function\n")
+            f.write("".join("%.2fs dump %s\n" % (119.4 + 0.2 * j, q[3, j]) for j in range(3)))
         rc, log = run(os.path.join(munix, "build/%s/%s.IMG" % (name, folder)), "120s",
-                      extra=["--sd-dir", card, "--wav", os.path.join(d, "o.wav")])
+                      extra=["--sd-dir", card, "--wav", os.path.join(d, "o.wav"), "--input", sc])
+        pages = []
+        for k in (1, 2, 3):
+            reads = [screentext.screen_text(q[k, j], munix) for j in range(3) if os.path.exists(q[k, j])]
+            pages.append(max(reads, key=lambda t: len(t.splitlines())) if reads else "")
         files = ["o.wav"] + ["o-%d.wav" % k for k in range(2, 7)]
         got = []
         for f, per in zip(files, (100, 48, 100, 96, 192, 100)):
@@ -632,8 +661,27 @@ def m8_check(munix, name):
             bad.append("%d Hz: %.3f s of %.1f Hz, %d breaks" % (rate, x["secs"], x["hz"], x["breaks"]))
     if "HARDWARE" in log or "underrun" in log:
         bad.append("log: " + "; ".join(l for l in log.splitlines() if "HARDWARE" in l or "underrun" in l)[:200])
+    # the screen: counters (page 1), the folder with each file's format or the reason it was refused (page 3)
+    if not re.search(r"UNDERRUNS (A )?0\+0( B 0)? STOPS 0 GAPS 0", pages[0]) or not re.search(r"\bERR 0\b", pages[0]) \
+            or "RECLOCKS 5" not in pages[0] or not re.search(r"ASP (ERR BITS )?00", pages[0]):
+        bad.append("page 1 counters: %s" % " | ".join(l for l in pages[0].splitlines()
+                                                         if re.search("UNDERRUN|ERR|RECLOCK|ASP", l)))
+    reasons = {"m8a": ("FLOAT: NOT YET", "NOT RIFF WAVE", "RATE"),
+               "m8b": ("FORMAT NOT SUPPORTED", "FORMAT NOT SUPPORTED", "RATE")}[name]
+    rows = [("01_GAPLESS_A.WAV", "441/16"), ("02_GAPLESS_B.WAV", "441/16"), ("03_GAPLESS_C.WAV", "441/16"),
+            ("04_48K24_EXT.WAV", "480/24"), ("05_88K32.WAV", "882/32"), ("06_96K24.WAV", "960/24"),
+            ("07_192K24.WAV", "1920/24"), ("08_44K16_MONO.WAV", "441/16 M"), ("09_FLOAT.WAV", reasons[0]),
+            ("10_BROKEN.WAV", reasons[1]), ("11_22K.WAV", reasons[2])]
+    for fname, what in rows:
+        if not re.search(r"%s +%s$" % (re.escape(fname), re.escape(what)), pages[2], re.M):
+            bad.append("page 3: %s not shown as '%s'" % (fname, what))
+    if name == "m8a":
+        for f2 in ("02_GAPLESS_B", "03_GAPLESS_C", "01_GAPLESS_A"):
+            if "NEXT %s.WAV NO GAP" % f2 not in pages[1]:
+                bad.append("log lacks 'NEXT %s.WAV NO GAP'" % f2)
     return not bad, "; ".join(bad) or ("60 s tone unbroken across 01-03, 48 / 88.2 / 96 / 192 kHz 10 s each at pitch, "
-                                       "bad files refused, 08 -> 01 gapless; no warning or underrun")
+                                       "08 -> 01 gapless; screen: every format, the 3 refusals with their reasons, "
+                                       "counters clean; no warning or underrun")
 
 
 CHECKS = [

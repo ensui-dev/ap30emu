@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "front.h"
+#include "../state.h"
 #include "../board/board.h"
 #include "../board/panel.h"
 #include "../util/png.h"
@@ -117,6 +118,18 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                         wall0 = SDL_GetTicksNS();
                         emu0 = e->now;
                         break;
+                    case A_SAVE_STATE: case A_LOAD_STATE: {
+                        char err[512];
+                        bool save = a == A_SAVE_STATE;
+                        int r = save ? state_save(e, s, o->disks, o->state_path, err, sizeof err)
+                                     : state_load(e, s, o->disks, o->state_path, err, sizeof err);
+                        if (r) emu_log(e, LOG_ERR, "%s", err);
+                        else emu_log(e, LOG_INFO, "state %s %s (emulated time %.3f s)", save ? "saved to" : "loaded from",
+                                     o->state_path, (double)e->now / PS_PER_S);
+                        wall0 = SDL_GetTicksNS();        /* pace on from the (loaded) moment */
+                        emu0 = e->now;
+                        break;
+                    }
                     case A_SCREENSHOT: {
                         char name[64];
                         SDL_snprintf(name, sizeof name, "ap30emu-%03u.png", shots++);

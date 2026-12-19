@@ -59,7 +59,7 @@ python3 -I tools/blinktrace.py FILE    # decode a MUNIX blink code from a GPIO t
 Default keys: arrows = D-pad, X = A, Z = B, Tab = Function (left pill), Space = Play (right pill), P or W = Power
 (wheel push), PageUp / PageDown or the mouse wheel = volume wheel; F5 USB power, F6 / F7 3.5 mm / 4.4 mm plug,
 F8 microSD; F1 help, F2 glass mask (rounded corners, radius 60 px), F3 outline lines (measured edge and the 62 px
-layout circle), F9 pause, F12 screenshot, Esc quit.
+layout circle), F9 pause, F12 screenshot, F11 / F10 save / load state, Esc quit.
 
 Bindings and start-up settings come from `ap30emu.toml` in the current directory, else
 `~/.config/ap30emu/config.toml` (Windows: `%APPDATA%\ap30emu\config.toml`), else `--config FILE`; `ap30emu --print-config > ap30emu.toml` writes the defaults
@@ -99,6 +99,14 @@ To play music with the official firmware: `--sd-dir ~/Music/some-album` (a FAT32
 folder tree, long names kept; nothing is copied into memory), then Files -> SD Card (confirm "Update Library?"
 with a long press of A), select a file, long-press A. `--export-sd FILE` / `--export-emmc FILE` write the card or
 the internal flash as the firmware left them, as sparse raw images.
+
+## Save states
+F11 saves the whole machine (both cores, memory, devices, the panel, the DAC, the cards and what the firmware wrote
+to them) to `ap30emu.state` (`--state FILE` for another file); F10 loads it. Headless: `--save-state T:FILE` saves
+at emulated time T, `--load-state FILE` starts from a state, and all times (`--until`, `--dump-*`, the input
+script) then count from it. A loaded run continues exactly as the run that saved it. A state belongs to one
+emulator build, one image and the same cards (`--sd`, `--sd-dir`, `--microsd`, `--emmc`); a mismatch is refused
+before anything changes. Boot once to a menu or into a track, save, and start there every time.
 
 ## Storage
 The internal flash (SD-NAND, 983 040 sectors) is built from the image unless `--emmc DUMP` gives a raw dump: IDB

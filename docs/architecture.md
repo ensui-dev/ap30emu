@@ -311,6 +311,15 @@ built layout; USB and the Bluetooth module protocol on UART1.
   lateness 434 (489-500). The rest is left for the MUNIX T10 timing image rather than fitted. M3 rebuilt at MUNIX
   HEAD carries a larger core-B executive, so its restart is not comparable to the device's; the device-tested M3
   (8d121ad, rebuilt byte for byte) gives echo 39.2 us (device 42.2), READY 14.0 (36.2), restart 171 (295).
+* 2026-12-19, save states (src/state.c, one `*_state()` per module). Structs are written whole; on load the host
+  pointers and event callbacks named in each keep list stay this process's. Events are identified by their place in
+  creation order (host events such as the input script are left out), and the heap array is restored in its saved
+  order so events due at the same moment fire in the same order. Saving and loading both restart the code caches
+  cold (decoded instructions, JIT blocks, hotness counts): warm caches end a step at another instruction boundary,
+  which kept time exact but let the two runs drift apart by an instruction. Checked bit for bit (picture, audio,
+  instruction counts after the load) on the official V1.7.8 and V1.8.3, MUNIX M6B / M7C / M8B and Aerogel 1.6; the
+  first M8B check found the mailbox missing from the state. A compatibility chunk (cards, their contents, devices,
+  events) is checked before a load changes anything.
 * 2026-11-30, DMAC1 hardware handshake for the SD / eMMC hosts (requested for MUNIX M6b;
   TRM ch. 8 CFGx / CTLx, ch. 10 FIFOTH / CTRL / STATUS). DMAC: a channel whose peripheral side uses hardware
   handshaking (HS_SEL_SRC / HS_SEL_DST = 0) asks the peripheral on SRC_PER / DEST_PER before each transaction and

@@ -22,6 +22,7 @@
  */
 #include <string.h>
 #include "soc.h"
+#include "../state.h"
 #include "../board/board.h"
 
 #define FIFO 32
@@ -350,4 +351,9 @@ void i2s_report(soc_t *s)
         emu_log(s->emu, LOG_INFO, "I2S1: %llu underrun(s), %llu silent sample slots; %llu cut off sound (audible gaps "
                 "on the device), the rest followed silence", (unsigned long long)i->underruns,
                 (unsigned long long)i->underrun_words, (unsigned long long)i->audible_underruns);
+}
+
+void i2s_state(st_t *st)
+{
+    ST_STRUCT(st, "i2s1", &g_i2s, ST_KEEP(i2s_t, soc), ST_KEEP(i2s_t, ev.fn), ST_KEEP(i2s_t, ev.arg));
 }

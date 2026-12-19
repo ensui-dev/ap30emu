@@ -19,6 +19,7 @@
  */
 #include <string.h>
 #include "soc.h"
+#include "../state.h"
 
 enum { IPD_BTF = 1, IPD_BRF = 2, IPD_MBTF = 4, IPD_MBRF = 8, IPD_START = 16, IPD_STOP = 32, IPD_NAK = 64 };
 
@@ -253,4 +254,17 @@ void i2c_attach(soc_t *s, unsigned n, i2c_slave_t *sl)
     (void)s;
     i2c_t *b = &g_i2c[n];
     if (b->nslaves < 4) b->slaves[b->nslaves++] = sl;
+}
+
+void i2c_state(st_t *st)
+{
+    for (int k = 0; k < 3; k++) {
+        i2c_t *b = &g_i2c[k];
+        int cur = -1;                            /* the addressed slave, by its index */
+        for (int j = 0; j < 4; j++) if (b->cur && b->cur == b->slaves[j]) cur = j;
+        ST_STRUCT(st, "i2c", b, ST_KEEP(i2c_t, soc), ST_KEEP(i2c_t, slaves), ST_KEEP(i2c_t, cur),
+                  ST_KEEP(i2c_t, ev.fn), ST_KEEP(i2c_t, ev.arg));
+        st_bytes(st, "i2c cur", &cur, sizeof cur);
+        if (st->load && !st->err) b->cur = cur >= 0 && cur < 4 ? b->slaves[cur] : 0;
+    }
 }

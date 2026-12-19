@@ -2,6 +2,7 @@
 /* Copyright (c) the ap30emu contributors */
 #include <string.h>
 #include "sdcard.h"
+#include "../state.h"
 
 enum { ST_IDLE, ST_READY, ST_IDENT, ST_STBY, ST_TRAN, ST_DATA, ST_RCV, ST_PRG, ST_DIS };
 #define R1_ILLEGAL_COMMAND  (1u << 22)
@@ -349,4 +350,9 @@ void sdcard_data_end(sdcard_t *c)
     c->data_dir = DATA_NONE;
     c->blk_pos = c->blk_len = 0;
     c->ext_len = 0;
+}
+
+void sdcard_state(st_t *st, sdcard_t *c)
+{
+    ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk));
 }

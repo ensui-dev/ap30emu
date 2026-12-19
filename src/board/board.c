@@ -40,6 +40,7 @@
 #include "rtc.h"
 #include "panel.h"
 #include "../soc/soc.h"
+#include "../state.h"
 
 #define POWERHOLD_BANK 2
 #define POWERHOLD_PIN  6
@@ -351,3 +352,15 @@ void board_set_vbus(board_t *b, bool on)
     *st = on ? (*st | 3u) : (*st & ~3u);
 }
 void board_set_gpio_trace(board_t *b, FILE *f) { b->gpio_trace = f; }
+
+/* ---- save states ---------------------------------------------------------------------------------------------- */
+void board_state(st_t *st, board_t *b)
+{
+    ST_STRUCT(st, "board", b, ST_KEEP(board_t, soc), ST_KEEP(board_t, gpio_trace), ST_KEEP(board_t, panel),
+              ST_KEEP(board_t, wheel_ev.fn), ST_KEEP(board_t, wheel_ev.arg), ST_KEEP(board_t, dac),
+              ST_KEEP(board_t, rtc), ST_KEEP(board_t, sink), ST_KEEP(board_t, sink_ctx));
+    ST_STRUCT(st, "dac", &b->dac, ST_KEEP(cs43198_t, soc), ST_KEEP(cs43198_t, slave), ST_KEEP(cs43198_t, hp_ev.fn),
+              ST_KEEP(cs43198_t, hp_ev.arg), ST_KEEP(cs43198_t, pdn_ev.fn), ST_KEEP(cs43198_t, pdn_ev.arg));
+    ST_STRUCT(st, "rtc", &b->rtc, ST_KEEP(rtc_t, soc), ST_KEEP(rtc_t, slave));
+    panel_state(st, b->panel);
+}

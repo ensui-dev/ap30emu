@@ -44,6 +44,8 @@ typedef struct event {
 } event_t;
 
 void event_init(event_t *ev, event_fn fn, void *arg);
+/* an event of the host (input script), not of the machine: left out of save states */
+void event_host(event_t *ev);
 void event_schedule(emu_t *e, event_t *ev, emu_time_t when);
 void event_cancel(emu_t *e, event_t *ev);
 static inline bool event_queued(const event_t *ev) { return ev->heap_index >= 0; }
