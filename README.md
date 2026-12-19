@@ -19,7 +19,7 @@ Status: **in development**, steps a-h of [docs/architecture.md](docs/architectur
   IMDCT36 / SYNTH / HIFIACC (FLAC, ALAC) accelerators, the SD/MMC hosts with the internal SD-NAND and a microSD card
   built from a host folder, I2C with the RTC and the CS43198 DAC, the ACODEC PLL, I2S1 out (to a WAV file or the
   window's sound) and I2S0 in, inputs, an SDL3 window.
-* MUNIX test images T0, M2, M3, M4, M4D, M4N, M6B, M7A, M7B and M7C pass their checks (`make check`), several
+* MUNIX test images T0, M2, M3, M3B, M4, M4D, M4N, M6B, M7A, M7B, M7C, M8A and M8B pass their checks (`make check`), several
   against values measured on a device (M4's frame times within 0.1 %, the panel's tear drift within 10 %, M7B's
   176.4 kHz running 0.68 % fast as on the device).
 * Official firmware, from your own copy: V1.8.3, V1.7.8, the factory 5.0.0 and the July 0.0.0 build boot to their

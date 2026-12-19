@@ -8,6 +8,7 @@ Images the emulator cannot run yet are reported as not supported. Images that ar
 skipped. MUNIX is GPL-2.0: this script only runs its images and reads its records as data.
 """
 import argparse
+import array
 import math
 import os
 import re
@@ -134,9 +135,13 @@ def check_m3(munix):
     device = {1: 0x02, 7: 0x44, 10: 0xFFF, 11: 0x000, 19: 0x01}    # MUNIX tests/results/2026-11-25-m3-ap30.toml
     diffs = ["value %d = %X (device %X)" % (k + 1, v[k], dv) for k, dv in device.items() if v[k] != dv]
     if diffs: problems.append("differs from the device: " + ", ".join(diffs))
-    return not problems, "; ".join(problems) or ("pass; READY %.1f us, echo %.1f / %.1f us, restart %.1f us "
-                                                 "(device 36.2 / 42.2 / 42.9 / 295.2)" %
-                                                 (v[15] / 24, v[17] / 24, v[18] / 24, v[21] / 24))
+    import hashlib
+    with open(os.path.join(munix, "build/m3/M3.IMG"), "rb") as f:
+        same = hashlib.sha256(f.read()).hexdigest().startswith("74a3a66d9cc4bee4")   # the device-tested image
+    note = "" if same else ", measured with image 74a3a66d: this build differs, times not comparable"
+    times = "pass; READY %.1f us, echo %.1f / %.1f us, restart %.1f us (device 36.2 / 42.2 / 42.9 / 295.2%s)" % (
+        v[15] / 24, v[17] / 24, v[18] / 24, v[21] / 24, note)
+    return not problems, "; ".join(problems) or times
 
 
 def check_m4(munix):
@@ -400,11 +405,103 @@ def check_m7c(munix):
                                        % (off, m.group(1)))
 
 
+def wav_runs(path, period):
+    """Runs of sound in a recorded WAV (left channel), split at silences longer than one tone period. Per run: start
+    and length in s, zero-crossing Hz, peak dBFS, and the samples that differ from the one a period earlier (0 for an
+    unbroken tone with a whole number of frames per period: any gap, repeat or glitch shows)."""
+    d = open(path, "rb").read()
+    rate = struct.unpack("<I", d[24:28])[0]
+    a = array.array("f", d[44:44 + ((len(d) - 44) // 8) * 8])
+    left = a[0::2]
+    runs, i, n = [], 0, len(left)
+    while i < n:
+        while i < n and abs(left[i]) <= 1e-6:
+            i += 1
+        if i >= n:
+            break
+        s, quiet = i, 0
+        while i < n and quiet <= period:
+            quiet = quiet + 1 if abs(left[i]) <= 1e-6 else 0
+            i += 1
+        e = i - quiet
+        seg = left[s:e]
+        zc = sum(1 for x, y in zip(seg, seg[1:]) if x < 0 <= y)
+        peak = max(abs(x) for x in seg[::3]) if seg else 0.0
+        brk = sum(1 for k in range(s + period, e - period) if abs(left[k] - left[k - period]) > 1e-6)
+        runs.append(dict(start=s / rate, secs=(e - s) / rate, hz=zc * rate / max(1, e - s),
+                         db=20 * math.log10(peak) if peak > 0 else -999.0, breaks=brk))
+    return rate, runs
+
+
+def check_m3b(munix):
+    """M3b: DMA reach, core-B interrupt routing, PCM ring placement (MUNIX docs/m3b.md, emulator pre-check). The M7
+    tone ring plays at 48 kHz from HIGHRAM1 (core B's memory load switched on mid-run, A), then PMU-SRAM and SYSRAM0
+    (Right), then 88.2 kHz (Up): each placement's tone unbroken (1000 Hz = 48 frames, 1102.5 Hz = 80 frames per period),
+    -49.1 dBFS; no hardware warning, no underrun (a reset would break the runs)."""
+    with tempfile.TemporaryDirectory() as d:
+        sc = os.path.join(d, "in.txt")
+        with open(sc, "w") as f:
+            f.write("5s tap a\n8s tap right\n11s tap right\n17s tap up\n20s tap function\n")
+        rc, log = run(os.path.join(munix, "build/m3b/M3B.IMG"), "23s",
+                      extra=["--input", sc, "--wav", os.path.join(d, "o.wav")])
+        r48 = wav_runs(os.path.join(d, "o.wav"), 48) if os.path.exists(os.path.join(d, "o.wav")) else (0, [])
+        r88 = wav_runs(os.path.join(d, "o-2.wav"), 80) if os.path.exists(os.path.join(d, "o-2.wav")) else (0, [])
+    bad = []
+    if r48[0] != 48000 or [round(r["secs"]) for r in r48[1]] != [7, 3, 6]:
+        bad.append("48 kHz runs %s (want HIGHRAM1 ~7 s, PMU-SRAM 3 s, SYSRAM0 6 s)" %
+                   [round(r["secs"], 2) for r in r48[1]])
+    if r88[0] != 88200 or len(r88[1]) != 1 or r88[1][0]["secs"] < 5.5:
+        bad.append("88.2 kHz runs %s" % [round(r["secs"], 2) for r in r88[1]])
+    for name, r, hz in [("48 k", x, 1000.0) for x in r48[1]] + [("88.2 k", x, 1102.5) for x in r88[1]]:
+        if r["breaks"] or abs(r["hz"] - hz) > 2 or abs(r["db"] + 49.1) > 0.5:
+            bad.append("%s run at %.2f s: %.1f Hz, %.1f dBFS, %d breaks" % (name, r["start"], r["hz"], r["db"],
+                                                                         r["breaks"]))
+    if "HARDWARE" in log or "underrun" in log:
+        bad.append("log: " + "; ".join(l for l in log.splitlines() if "HARDWARE" in l or "underrun" in l)[:200])
+    return not bad, "; ".join(bad) or ("tone unbroken from HIGHRAM1 (with core B's load), PMU-SRAM and SYSRAM0, 48 and "
+                                       "88.2 kHz; no warning or underrun")
+
+
+def m8_check(munix, name):
+    """M8a / M8b: WAV playback from the microSD (MUNIX docs/m8a.md, m8b.md, emulator pre-check), the mkwav.py test set.
+    One pass through the folder: the 441 Hz tone 60 s unbroken across files 01-03 (gapless, 100 frames per period),
+    04-07 10 s each at 48 / 88.2 / 96 / 192 kHz and their pitch, 09-11 refused (no output), 08 (44.1 k mono) joining
+    01 again with no gap; no hardware warning, no underrun."""
+    folder = name.upper()
+    with tempfile.TemporaryDirectory() as d:
+        card = os.path.join(d, "card")
+        subprocess.run([sys.executable, "-I", os.path.join(munix, "tests/images/m8a/mkwav.py"), card, folder],
+                       capture_output=True, check=True, timeout=300)
+        rc, log = run(os.path.join(munix, "build/%s/%s.IMG" % (name, folder)), "120s",
+                      extra=["--sd-dir", card, "--wav", os.path.join(d, "o.wav")])
+        files = ["o.wav"] + ["o-%d.wav" % k for k in range(2, 7)]
+        got = []
+        for f, per in zip(files, (100, 48, 100, 96, 192, 100)):
+            p = os.path.join(d, f)
+            got.append(wav_runs(p, per) if os.path.exists(p) else (0, []))
+    want = [(44100, 441.0, 60.0), (48000, 1000.0, 10.0), (88200, 882.0, 10.0), (96000, 1000.0, 10.0),
+            (192000, 1000.0, 10.0), (44100, 441.0, None)]
+    bad = []
+    for (rate, hz, secs), (r, runs) in zip(want, got):
+        if r != rate or len(runs) != 1:
+            bad.append("%d Hz: WAV %d Hz with %d runs" % (rate, r, len(runs)))
+            continue
+        x = runs[0]
+        if abs(x["hz"] - hz) > 1 or (secs and abs(x["secs"] - secs) > 0.05) or (not secs and x["secs"] < 15) or \
+                (rate == 44100 and x["breaks"]):
+            bad.append("%d Hz: %.3f s of %.1f Hz, %d breaks" % (rate, x["secs"], x["hz"], x["breaks"]))
+    if "HARDWARE" in log or "underrun" in log:
+        bad.append("log: " + "; ".join(l for l in log.splitlines() if "HARDWARE" in l or "underrun" in l)[:200])
+    return not bad, "; ".join(bad) or ("60 s tone unbroken across 01-03, 48 / 88.2 / 96 / 192 kHz 10 s each at pitch, "
+                                       "bad files refused, 08 -> 01 gapless; no warning or underrun")
+
+
 CHECKS = [
     ("t0", "build/t0/T0.IMG", check_t0),
     ("t0k", "build/t0/T0.IMG", check_t0_keys),
     ("m2", "build/m2/M2.IMG", check_m2),
     ("m3", "build/m3/M3.IMG", check_m3),
+    ("m3b", "build/m3b/M3B.IMG", check_m3b),
     ("m4", "build/m4/M4.IMG", check_m4),
     ("m4d", "build/m4d/M4D.IMG", check_m4d),
     ("m4n", "build/m4n/M4N.IMG", check_m4n),
@@ -412,6 +509,8 @@ CHECKS = [
     ("m7a", "build/m7a/M7A.IMG", check_m7a),
     ("m7b", "build/m7b/M7B.IMG", check_m7b),
     ("m7c", "build/m7c/M7C.IMG", check_m7c),
+    ("m8a", "build/m8a/M8A.IMG", lambda m: m8_check(m, "m8a")),
+    ("m8b", "build/m8b/M8B.IMG", lambda m: m8_check(m, "m8b")),
 ]
 
 

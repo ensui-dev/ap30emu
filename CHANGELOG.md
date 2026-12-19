@@ -7,6 +7,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* `make check` runs MUNIX M3B, M8A and M8B too: the test tone checked sample for sample across gapless file joins,
+  every sample rate, and the PCM ring in each memory placement.
+
 * CPU timing closer to the device: a read from an APB peripheral now costs 1 + 2 x (core clock / pclk) cycles, an
   exception return 10 cycles (was free) and a tail-chain 6 (was a full 12-cycle entry). MUNIX M2's IPC round trip
   went from 7.7 % to 5.5 % shorter than on the device, timer lateness from 19 % to 12 %.
