@@ -76,7 +76,7 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 10s  quit
 ```
 
-Model notes: wheel steps are one phase-A edge each (steps per detent are not known yet); the 3.5 mm plug sets
+Model notes: a wheel step is one detent (each phase changes once, as measured), 20 ms per detent like a quick flick; the 3.5 mm plug sets
 GPIO0_13 to 1 and the 4.4 mm plug changes no input (as measured on a device; how the AP30 detects it is open); the peripheral bit-band alias
 is modelled as wired, which is not yet tested on the device.
 

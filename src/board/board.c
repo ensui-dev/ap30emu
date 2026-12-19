@@ -14,7 +14,9 @@
  *  - Charger "full": GPIO2_3, input, high = full.
  *  - Volume wheel (ALPS encoder): phase A = GPIO2_0, B = GPIO2_9, external pull-ups.
  *    The firmware counts every A edge; after it, A == B means "volume up" (0x400).
- *    One emulated step = B set to the new A level, 0.5 ms later the A edge.
+ *    One emulated step (a detent) = B set to the new A level, half a detent later the A edge; 20 ms per
+ *    detent, a quick flick (about 3 turns/s at 15 detents per turn). Firmware may debounce A over a few ms
+ *    (Aerogel: 2 ms), so faster steps would be lost, as they would on the device.
  *  - Headphone detect: GPIO0_13 = 3.5 mm, 1 = plugged; GPIO2_8 stays 1 and the
  *    4.4 mm plug reaches neither it nor the CS43198's HP_DETECT pin [measured,
  *    MUNIX M5, M7a R3]: the 4.4 mm plug changes no input here. dac_hp_detect wires
@@ -74,6 +76,7 @@ struct board {
 };
 
 static void wheel_tick(emu_t *e, void *arg);
+#define WHEEL_HALF_DETENT (10 * PS_PER_MS)
 static void apply_inputs(board_t *b);
 
 static const uint16_t ladder_code[8] = { 0, 120, 241, 365, 488, 610, 733, 855 };
@@ -275,7 +278,7 @@ static void wheel_tick(emu_t *e, void *arg)
     }
     apply_inputs(b);
     if (b->wheel_pending)
-        event_schedule(e, &b->wheel_ev, b->wheel_ev.when + PS_PER_MS / 2);
+        event_schedule(e, &b->wheel_ev, b->wheel_ev.when + WHEEL_HALF_DETENT);
 }
 
 void board_wheel(board_t *b, int steps)

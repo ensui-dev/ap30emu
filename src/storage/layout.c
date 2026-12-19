@@ -7,6 +7,22 @@
 static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
 
+/* The FAT size and the cluster count depend on each other. Start from the FAT the most clusters would need (a 1-sector
+ * FAT) and stop once the FAT holds every cluster: a fixed number of iterations could end one entry short, as FAT size
+ * F+1 leaves room for F's clusters and the other way round (seen with a 1 GiB card: 260607 clusters, 260606 entries) */
+void fat32_geometry(uint64_t vsect, unsigned *spc, uint32_t *fatsz, uint32_t *clusters)
+{
+    const unsigned rsvd = 32, nfats = 2;
+    *spc = vsect <= 532480 ? 1 : vsect <= 16777216 ? 8 : vsect <= 33554432 ? 16 : vsect <= 67108864 ? 32 : 64;
+    uint32_t f = 1;
+    for (;;) {
+        uint32_t cl = (uint32_t)((vsect - rsvd - (uint64_t)nfats * f) / *spc);
+        uint32_t need = (uint32_t)((((uint64_t)cl + 2) * 4 + SECTOR - 1) / SECTOR);
+        if (need <= f) { *fatsz = f; *clusters = cl; return; }
+        f = need;
+    }
+}
+
 void fat32_make_volume(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off, const char *label)
 {
     uint8_t s[SECTOR];
@@ -23,15 +39,11 @@ void fat32_make_volume(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_
     s[510] = 0x55; s[511] = 0xAA;
     disk_synth_write(d, start, s, 1);
 
-    /* geometry: sectors per cluster by volume size, FAT size by iteration */
-    unsigned spc = vsect <= 532480 ? 1 : vsect <= 16777216 ? 8 : vsect <= 33554432 ? 16 : vsect <= 67108864 ? 32 : 64;
+    /* geometry: sectors per cluster by volume size, FAT size to fit every cluster */
     const unsigned rsvd = 32, nfats = 2;
-    uint32_t fatsz = 1;
-    for (int it = 0; it < 8; it++) {
-        uint32_t clusters = (vsect - rsvd - nfats * fatsz) / spc;
-        fatsz = ((clusters + 2) * 4 + SECTOR - 1) / SECTOR;
-    }
-    uint32_t clusters = (vsect - rsvd - nfats * fatsz) / spc;
+    unsigned spc;
+    uint32_t fatsz, clusters;
+    fat32_geometry(vsect, &spc, &fatsz, &clusters);
     uint64_t v = start + part_off;
 
     /* boot sector (and its backup at 6) */
@@ -334,14 +346,8 @@ int fat32_make_volume_from_dir(disk_t *d, uint64_t start, uint64_t nsect, uint64
     fatb_t f = { 0 };
     f.d = d;
     f.vol = start + part_off;
-    f.spc = vsect <= 532480 ? 1 : vsect <= 16777216 ? 8 : vsect <= 33554432 ? 16 : vsect <= 67108864 ? 32 : 64;
     f.rsvd = 32; f.nfats = 2;
-    f.fatsz = 1;
-    for (int it = 0; it < 8; it++) {
-        uint32_t clusters = (vsect - f.rsvd - f.nfats * f.fatsz) / f.spc;
-        f.fatsz = ((clusters + 2) * 4 + SECTOR - 1) / SECTOR;
-    }
-    f.clusters = (vsect - f.rsvd - f.nfats * f.fatsz) / f.spc;
+    fat32_geometry(vsect, &f.spc, &f.fatsz, &f.clusters);
     f.data = f.vol + f.rsvd + (uint64_t)f.nfats * f.fatsz;
     f.fat = calloc(f.clusters + 2, sizeof *f.fat);
     f.fat[0] = 0x0FFFFFF8; f.fat[1] = 0x0FFFFFFF; f.fat[2] = 0x0FFFFFFF;

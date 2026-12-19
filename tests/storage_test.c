@@ -226,6 +226,17 @@ int main(void)
     disk_free(t);
 
     unlink(backing); unlink(cow); rmdir(dir);
+    /* FAT32 geometry: the FAT has an entry for every cluster (+2), and the layout fits the volume, at many sizes */
+    {
+        unsigned bad = 0, n = 0;
+        for (uint64_t vs = 131072; vs <= 536870912ull; vs += vs / 97 + 4093, n++) {
+            unsigned spc; uint32_t fatsz, cl;
+            fat32_geometry(vs, &spc, &fatsz, &cl);
+            if ((uint64_t)fatsz * (SECTOR / 4) < (uint64_t)cl + 2 || 32 + 2ull * fatsz + (uint64_t)cl * spc > vs) bad++;
+        }
+        CHECK(n > 500 && bad == 0, "FAT32 geometry: FAT covers every cluster at 64 MiB .. 256 GiB");
+    }
+
     printf("all storage checks passed\n");
     return 0;
 }

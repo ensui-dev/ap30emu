@@ -9,6 +9,10 @@
 /* MBR with one FAT32 partition at `part_off` sectors, formatted, label `label` (<= 11 chars) */
 void fat32_make_volume(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off, const char *label);
 
+/* FAT32 geometry for a volume of vsect sectors (32 reserved sectors, 2 FATs): sectors per cluster, FAT size in
+ * sectors, data clusters. The FAT always holds an entry for every cluster (plus the two reserved ones). */
+void fat32_geometry(uint64_t vsect, unsigned *spc, uint32_t *fatsz, uint32_t *clusters);
+
 /* card size (sectors) for the files under `dir`: at least 1 GiB, powers of two */
 uint64_t fat32_size_for_dir(const char *dir);
 /* MBR + FAT32 holding a copy of the host directory tree (long names; file data read from the host files) */

@@ -145,6 +145,11 @@ static void advance(i2s_t *i, emu_time_t now)
                 i->in_underrun = false;
                 emu_log(i->soc->emu, LOG_DEBUG, "I2S1: underrun ends at %.6f s, %llu silent slots", (double)i->t_next / PS_PER_S,
                         (unsigned long long)i->run_words);
+                if (i->right && words_per_frame(i) == 2)
+                    emu_hwwarn(i->soc->emu, "i2s-underrun-mid-frame", "I2S1: an underrun ended mid-frame (an odd number "
+                               "of silent slots): the next word plays on the right channel, so the emulator swaps left and "
+                               "right from here on; whether the device keeps frame alignment is not known [?]. Filling the "
+                               "FIFO before XFER start, and keeping it from running dry, avoids it");
             }
             uint32_t w = i->fifo[i->head];
             i->head = (i->head + 1) % FIFO;

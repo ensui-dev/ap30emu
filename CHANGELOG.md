@@ -7,6 +7,14 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Volume wheel: one step is one detent, 20 ms apart (a quick flick), instead of an A edge every 1 ms. Firmware that
+  debounces the wheel (Aerogel: 2 ms) lost most scripted steps and quick mouse-wheel turns.
+* microSD from a host folder: the FAT always has an entry for every cluster. At some card sizes, the default 1 GiB
+  among them, it was one entry short, and `fsck.fat` refused an exported card (`--export-sd`).
+* New hardware warning `i2s-underrun-mid-frame`: an I2S1 underrun that ends after an odd number of silent slots
+  swaps left and right in the emulator. Whether the device keeps frame alignment is not known; firmware that fills
+  the FIFO before starting the output avoids the question (Aerogel 1.4 to 1.6 start it empty).
+
 ## [0.1.1] - 2026-12-17
 
 Fixes for third-party firmware: Aerogel now finds its files on the microSD card and plays music.
