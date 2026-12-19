@@ -125,6 +125,38 @@ int main(void)
     CHECK(buf[128] == 201u * 0x10000 && buf[511] == 203u * 0x10000 + 127 && (rd(0x44) & (1u << 14)), "CMD18 content, ACD");
     wr(0x44, 0xFFFF);
 
+    /* the AP30's internal chip: standard capacity, byte addressing (measured, MUNIX M6a) */
+    {
+        static sdcard_t sc;
+        sdcard_init(&sc, "int", d);
+        sdcard_set_ap30_internal(&sc);
+        s->card[1] = &sc;
+        wr(0x18, 0);                             /* 1-bit */
+        CHECK(cmd(0, 0, INIT) & 4, "SDSC: CMD0");
+        cmd(8, 0x1AA, RESP);
+        uint32_t o = 0;
+        for (int i = 0; i < 10 && !(o >> 31); i++) { cmd(55, 0, RESP); cmd(41, 0x00FF8000, RESP); o = rd(0x30); }
+        CHECK(o == 0x80FF8000u, "SDSC: ACMD41 without HCS gets ready, OCR 0x80FF8000 (CCS 0)");
+        cmd(2, 0, RESP | LONG);
+        CHECK((rd(0x3C) >> 24) == 0xC8, "SDSC: CID MID 0xC8");
+        cmd(3, 0, RESP);
+        uint32_t ra = rd(0x30) >> 16;
+        cmd(9, ra << 16, RESP | LONG);
+        uint32_t cs = ((rd(0x38) & 0x3FF) << 2) | (rd(0x34) >> 30), rbl = (rd(0x38) >> 16) & 15;
+        uint32_t mult = (rd(0x34) >> 15) & 7;
+        CHECK((rd(0x3C) >> 30) == 0 && (uint64_t)(cs + 1) << (mult + 2 + rbl) == 8192ull * 512,
+              "SDSC: CSD 1.0, capacity from C_SIZE / C_SIZE_MULT / READ_BL_LEN");
+        cmd(7, ra << 16, RESP);
+        cmd(16, 512, RESP);
+        wr(0x1C, 512); wr(0x20, 512);
+        cmd(17, 100u * 512, RESP | DATA);
+        CHECK(read_words(buf, 128) == 0 && buf[0] == 100u * 0x10000 && buf[127] == 100u * 0x10000 + 127,
+              "SDSC: CMD17 with a byte address reads that sector");
+        wr(0x44, 0xFFFF);
+        s->card[1] = &card;                      /* back to the SDHC card (still selected, 4-bit) */
+        wr(0x18, 1);
+    }
+
     /* write sector 5 with the FIFO filled before the command (as the stock driver does) */
     wr(0x20, 512);
     for (unsigned i = 0; i < 32; i++) wr(0x200, 0xA5000000u + i);

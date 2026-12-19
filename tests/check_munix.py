@@ -21,7 +21,9 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 EMU = os.path.join(HERE, "..", "build", "ap30emu")
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+sys.path.insert(0, HERE)
 import blinktrace  # noqa: E402
+import screentext  # noqa: E402
 
 
 def run(image, until, trace=None, extra=()):
@@ -433,6 +435,114 @@ def wav_runs(path, period):
     return rate, runs
 
 
+def check_m5(munix):
+    """M5: live input and power monitor (MUNIX docs/m5.md, emulator pre-check), read off the screen's log. All eight
+    keys named with their ladder codes; the wheel: 3 detents one way = 6 x4 counts with 3 edges per phase, B first,
+    2 back = 4 counts, A first (2 counts per detent as measured); a Power tap; USB power on; hold B 3 s with USB in:
+    power-off requested, still on 1 s later. A second run without USB: hold B powers the player off (POWERHOLD low).
+    No ADC timeout, no invalid wheel sample, no hardware warning."""
+    img = os.path.join(munix, "build/m5/M5.IMG")
+    with tempfile.TemporaryDirectory() as d:
+        sc, png = os.path.join(d, "in.txt"), os.path.join(d, "s.png")
+        with open(sc, "w") as f:
+            f.write("3s tap right\n3.5s tap up\n4s tap left\n4.5s tap down\n5s tap function\n5.5s tap play\n"
+                    "6s tap b\n6.5s tap a\n7s wheel +3\n8s wheel -2\n9s tap power\n10s vbus on\n12s press b\n"
+                    "15.5s release b\n16.9s dump %s\n" % png)
+        rc, log = run(img, "17s", extra=["--input", sc])
+        text = screentext.screen_text(png, munix) if os.path.exists(png) else ""
+        with open(sc, "w") as f:
+            f.write("3s press b\n6.5s release b\n")
+        rc2, log2 = run(img, "10s", extra=["--input", sc])
+    bad = []
+    keys = [("RIGHT", 0), ("UP", 120), ("LEFT", 241), ("DOWN", 365), ("SELECT", 488), ("START", 610), ("B", 733),
+            ("A", 855)]
+    for name, code in keys:
+        if not re.search(r"\d{4}\.\d %s T\d+ B0 %03d-%03d H" % (name, code, code), text):
+            bad.append("no clean press of %s (%d)" % (name, code))
+    for want in ("WHL -006 A003 B003 1ST B", "WHL +004 A002 B002 1ST A", "INVALID 0", "ADC TO 0 FLAG 0",
+                 "PWR 0, HIGH FOR 100 MS", "USB 0>3", "POWER OFF, USB 1", "STILL ON 1S LATER, USB 1"):
+        if want not in text:
+            bad.append("screen lacks '%s'" % want)
+    if "HARDWARE" in log or "HARDWARE" in log2:
+        bad.append("hardware warning")
+    if rc2 != 6 or "POWERHOLD driven low" not in log2:
+        bad.append("without USB, hold B did not power off (exit %d)" % rc2)
+    return not bad, "; ".join(bad) or ("8 keys at their ladder codes, wheel 2 counts per detent both ways, Power, USB, "
+                                       "power-off held by USB, powers off without it; no warning")
+
+
+def check_m5b(munix):
+    """M5b: input service, power-off and charge screen (MUNIX docs/m5b.md, emulator pre-check), read off the screen.
+    Without USB: short presses, Up held into LONG and REPEATs, wheel +3 / -2 moving the volume, a Power tap, then
+    Power held: POWERHOLD low. With USB from boot: the charge screen; a wheel tap opens the monitor, a 2.5 s hold
+    returns to the charge screen, unplugging powers off about 2 s later. No dropped event, glitch or hardware warning."""
+    img = os.path.join(munix, "build/m5b/M5B.IMG")
+    with tempfile.TemporaryDirectory() as d:
+        sc = os.path.join(d, "in.txt")
+        p1, c1, c2 = (os.path.join(d, n) for n in ("s1.png", "c1.png", "c2.png"))
+        with open(sc, "w") as f:
+            f.write("3s tap right\n3.5s tap a\n4s tap b\n4.5s press up\n6s release up\n7s wheel +3\n8s wheel -2\n"
+                    "9s tap power\n11.9s dump %s\n12s press power\n15.5s release power\n" % p1)
+        rc1, log1 = run(img, "17s", extra=["--input", sc])
+        t1 = screentext.screen_text(p1, munix) if os.path.exists(p1) else ""
+        with open(sc, "w") as f:
+            f.write("2.9s dump %s\n3s tap power\n4s dump %s\n5s press power\n7.5s release power\n9s vbus off\n"
+                    % (c1, c2))
+        rc2, log2 = run(img, "14s", extra=["--vbus", "--input", sc])
+        tc1, tc2 = (screentext.screen_text(p, munix) if os.path.exists(p) else "" for p in (c1, c2))
+    bad = []
+    for want in ("B SHORT REL", "UP PRESS 120", "UP LONG", "UP LONG REL", "WHEEL +03 TOTAL +003 VOL 53",
+                 "WHEEL -02 TOTAL +001 VOL 51", "POWER SHORT REL 100 MS", "INVALID 0", "DROP 0 GLITCH 0 ADC ERR 0"):
+        if want not in t1:
+            bad.append("monitor lacks '%s'" % want)
+    if t1.count("UP REPEAT") < 5:
+        bad.append("%d Up repeats" % t1.count("UP REPEAT"))
+    if rc1 != 6 or "POWERHOLD driven low" not in log1:
+        bad.append("Power hold did not power off (exit %d)" % rc1)
+    if "CHARGING" not in tc1 or "M5B INPUT" not in tc2 or "USB 3" not in tc2:
+        bad.append("charge screen / monitor with USB not as expected")
+    m = re.search(r"\[\s*([\d.]+)\] info  board: POWERHOLD driven low", log2)
+    if rc2 != 6 or not m or not 10.5 <= float(m.group(1)) <= 12.5:
+        bad.append("unplugging did not power off about 2 s later (exit %d, %s)" % (rc2, m.group(1) if m else "-"))
+    if "HARDWARE" in log1 or "HARDWARE" in log2:
+        bad.append("hardware warning")
+    return not bad, "; ".join(bad) or ("short / long / repeat, wheel volume, Power tap; Power hold powers off; charge "
+                                       "screen, monitor and back with USB, off %.1f s after unplugging; no warning" %
+                                       (float(m.group(1)) - 9))
+
+
+def check_m6a(munix):
+    """M6a: storage, read-only (MUNIX docs/m6a.md, emulator pre-check), read off the screen: both cards identified, all
+    steps done, nothing refused; the internal chip as measured on the device (SD 2.0 standard capacity, OCR 0x80FF8000,
+    byte addressing); the CRC32s of FW1's first MiB and of FW2 equal the host's for the image (the whole read path
+    bit-exact); nothing written, no hardware warning."""
+    img = os.path.join(munix, "build/m6a/M6A.IMG")
+    with tempfile.TemporaryDirectory() as d:
+        sc = os.path.join(d, "in.txt")
+        pages = {1: os.path.join(d, "p1.png"), 2: os.path.join(d, "p2.png"), 7: os.path.join(d, "p7.png")}
+        with open(sc, "w") as f:
+            f.write("39.8s dump %s\n40s tap right\n40.8s dump %s\n" % (pages[1], pages[2]))
+            f.write("".join("%ds tap right\n" % t for t in (41, 42, 43, 44, 45)) + "45.8s dump %s\n" % pages[7])
+        rc, log = run(img, "46s", extra=["--microsd", "--input", sc])
+        text = {k: screentext.screen_text(v, munix) if os.path.exists(v) else "" for k, v in pages.items()}
+    with open(img, "rb") as f:
+        data = f.read()
+    fw1 = "%08X" % zlib.crc32(data[:1 << 20])
+    n = 0xE000 * 512
+    fw2 = "%08X" % zlib.crc32(data[:n] + bytes(max(0, n - len(data))))
+    bad = []
+    for page, want in ((1, "DONE REFUSED 0"), (1, "INT IDENT OK SD 480 MIB"), (1, "SD IDENT OK"),
+                       (1, "DONE: BOTH CARDS IDLE"), (2, "OCR 80FF8000"), (2, "BYTE ADDR"), (2, "SECTORS 983040"),
+                       (7, "FW1 0x2000 +0x800:   " + fw1), (7, "FW2 0x11000 +0xE000: " + fw2)):
+        if want not in text[page]:
+            bad.append("page %d lacks '%s'" % (page, want))
+    if "HARDWARE" in log or re.search(r"sectors read, [1-9]\d* written", log):
+        bad.append("hardware warning or a write")
+    return not bad, "; ".join(bad) or ("both cards identified, nothing refused; internal chip SDSC byte-addressed as "
+                                       "on the device; FW1 %s and FW2 %s CRCs equal the host's; nothing written" %
+                                       (fw1, fw2))
+
+
 def check_m3b(munix):
     """M3b: DMA reach, core-B interrupt routing, PCM ring placement (MUNIX docs/m3b.md, emulator pre-check). The M7
     tone ring plays at 48 kHz from HIGHRAM1 (core B's memory load switched on mid-run, A), then PMU-SRAM and SYSRAM0
@@ -460,6 +570,36 @@ def check_m3b(munix):
         bad.append("log: " + "; ".join(l for l in log.splitlines() if "HARDWARE" in l or "underrun" in l)[:200])
     return not bad, "; ".join(bad) or ("tone unbroken from HIGHRAM1 (with core B's load), PMU-SRAM and SYSRAM0, 48 and "
                                        "88.2 kHz; no warning or underrun")
+
+
+def check_m7d(munix):
+    """M7d: microphone probe (MUNIX docs/m7d.md, emulator pre-check), read off the screen. Page 1 after B: the tone
+    plays muted with no underrun or DAC error; page 4 after A through all six input settings: LICFG4 found at its
+    reset value 0x33 (mic amps and input muxes off, as measured on the device), each setting measured, no overrun,
+    the ADC at about 48 kHz. No hardware warning. (The ADC data is the emulator's stand-in, not a microphone.)"""
+    img = os.path.join(munix, "build/m7d/M7D.IMG")
+    with tempfile.TemporaryDirectory() as d:
+        sc, p1, p4 = os.path.join(d, "in.txt"), os.path.join(d, "p1.png"), os.path.join(d, "p4.png")
+        with open(sc, "w") as f:
+            f.write("3s tap b\n3.9s dump %s\n4s tap right\n4.5s tap right\n5s tap right\n" % p1)
+            f.write("".join("%ds tap a\n" % t for t in (6, 8, 10, 12, 14, 16)) + "19.9s dump %s\n" % p4)
+        rc, log = run(img, "20s", extra=["--input", sc])
+        t1, t4 = (screentext.screen_text(p, munix) if os.path.exists(p) else "" for p in (p1, p4))
+    bad = []
+    for want in ("UNDERRUNS 0 RING STOPS 0", "DAC ASP ERR BITS 00", "MUTED"):
+        if want not in t1:
+            bad.append("page 1 lacks '%s'" % want)
+    for want in ("L4 WAS 33", "OVR 0", "1 MIC DIF +20", "2 MIC DIF +30", "3 MIC SE +20", "4 MIC SE +20 3V3",
+                 "5 LINE 1", "6 LINE 2"):
+        if want not in t4:
+            bad.append("page 4 lacks '%s'" % want)
+    m = re.search(r"ADC RATE \(ROUGH\) (\d+)", t4)
+    if not m or abs(int(m.group(1)) - 48000) > 100:
+        bad.append("ADC rate %s" % (m.group(1) if m else "missing"))
+    if "HARDWARE" in log:
+        bad.append("hardware warning")
+    return not bad, "; ".join(bad) or ("muted tone, no underrun; LICFG4 0x33 at reset as on the device, six settings "
+                                       "probed, no overrun, ADC %s Hz; no warning" % m.group(1))
 
 
 def m8_check(munix, name):
@@ -505,10 +645,14 @@ CHECKS = [
     ("m4", "build/m4/M4.IMG", check_m4),
     ("m4d", "build/m4d/M4D.IMG", check_m4d),
     ("m4n", "build/m4n/M4N.IMG", check_m4n),
+    ("m5", "build/m5/M5.IMG", check_m5),
+    ("m5b", "build/m5b/M5B.IMG", check_m5b),
+    ("m6a", "build/m6a/M6A.IMG", check_m6a),
     ("m6b", "build/m6b/M6B.IMG", check_m6b),
     ("m7a", "build/m7a/M7A.IMG", check_m7a),
     ("m7b", "build/m7b/M7B.IMG", check_m7b),
     ("m7c", "build/m7c/M7C.IMG", check_m7c),
+    ("m7d", "build/m7d/M7D.IMG", check_m7d),
     ("m8a", "build/m8a/M8A.IMG", lambda m: m8_check(m, "m8a")),
     ("m8b", "build/m8b/M8B.IMG", lambda m: m8_check(m, "m8b")),
 ]

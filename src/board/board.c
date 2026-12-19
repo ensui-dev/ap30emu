@@ -14,8 +14,8 @@
  *  - Charger "full": GPIO2_3, input, high = full.
  *  - Volume wheel (ALPS encoder): phase A = GPIO2_0, B = GPIO2_9, external pull-ups.
  *    The firmware counts every A edge; after it, A == B means "volume up" (0x400).
- *    One emulated step (a detent) = B set to the new A level, half a detent later the A edge; 20 ms per
- *    detent, a quick flick (about 3 turns/s at 15 detents per turn). Firmware may debounce A over a few ms
+ *    One emulated step = one detent: each phase changes once, half a detent apart (up: B then A; down: A then
+ *    B; detents rest at A == B); 20 ms per detent, a quick flick (about 3 turns/s at 15 detents per turn). Firmware may debounce A over a few ms
  *    (Aerogel: 2 ms), so faster steps would be lost, as they would on the device.
  *  - Headphone detect: GPIO0_13 = 3.5 mm, 1 = plugged; GPIO2_8 stays 1 and the
  *    4.4 mm plug reaches neither it nor the CS43198's HP_DETECT pin [measured,
@@ -64,7 +64,8 @@ struct board {
     bool vbus;
     bool wheel_a, wheel_b;
     int wheel_pending;                           /* queued steps, sign = direction */
-    bool wheel_phase;                            /* false: next is the B change, true: the A edge */
+    bool wheel_phase;                            /* true: a detent is half turned (one phase changed) */
+    bool wheel_up;                               /* the direction of the detent in progress */
     event_t wheel_ev;
     bool hp[2], sd;
     int dac_hp;                                  /* jack wired to the CS43198's HP_DETECT pin, -1 = none */
@@ -262,22 +263,24 @@ static void apply_inputs(board_t *b)
     b->soc->card_present[0] = present;
 }
 
+/* Quadrature with a detent wherever A == B: turning up changes B, then A; turning down retraces, A then B. So after
+ * every A edge, A == B means up (the stock decoding: 0x400) and A != B down; each detent changes each phase once
+ * (2 counts of a x4 decoder, as measured: MUNIX M5). A detent once started is completed. */
 static void wheel_tick(emu_t *e, void *arg)
 {
     board_t *b = arg;
-    if (!b->wheel_pending) return;
-    bool up = b->wheel_pending > 0;
-    bool new_a = !b->wheel_a;
     if (!b->wheel_phase) {
-        b->wheel_b = up ? new_a : !new_a;       /* B first: A == B after the edge means up */
+        if (!b->wheel_pending) return;
+        b->wheel_up = b->wheel_pending > 0;
+        b->wheel_pending += b->wheel_up ? -1 : 1;
+        if (b->wheel_up) b->wheel_b = !b->wheel_b; else b->wheel_a = !b->wheel_a;
         b->wheel_phase = true;
     } else {
-        b->wheel_a = new_a;
+        if (b->wheel_up) b->wheel_a = !b->wheel_a; else b->wheel_b = !b->wheel_b;
         b->wheel_phase = false;
-        b->wheel_pending += up ? -1 : 1;
     }
     apply_inputs(b);
-    if (b->wheel_pending)
+    if (b->wheel_pending || b->wheel_phase)
         event_schedule(e, &b->wheel_ev, b->wheel_ev.when + WHEEL_HALF_DETENT);
 }
 

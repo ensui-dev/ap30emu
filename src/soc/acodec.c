@@ -108,6 +108,8 @@ void acodec_reset(soc_t *s)
         { 0x040, 0x03 }, { 0x088, 0x07 }, { 0x0C0, 0xD8 }, { 0x0C4, 0xC0 }, { 0x0EC, 0xFF }, { 0x0F0, 0xFF },
         { 0x108, 0x07 }, { 0x140, 0xB0 }, { 0x144, 0x10 }, { 0x188, 0x66 }, { 0x1CC, 0x0F }, { 0x24C, 0x17 },
         { 0x268, 0x17 },
+        { 0x190, 0x33 },                         /* LICFG4: mic amps and input muxes off. The TRM prints LICFG3's
+                                                  * reset value here; 0x33 measured on an AP30 (MUNIX M7d R1) */
     };
     for (unsigned k = 0; k < sizeof rst / sizeof rst[0]; k++) a->reg[rst[k].off / 4] = rst[k].v;
     a->running = false;

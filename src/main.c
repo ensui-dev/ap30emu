@@ -308,6 +308,7 @@ bad:
                                 (unsigned long long)(disk_overlay_bytes(disks[k]) >> 10), cowpath[k]);
         }
         sdcard_init(&cards[k], k ? "internal" : "microsd", disks[k]);
+        if (k) sdcard_set_ap30_internal(&cards[k]);
         /* pause between the blocks of a multi-block read: fitted to MUNIX M6b R1's DMA rates (2 MiB as 16 x 256
          * sectors, 4-bit 48 MHz HS: internal 19.8 MB/s, the one measured microSD 18.9 MB/s) [measured fit] */
         cards[k].block_gap_ps = k ? 3000 * 1000ull : 4100 * 1000ull;   /* ps */

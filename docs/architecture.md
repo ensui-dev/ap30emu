@@ -407,7 +407,8 @@ built layout; USB and the Bluetooth module protocol on UART1.
   46 / 115 ticks (33 / 121). Core-B start-up cost is not calibrated yet.
 * 2026-11-25, step g: storage. SD/MMC hosts (DesignWare MSHC layout from TRM ch. 10: registers, RINTSTS bits,
   STATUS fields, 32-word FIFO, PIO with watermarks, card clock from CRU_CLKSEL7 and CLKDIV, the clock stops on a
-  full/empty FIFO), an SD 2.0 SDHC card model (simplified physical layer spec), a three-layer disk (overlay /
+  full/empty FIFO), an SD 2.0 card model (simplified physical layer spec; SDHC for the microSD, the internal chip as
+  measured by MUNIX M6a: standard capacity, byte addressing, CSD 1.0), a three-layer disk (overlay /
   synthesized / read-only file extents) with saved overlays, an MBR + FAT32 formatter, and the AP30 flash layout
   from AP30 storage.md. The IDB check the stock firmware makes (sector 0 word 0xFCDC8C3B, sector 1 "NANO" at +0x0a,
   system zone MiB at +0x02, loader version at +0x16) is documented in hidizs-ap30-docs (formats/idb_and_flash_layout.md).

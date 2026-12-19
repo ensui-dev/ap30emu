@@ -17,7 +17,27 @@ void sdcard_init(sdcard_t *c, const char *name, disk_t *d)
     snprintf(c->name, sizeof c->name, "%s", name);
     c->rca_seed = 0x9E3779B9u;
     for (const char *p = name; *p; p++) c->rca_seed = c->rca_seed * 31 + (uint8_t)*p;
+    static const uint8_t cid0[16] = { 0x00, 'E', 'M', 'A', 'P', '3', '0', 'E', 0x10, 0x12, 0x34, 0x56, 0x78, 0x01, 0x9A, 0 };
+    static const uint8_t scr0[8] = { 0x02, 0x35, 0x80, 0, 0, 0, 0, 0 };   /* SD 2.0, bus widths 1 and 4 */
+    memcpy(c->cid_reg, cid0, 16);
+    memcpy(c->scr_reg, scr0, 8);
     sdcard_power_cycle(c);
+}
+
+/* MUNIX M6a on an AP30 (munix tests/results/2026-11-30-m6a-ap30.toml; AP30 storage.md § Internal storage): OCR
+ * 0x80FF8000 (CCS 0), CSD 007F0032 535A80EF EEBBFF9F 168000BF (structure 1.0, READ_BL_LEN 10, C_SIZE 959,
+ * C_SIZE_MULT 7: 983 040 sectors), CID MID 0xC8 OID 0x55AA PNM "APPSD" PRV 0xC8 MDT 0xA55 (the unit's serial number
+ * is not copied: PSN 0 here), SCR 02A50000 00000000. */
+void sdcard_set_ap30_internal(sdcard_t *c)
+{
+    static const uint8_t cid1[16] = { 0xC8, 0x55, 0xAA, 'A', 'P', 'P', 'S', 'D', 0xC8, 0, 0, 0, 0, 0xAA, 0x55, 0 };
+    static const uint8_t csd1[16] = { 0x00, 0x7F, 0x00, 0x32, 0x53, 0x5A, 0x80, 0xEF,
+                                      0xEE, 0xBB, 0xFF, 0x9F, 0x16, 0x80, 0x00, 0 };
+    static const uint8_t scr1[8] = { 0x02, 0xA5, 0, 0, 0, 0, 0, 0 };
+    c->sdsc = true;
+    memcpy(c->cid_reg, cid1, 16);
+    memcpy(c->csd_v1, csd1, 16);
+    memcpy(c->scr_reg, scr1, 8);
 }
 
 void sdcard_power_cycle(sdcard_t *c)
@@ -70,14 +90,21 @@ static void set_bits(uint8_t reg[16], unsigned hi, unsigned lo, uint32_t v)
 
 static void cid(sdcard_t *c, uint32_t resp[4])
 {
-    uint8_t r[16] = { 0x00, 'E', 'M', 'A', 'P', '3', '0', 'E', 0x10, 0x12, 0x34, 0x56, 0x78, 0x01, 0x9A, 0 };
-    (void)c;
+    uint8_t r[16];
+    memcpy(r, c->cid_reg, 16);
     long_resp(r, resp);
 }
 
 static void csd(sdcard_t *c, uint32_t resp[4])
 {
     uint8_t r[16] = { 0 };
+    if (c->sdsc) {                               /* CSD 1.0: capacity = (C_SIZE + 1) x 2^(C_SIZE_MULT + 2) x 2^READ_BL_LEN */
+        memcpy(r, c->csd_v1, 16);
+        set_bits(r, 73, 62, (uint32_t)(disk_sectors(c->disk) / 1024) - 1);   /* READ_BL_LEN 10, C_SIZE_MULT 7 */
+        set_bits(r, 103, 96, c->hs ? 0x5A : 0x32);
+        long_resp(r, resp);
+        return;
+    }
     uint32_t c_size = (uint32_t)(disk_sectors(c->disk) / 1024) - 1;
     set_bits(r, 127, 126, 1);                    /* CSD version 2.0 */
     set_bits(r, 119, 112, 0x0E);                 /* TAAC 1 ms */
@@ -148,19 +175,18 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
             if (c->state != ST_IDLE && c->state != ST_READY) break;
             if ((arg & 0x00FF8000) == 0 && arg != 0) { c->inactive = true; return RESP_NONE; }
             if (arg == 0) { resp[0] = 0x00FF8000; return RESP_SHORT; }   /* inquiry */
-            if (++c->acmd41_polls < 3 || !(arg & (1u << 30))) {           /* SDHC needs HCS; else stays busy */
+            if (++c->acmd41_polls < 3 || (!c->sdsc && !(arg & (1u << 30)))) {   /* SDHC needs HCS; else stays busy */
                 resp[0] = 0x00FF8000;
                 return RESP_SHORT;
             }
-            c->ccs = true;
+            c->ccs = !c->sdsc;                   /* a standard-capacity card answers CCS 0 whatever the host offers */
             c->state = ST_READY;
-            resp[0] = 0x80000000u | 0x40000000u | 0x00FF8000u;
+            resp[0] = 0x80000000u | (c->ccs ? 0x40000000u : 0) | 0x00FF8000u;
             return RESP_SHORT;
         case 51: {                               /* SEND_SCR */
             if (c->state != ST_TRAN) break;
             c->app_cmd = true; resp[0] = r1(c); c->app_cmd = false;
-            uint8_t scr[8] = { 0x02, 0x35, 0x80, 0, 0, 0, 0, 0 };   /* SD 2.0, bus widths 1 and 4 */
-            start_ext(c, scr, 8);
+            start_ext(c, c->scr_reg, 8);
             *data_dir = DATA_READ;
             return RESP_SHORT;
         }

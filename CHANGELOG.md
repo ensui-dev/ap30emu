@@ -7,6 +7,17 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Volume wheel: a detent now moves the phases in the order a real encoder does in each direction (up B then A, down
+  A then B). Turning back used to give half a detent first; x4 decoders (MUNIX M5) counted one step short.
+* ACODEC LICFG4 resets to 0x33 (mic amplifiers and input muxes off), as measured on the device; the TRM prints
+  LICFG3's value there.
+* `make check` runs MUNIX M5, M5B, M6A and M7D too, reading their results off the screen (`tests/screentext.py`
+  matches MUNIX's console font exactly).
+
+* The internal flash answers as the device's chip does (MUNIX M6a): an SD 2.0 standard-capacity card with byte
+  addressing, CSD structure 1.0, its manufacturer, product name and SCR. It was modelled as an SDHC card with block
+  addressing, which hid bugs in firmware that handles only block addressing.
+
 * `make check` runs MUNIX M3B, M8A and M8B too: the test tone checked sample for sample across gapless file joins,
   every sample rate, and the PCM ring in each memory placement.
 

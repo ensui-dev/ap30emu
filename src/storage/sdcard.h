@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) the ap30emu contributors */
 /*
- * SD memory card, physical layer spec 2.0 (simplified spec, public): SDHC,
- * block-addressed, 1/4-bit, default and high speed. Models what a host sees on
- * CMD/DAT: responses, the card state machine, data blocks. Used for the AP30's
- * internal SD-NAND and for the microSD card.
+ * SD memory card, physical layer spec 2.0 (simplified spec, public): 1/4-bit, default and high speed. Models what a
+ * host sees on CMD/DAT: responses, the card state machine, data blocks. The microSD card is SDHC (block addressing);
+ * the AP30's internal SD-NAND is a standard-capacity card (byte addressing) with the registers measured on a device
+ * (sdcard_set_ap30_internal).
  */
 #ifndef AP30EMU_SDCARD_H
 #define AP30EMU_SDCARD_H
@@ -19,6 +19,8 @@ typedef struct sdcard {
     char name[16];
     unsigned state;                              /* SD current_state: 0 idle .. 8 dis */
     bool app_cmd, ccs, hs, width4, selected, inactive;
+    bool sdsc;                                   /* standard capacity: CSD 1.0, CCS 0, byte addressing */
+    uint8_t cid_reg[16], csd_v1[16], scr_reg[8];
     uint16_t rca;
     uint32_t rca_seed;                           /* each CMD3 publishes a new RCA (SD spec 4.2.2) */
     unsigned acmd41_polls;                       /* the card reports busy for the first polls */
@@ -37,6 +39,8 @@ typedef struct sdcard {
 
 void sdcard_init(sdcard_t *c, const char *name, disk_t *d);
 void sdcard_power_cycle(sdcard_t *c);
+/* the AP30's internal chip as measured (MUNIX M6a): SD 2.0 standard capacity, byte addressing */
+void sdcard_set_ap30_internal(sdcard_t *c);
 /* a command on CMD; returns RESP_*; *busy = R1b; the data direction the command starts (DATA_*) */
 int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *busy, int *data_dir);
 /* data phase, one byte at a time per direction (the host moves 4-byte words); false = no data */
