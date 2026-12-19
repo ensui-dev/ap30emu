@@ -22,7 +22,7 @@ typedef void (*audio_sink_fn)(void *ctx, double fs, float l, float r);
 
 board_t *board_new(struct soc *s);
 /* audio: frames leaving I2S1, through the DAC model, to a sink (WAV file, SDL) */
-void board_audio_frame(board_t *b, double fs, int32_t l, int32_t r);
+void board_audio_frame(board_t *b, emu_time_t t, double fs, int32_t l, int32_t r);
 void board_set_audio_sink(board_t *b, audio_sink_fn fn, void *ctx);
 uint64_t board_audio_frames(const board_t *b, uint64_t *audible);
 /* RTC clock fields at power-on: seconds since 1970, or -1 = host local time */

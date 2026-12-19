@@ -407,10 +407,12 @@ def check_m7c(munix):
                                        % (off, m.group(1)))
 
 
-def wav_runs(path, period):
+def wav_runs(path, period, fade=0.15):
     """Runs of sound in a recorded WAV (left channel), split at silences longer than one tone period. Per run: start
     and length in s, zero-crossing Hz, peak dBFS, and the samples that differ from the one a period earlier (0 for an
-    unbroken tone with a whole number of frames per period: any gap, repeat or glitch shows)."""
+    unbroken tone with a whole number of frames per period: any gap, repeat or glitch shows), counted between the
+    first and the last `fade` seconds of the run: the DAC fades in after an unmute and out at a mute (soft ramp,
+    about 1 dB/ms)."""
     d = open(path, "rb").read()
     rate = struct.unpack("<I", d[24:28])[0]
     a = array.array("f", d[44:44 + ((len(d) - 44) // 8) * 8])
@@ -429,7 +431,8 @@ def wav_runs(path, period):
         seg = left[s:e]
         zc = sum(1 for x, y in zip(seg, seg[1:]) if x < 0 <= y)
         peak = max(abs(x) for x in seg[::3]) if seg else 0.0
-        brk = sum(1 for k in range(s + period, e - period) if abs(left[k] - left[k - period]) > 1e-6)
+        edge = max(period, int(fade * rate))
+        brk = sum(1 for k in range(s + edge, e - edge) if abs(left[k] - left[k - period]) > 1e-6)
         runs.append(dict(start=s / rate, secs=(e - s) / rate, hz=zc * rate / max(1, e - s),
                          db=20 * math.log10(peak) if peak > 0 else -999.0, breaks=brk))
     return rate, runs
@@ -656,7 +659,7 @@ def m8_check(munix, name):
             bad.append("%d Hz: WAV %d Hz with %d runs" % (rate, r, len(runs)))
             continue
         x = runs[0]
-        if abs(x["hz"] - hz) > 1 or (secs and abs(x["secs"] - secs) > 0.05) or (not secs and x["secs"] < 15) or \
+        if abs(x["hz"] - hz) > 1 or (secs and abs(x["secs"] - secs) > 0.15) or (not secs and x["secs"] < 15) or \
                 (rate == 44100 and x["breaks"]):
             bad.append("%d Hz: %.3f s of %.1f Hz, %d breaks" % (rate, x["secs"], x["hz"], x["breaks"]))
     if "HARDWARE" in log or "underrun" in log:

@@ -61,6 +61,21 @@ static void sink(void *ctx, double fs, float l, float r)
     if (l != 0 || r != 0) { got.audible++; got.l = l; got.r = r; }
 }
 
+/* INT_STATUS1 (0x0F0000) read over I2C1 (read clears) */
+static unsigned int_status1(uint8_t rp[5])
+{
+    i2c_tx(I2C1, rp, 5, true, false);
+    wr(I2C1 + 0x08, (1u << 24) | 0x66);
+    wr(I2C1 + 0x00, 1 | (2 << 1) | 8);           /* receive with a repeated START */
+    i2c_wait(I2C1, 16);
+    wr(I2C1 + 0x14, 1);
+    i2c_wait(I2C1, 8);
+    unsigned v = rd(I2C1 + 0x200) & 0xFF;
+    wr(I2C1 + 0x00, 1 | 16);
+    i2c_wait(I2C1, 32);
+    return v;
+}
+
 int main(void)
 {
     e = emu_new();
@@ -120,6 +135,7 @@ int main(void)
     dac_write(0x080000, 0x31);
     dac_write(0x090001, 12);
     dac_write(0x090002, 12);
+    run_us(60000);                               /* the soft ramp from the reset volume (-60 dB) takes 50 ms */
     dac_write(0x020000, 0x00);
     wr(GPIO2 + 0x04, rd(GPIO2 + 0x04) | 2);      /* GPIO2_1 output, low = not muted */
     wr(GPIO2 + 0x00, rd(GPIO2 + 0x00) & ~2u);
@@ -141,6 +157,7 @@ int main(void)
     CHECK(fabs(got.fs - 44100.0) < 0.5, "I2S1 frame rate 44.1 kHz from the ACODEC PLL");
     CHECK(got.n > 860 && got.n < 900, "about 882 frames in 20 ms");
     double g = pow(10.0, -6.0 / 20.0) * 0.5;
+    if (fabs(got.l - g) >= 1e-3 || fabs(got.r + g) >= 1e-3) printf("level l %f r %f want %f\n", got.l, got.r, g);
     CHECK(fabs(got.l - g) < 1e-3 && fabs(got.r + g) < 1e-3, "DAC level: half scale at -6 dB, both channels");
     CHECK(got.audible > 800, "no underrun gaps while topped up");
 
@@ -180,7 +197,13 @@ int main(void)
     CHECK(!(rd(I2S1 + 0x18) & 1), "refilled: INTSR.TXEI clear");
     wr(I2S1 + 0x14, 0);
 
-    /* PDN_HP on: PDN_DONE (INT_STATUS1 bit 0) about 48 ms later (M7b R1) */
+    /* M7b R1's stop sequence: volume -40 dB, soft-ramped mute, 30 ms, PDN_HP: PDN_DONE (INT_STATUS1 bit 0) when the
+     * ramp to mute ends, about 50 ms after PDN_HP (81 ms after the mute on the device) */
+    dac_write(0x090001, 80);
+    dac_write(0x090002, 80);
+    run_us(100000);                              /* the volume ramp ends */
+    dac_write(0x090003, 0xA8 | 3);               /* PCM_SZC soft ramp (reset value), mute A and B */
+    run_us(30000);
     dac_write(0x020000, 0x10);
     run_us(40000);
     uint8_t rp[5] = { 0x66, 0x0F, 0x00, 0x00, 0x00 };
@@ -193,16 +216,17 @@ int main(void)
     unsigned st40 = rd(I2C1 + 0x200) & 0xFF;
     wr(I2C1 + 0x00, 1 | 16);
     i2c_wait(I2C1, 32);
-    run_us(10000);
-    i2c_tx(I2C1, rp, 5, true, false);
-    wr(I2C1 + 0x00, 1 | (2 << 1) | 8);
-    i2c_wait(I2C1, 16);
-    wr(I2C1 + 0x14, 1);
-    i2c_wait(I2C1, 8);
-    unsigned st50 = rd(I2C1 + 0x200) & 0xFF;
-    wr(I2C1 + 0x00, 1 | 16);
-    i2c_wait(I2C1, 32);
-    CHECK(!(st40 & 1) && (st50 & 1), "PDN_DONE between 40 and 50 ms after PDN_HP");
+    run_us(20000);
+    unsigned st60 = int_status1(rp);
+    CHECK(!(st40 & 1) && (st60 & 1), "PDN_DONE between 40 and 60 ms after PDN_HP, at the end of the mute ramp");
+
+    /* M7c R1: muted 150 ms before PDN_HP, the ramp long over: PDN_DONE at once */
+    dac_write(0x020000, 0x00);
+    run_us(150000);
+    (void)int_status1(rp);                       /* clears a stale PDN_DONE */
+    dac_write(0x020000, 0x10);
+    run_us(500);
+    CHECK(int_status1(rp) & 1, "PDN_DONE at once when the mute ramp is already over");
     printf("all audio checks passed\n");
     return 0;
 }

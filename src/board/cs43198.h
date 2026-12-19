@@ -23,7 +23,12 @@ typedef struct cs43198 {
     bool hp_pin;                                 /* HP_DETECT level: true = high (no plug) */
     uint8_t hp_status;                           /* 0x0D0001: PLUG_DBC (6) / UNPLUG_DBC (5) */
     event_t hp_ev;
-    event_t pdn_ev;                              /* PDN_DONE after PDN_HP */                               /* debounce */
+    event_t pdn_ev;                              /* PDN_DONE after PDN_HP */
+    /* volume / mute soft ramp, per channel: attenuation in dB (MUTE_DB = muted) moving from att0 at ramp_t0
+     * towards att_target */
+    double att0[2], att_target[2];
+    emu_time_t ramp_t0[2];
+    bool ramp_soft[2];                               /* debounce */
     bool warned_outfs, warned_reserved, warned_rate;
 } cs43198_t;
 
@@ -35,6 +40,6 @@ void cs43198_power(cs43198_t *d, bool on);
 void cs43198_hp_pin(cs43198_t *d, bool high);
 uint8_t cs43198_get(const cs43198_t *d, uint32_t reg);
 /* one frame from the serial port (left-aligned 32-bit samples) -> output gain applied, or false when silent */
-bool cs43198_output(cs43198_t *d, double fs, int32_t l, int32_t r, float *ol, float *or_);
+bool cs43198_output(cs43198_t *d, emu_time_t t, double fs, int32_t l, int32_t r, float *ol, float *or_);
 
 #endif

@@ -7,6 +7,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* CS43198: volume and mute changes ramp at about 1 dB/ms when PCM_SZC selects the soft ramp (the reset value), as
+  the data sheet describes; they used to step at once. PDN_DONE comes when a ramp in progress has ended, not a fixed
+  48 ms after PDN_HP (MUNIX M7b and M7c measured 50 ms and 0 ms).
+
 * Save states: F11 / F10 in the window (`--state FILE`), `--save-state T:FILE` and `--load-state FILE` headless. The
   whole machine is saved; a loaded run continues bit for bit as the run that saved it (checked on the official
   firmware, MUNIX M6B / M7C / M8B and Aerogel). States from another build, image or card are refused unchanged.

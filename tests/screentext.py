@@ -68,26 +68,33 @@ def _cell(rows, x, y, s, font):
     bits = []
     for r in range(7):
         v = 0
+        row = rows[y + r * s]
         for c in range(5):
-            px = rows[y + r * s][x + c * s]
+            px = row[x + c * s]
             if px != bg:
                 if fg is None:
                     fg = px
                 elif px != fg:
                     return None
                 v |= 1 << (4 - c)
-            if s > 1:                            # every pixel of a scaled dot is the same
-                for dy in range(s):
-                    row = rows[y + r * s + dy]
-                    for dx in range(s):
-                        if row[x + c * s + dx] != px:
-                            return None
         bits.append(v)
-    return font.get(tuple(bits))
+    ch = font.get(tuple(bits))
+    if ch is None or s == 1:
+        return ch
+    for r in range(7):                           # scaled: every pixel of each dot is the same as its corner
+        for dy in range(s):
+            row, top = rows[y + r * s + dy], rows[y + r * s]
+            for c in range(5):
+                px = top[x + c * s]
+                for dx in range(s):
+                    if row[x + c * s + dx] != px:
+                        return None
+    return ch
 
 
-def read_text(png, munix, scales=(1, 2, 3)):
-    """Every text line on the screen: [(y, x, scale, text)], sorted top to bottom, left to right."""
+def read_text(png, munix, scales=(1,)):
+    """Every text line on the screen: [(y, x, scale, text)], sorted top to bottom, left to right. MUNIX test images
+    draw at scale 1; larger scales cost about 5 s each in pure Python, so ask for them only where needed."""
     font = load_font(munix)
     w, h, rows = read_png(png)
     found = []

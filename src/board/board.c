@@ -310,14 +310,14 @@ void board_set_headphone(board_t *b, unsigned jack, bool plugged)
 /* ---- audio: I2S1 -> CS43198 -> (amplifier) -> sink ---------------------------------------------- */
 void board_set_audio_sink(board_t *b, audio_sink_fn fn, void *ctx) { b->sink = fn; b->sink_ctx = ctx; }
 
-void board_audio_frame(board_t *b, double fs, int32_t l, int32_t r)
+void board_audio_frame(board_t *b, emu_time_t t, double fs, int32_t l, int32_t r)
 {
     float ol = 0, orr = 0;
     bool is_out;
     bool muted = gpio_output_level(b->soc, 2, 1, &is_out) && is_out;   /* GPIO2_1: 1 = muted (AP30 audio.md) */
     bool amp = gpio_output_level(b->soc, 1, 4, &is_out) && is_out;     /* GPIO1_4: amp enable (M7b) */
     muted |= !amp || gpio_output_level(b->soc, 0, 12, 0);              /* GPIO0_12: 1 = source away (M7b) */
-    bool on = cs43198_output(&b->dac, fs, l, r, &ol, &orr) && !muted;
+    bool on = cs43198_output(&b->dac, t, fs, l, r, &ol, &orr) && !muted;
     b->frames++;
     if (on && (ol != 0 || orr != 0)) b->audible_frames++;
     if (!on) ol = orr = 0;

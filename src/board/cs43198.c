@@ -28,9 +28,12 @@
  * the AP30). CTRL = 00 clears both status and events. On the AP30 the pin sees
  * neither jack (HP_STATUS stayed 0x20 with either plug in, under load) [measured,
  * M7a R3]: board setting dac_hp_detect, default none.
- * PDN_DONE (0x0F0000 bit 0): set 48 ms after PDN_HP goes 0 -> 1 [measured, MUNIX
- * M7b R1: STOP phase 81 ms = 30 ms soft-ramp wait + the PDN_DONE poll; whether the
- * time depends on volume or ramp settings is not known [?]).
+ * Volume and mute ramp (DS 7.4.3, 7.5.5): with PCM_SZC = 2 (soft ramp, the reset value) or 3 a change moves in
+ * 1/8 dB steps at about 1 dB/ms (DS); modelled as a steady 1.08 dB/ms, fitted to MUNIX M7b R1 (mute at -40 dB to
+ * PDN_DONE: 81 ms for 87.5 dB). PCM_SZC = 0 / 1: at once. Mute and volume 0xFF ramp to -127.5 dB, then silence.
+ * PDN_DONE (0x0F0000 bit 0) when PDN_HP is set and a ramp in progress has ended, at once otherwise [inferred: M7b
+ * R1 muted 30 ms before PDN_HP and saw PDN_DONE 50 ms after it, M7c R1 muted 150 ms before and saw it at once; an
+ * unmuted output at PDN_HP is not measured]. With PDN_HP set the output is off.
  * Data-sheet rules as warnings: OUT_FS changed while the amp is powered (DS
  * 7.5.1), reserved OUT_FS value, sample-rate code that does not match LRCK.
  */
@@ -74,7 +77,24 @@ static bool read_only(uint32_t reg)
 #define PDN_HP   0x10
 #define PDN_ASP  0x40
 #define PDN_XTAL 0x08
-#define PDN_DONE_PS (48ull * PS_PER_MS)
+#define MUTE_DB 127.5
+#define RAMP_DB_PER_PS (1.08 / (double)PS_PER_MS)
+
+/* attenuation of channel ch at time t */
+static double att_at(const cs43198_t *d, int ch, emu_time_t t)
+{
+    double a0 = d->att0[ch], a1 = d->att_target[ch];
+    if (!d->ramp_soft[ch] || t <= d->ramp_t0[ch]) return t <= d->ramp_t0[ch] && d->ramp_soft[ch] ? a0 : a1;
+    double step = (double)(t - d->ramp_t0[ch]) * RAMP_DB_PER_PS;
+    return a0 < a1 ? fmin(a1, a0 + step) : fmax(a1, a0 - step);
+}
+
+/* when channel ch reaches its target */
+static emu_time_t ramp_end(const cs43198_t *d, int ch)
+{
+    if (!d->ramp_soft[ch]) return d->ramp_t0[ch];
+    return d->ramp_t0[ch] + (emu_time_t)(fabs(d->att_target[ch] - d->att0[ch]) / RAMP_DB_PER_PS);
+}
 
 static void pdn_done(emu_t *e, void *arg)
 {
@@ -144,6 +164,23 @@ void cs43198_hp_pin(cs43198_t *d, bool high)
     hp_track(d);
 }
 
+/* new ramp targets from the registers (volume, mute, PDN_HP) at time t */
+static void retarget(cs43198_t *d, emu_time_t t)
+{
+    uint8_t path1 = cs43198_get(d, R_PCM_PATH1), szc = (path1 >> 4) & 3;
+    uint8_t vol[2] = { cs43198_get(d, R_VOL_A), cs43198_get(d, R_VOL_B) };
+    bool mute[2] = { (path1 & 2) != 0, (path1 & 1) != 0 };    /* PCM_MUTE_A bit 1, PCM_MUTE_B bit 0 */
+    for (int ch = 0; ch < 2; ch++) {
+        double target = (mute[ch] || vol[ch] == 0xFF) ? MUTE_DB : 0.5 * vol[ch];
+        if (target == d->att_target[ch] && d->ramp_soft[ch] == (szc >= 2)) continue;
+        d->att0[ch] = att_at(d, ch, t);
+        d->att_target[ch] = target;
+        d->ramp_t0[ch] = t;
+        d->ramp_soft[ch] = szc >= 2;
+        if (!d->ramp_soft[ch]) d->att0[ch] = target;
+    }
+}
+
 static void reg_write(cs43198_t *d, uint32_t reg, uint8_t v)
 {
     emu_t *e = d->soc->emu;
@@ -160,8 +197,6 @@ static void reg_write(cs43198_t *d, uint32_t reg, uint8_t v)
                     "1.41 Vrms", v);
         }
     }
-    if (reg == R_PWR && !(old & PDN_HP) && (v & PDN_HP))
-        event_schedule(e, &d->pdn_ev, emu_now(e) + PDN_DONE_PS);
     if (reg == R_PWR && (old & PDN_HP) && !(v & PDN_HP))
         event_cancel(e, &d->pdn_ev);
     if (reg == R_PWR && (old & PDN_XTAL) && !(v & PDN_XTAL)) {
@@ -170,6 +205,15 @@ static void reg_write(cs43198_t *d, uint32_t reg, uint8_t v)
     }
     if (read_only(reg)) return;
     set(d, reg, v);
+    if (reg == R_VOL_A || reg == R_VOL_B || reg == R_PCM_PATH1 || reg == R_PWR) {   /* (R_PWR: PDN_DONE below) */
+        emu_time_t now = emu_now(e);
+        retarget(d, now);
+        if (reg == R_PWR && !(old & PDN_HP) && (v & PDN_HP)) {   /* PDN_DONE once a ramp in progress has ended */
+            emu_time_t done = now;
+            for (int ch = 0; ch < 2; ch++) if (ramp_end(d, ch) > done) done = ramp_end(d, ch);
+            event_schedule(e, &d->pdn_ev, done > now ? done : now + 1);
+        }
+    }
     if (reg == R_HPDET) {
         if (!hp_enabled(d)) {                    /* disabled: no status, events cleared (DS 7.5.11) */
             d->hp_status = 0;
@@ -254,15 +298,22 @@ void cs43198_reset(cs43198_t *d)
     d->hp_status = 0;
     event_cancel(d->soc->emu, &d->hp_ev);
     event_cancel(d->soc->emu, &d->pdn_ev);        /* registers: DS reset values (cs43198_get) */
+    for (int ch = 0; ch < 2; ch++) {            /* no ramp in progress: at the reset targets */
+        d->ramp_soft[ch] = false;
+        d->att_target[ch] = -1;                  /* forces retarget to set it */
+    }
+    retarget(d, d->soc->emu ? emu_now(d->soc->emu) : 0);
+    for (int ch = 0; ch < 2; ch++) d->ramp_soft[ch] = false, d->att0[ch] = d->att_target[ch];
 }
 
 static const int rate_codes[] = { 32000, 44100, 48000, 88200, 96000, 176400, 192000 };
 
-bool cs43198_output(cs43198_t *d, double fs, int32_t l, int32_t r, float *ol, float *or_)
+bool cs43198_output(cs43198_t *d, emu_time_t t, double fs, int32_t l, int32_t r, float *ol, float *or_)
 {
     uint8_t pwr = cs43198_get(d, R_PWR);
     if (!d->powered) return false;
     if (pwr & (PDN_HP | PDN_ASP | PDN_XTAL)) return false;
+    double att[2] = { att_at(d, 0, t), att_at(d, 1, t) };
     unsigned code = cs43198_get(d, R_ASP_SPRATE);
     if (code < 7 && fs > 0 && fabs(fs - rate_codes[code]) > rate_codes[code] * 0.01 && !d->warned_rate) {
         d->warned_rate = true;
@@ -271,9 +322,9 @@ bool cs43198_output(cs43198_t *d, double fs, int32_t l, int32_t r, float *ol, fl
     }
     uint8_t va = cs43198_get(d, R_VOL_A), vb = cs43198_get(d, R_VOL_B), hp = cs43198_get(d, R_HP_CTL);
     double fullscale = (((hp >> 4) & 3) == 3) ? 1.0 : 0.705;     /* 2 Vrms (+1 dB) vs 1.41 Vrms */
-    uint8_t path1 = cs43198_get(d, R_PCM_PATH1);                 /* PCM_MUTE_A bit 1, PCM_MUTE_B bit 0 (DS 7.5.5) */
-    double ga = (va == 0xFF || (path1 & 2)) ? 0 : pow(10.0, -0.5 * va / 20.0) * fullscale;
-    double gb = (vb == 0xFF || (path1 & 1)) ? 0 : pow(10.0, -0.5 * vb / 20.0) * fullscale;
+    (void)va; (void)vb;
+    double ga = att[0] >= MUTE_DB ? 0 : pow(10.0, -att[0] / 20.0) * fullscale;
+    double gb = att[1] >= MUTE_DB ? 0 : pow(10.0, -att[1] / 20.0) * fullscale;
     /* 24 bits from the slot */
     double sl = (double)(l >> 8) / 8388608.0, sr = (double)(r >> 8) / 8388608.0;
     *ol = (float)(sl * ga);

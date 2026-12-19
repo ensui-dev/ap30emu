@@ -98,13 +98,13 @@ static void emit(i2s_t *i, uint32_t w, bool silent)
     board_t *b = i->soc->board;
     if (packed16(i)) {                           /* left in bits 15:0, right in 31:16 */
         int32_t l = silent ? 0 : (int32_t)(w << 16), r = silent ? 0 : (int32_t)(w & 0xFFFF0000u);
-        board_audio_frame(b, i->fs, l, r);
+        board_audio_frame(b, i->t_next, i->fs, l, r);
         return;
     }
     int32_t v = silent ? 0 : to_left_aligned(i, w);
     if (!i->right) { i->left = v; i->right = true; return; }
     i->right = false;
-    board_audio_frame(b, i->fs, i->left, v);
+    board_audio_frame(b, i->t_next, i->fs, i->left, v);
 }
 
 static void update_irq_flags(i2s_t *i)
