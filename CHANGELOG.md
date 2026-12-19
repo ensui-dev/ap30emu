@@ -7,6 +7,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* CPU timing closer to the device: a read from an APB peripheral now costs 1 + 2 x (core clock / pclk) cycles, an
+  exception return 10 cycles (was free) and a tail-chain 6 (was a full 12-cycle entry). MUNIX M2's IPC round trip
+  went from 7.7 % to 5.5 % shorter than on the device, timer lateness from 19 % to 12 %.
+
 * Volume wheel: one step is one detent, 20 ms apart (a quick flick), instead of an A edge every 1 ms. Firmware that
   debounces the wheel (Aerogel: 2 ms) lost most scripted steps and quick mouse-wheel turns.
 * microSD from a host folder: the FAT always has an entry for every cluster. At some card sizes, the default 1 GiB

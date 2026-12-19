@@ -216,6 +216,13 @@ void soc_clocks_changed(soc_t *s)
                 r->mode_con, r->clksel[0]);
     cpu_set_hz(&s->emu->core[0], r->sys_hz);
     cpu_set_hz(&s->emu->core[1], r->coreb_hz);
+    /* an APB read: the AHB address phase, then the bridge's APB setup and access phases, one pclk each (AMBA APB):
+     * 1 + 2 x (core clock / pclk, rounded up) core cycles instead of a plain load's 2 */
+    for (int k = 0; k < 2; k++) {
+        uint64_t hz = k ? r->coreb_hz : r->sys_hz, pclk = r->pclk_hz ? r->pclk_hz : hz;
+        uint64_t ratio = hz && pclk ? (hz + pclk - 1) / pclk : 1, extra = 2 * ratio - 1;
+        s->emu->core[k].apb_rd_extra = (uint8_t)(extra > 255 ? 255 : extra);
+    }
     wdt_clock_changed(s);
 }
 

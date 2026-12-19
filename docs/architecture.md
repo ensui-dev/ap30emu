@@ -51,7 +51,10 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
 * Each core runs in quanta up to the next event (at most 250 ns while both cores run, `--quantum`; larger quanta
   lose the stock firmware's back-to-back mailbox messages); core clocks come from the CRU model, so a PLL change
   speeds the cores up. WFI skips to the next event.
-* Per-instruction cycle estimates plus SRAM wait states when the response-cycle bits are set.
+* Per-instruction cycle estimates plus SRAM wait states when the response-cycle bits are set. A read from an APB
+  peripheral costs 1 + 2 x (core clock / pclk) cycles (AMBA APB: setup and access phases, one pclk each); stores
+  are buffered. Exception entry 12 cycles, tail-chaining 6 (ARM DDI 0337 ch5), a plain exception return 10 (8-word
+  pop + refill; the TRM gives no figure [?]).
 * Later, optional `--parallel`: core B on its own host thread with larger quanta (faster, not bit-reproducible).
 * Throttle: real time (GUI default) or as fast as possible (headless default).
 
@@ -300,6 +303,14 @@ built layout; USB and the Bluetooth module protocol on UART1.
   95c71233: the mute goes in right after the DAC set-up), and check_m7c now wants silence from B to the end. I2S0 now reports words read, non-zero words and words lost at the end of a run; M7c
   loses words between its capture windows by design (it empties the FIFO before each). An I2S1 stop is logged
   once (XFER and CLR both stop it).
+* 2026-12-19, CPU timing: APB reads, exception return, tail-chaining. M2's timings were 8-20 % shorter than on
+  the device. Counted per round trip in the emulator: an IPC round trip is 691 instructions, two PendSV entries and
+  returns and 8 TIMER reads (the timestamps); a notification round trip 353 instructions with the same exceptions
+  and reads. Charging the AMBA APB transfer (1 + 2 x core/pclk cycles per read, 5 at M2's 48 / 24 MHz), 10 cycles
+  per exception return (was 0) and 6 for tail-chaining (was 12) gives IPC 686 (device 726), notify 366 (396),
+  lateness 434 (489-500). The rest is left for the MUNIX T10 timing image rather than fitted. M3 rebuilt at MUNIX
+  HEAD carries a larger core-B executive, so its restart is not comparable to the device's; the device-tested M3
+  (8d121ad, rebuilt byte for byte) gives echo 39.2 us (device 42.2), READY 14.0 (36.2), restart 171 (295).
 * 2026-11-30, DMAC1 hardware handshake for the SD / eMMC hosts (requested for MUNIX M6b;
   TRM ch. 8 CFGx / CTLx, ch. 10 FIFOTH / CTRL / STATUS). DMAC: a channel whose peripheral side uses hardware
   handshaking (HS_SEL_SRC / HS_SEL_DST = 0) asks the peripheral on SRC_PER / DEST_PER before each transaction and

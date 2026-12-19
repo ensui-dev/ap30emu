@@ -178,6 +178,19 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
     }
 }
 
+/* Exception timing (ARM DDI 0337 ch5): entry 12 cycles from the interrupt to the handler's first instruction; a
+ * tail-chained handler starts 6 cycles after the previous one ends (no pop, no push). The TRM gives no figure for
+ * a plain return; it pops eight words, so 8 bus cycles plus a 2-cycle pipeline refill are charged [?]. */
+#define EXC_ENTRY_CYCLES     12
+#define EXC_TAILCHAIN_CYCLES 6
+#define EXC_EXIT_CYCLES      10
+
+/* APB peripherals (memory_map.md: 0x40000000-0x4018FFFF on pclk_logic; GRF / PMU / GPIO2 at 0x5001-0x5003) */
+static inline bool is_apb(uint32_t addr)
+{
+    return (addr >= 0x40000000u && addr < 0x40190000u) || (addr >= 0x50010000u && addr < 0x50040000u);
+}
+
 bool mem_read_slow(core_t *c, uint32_t addr, int size)
 {
     uint32_t *v = &c->mv;
@@ -185,6 +198,7 @@ bool mem_read_slow(core_t *c, uint32_t addr, int size)
         cpu_fault(c, EXC_USAGEFAULT, CFSR_UNALIGNED);
         return false;
     }
+    if (is_apb(addr)) c->stall += c->apb_rd_extra;  /* the load waits for the APB transfer (stores are buffered) */
     return bus_access(c, addr, size, v, false);
 }
 
@@ -393,6 +407,7 @@ static void exc_return(core_t *c, uint32_t excret)
     }
     sp_in(c);
     c->excl_valid = false;
+    c->exit_pending = EXC_EXIT_CYCLES;           /* charged before the next instruction, or tail-chaining instead */
     /* level-sensitive lines still asserted pend again */
     for (unsigned i = 0; i < IRQ_LINES; i++)
         if (c->irq_level[i] && !c->active[EXC_IRQ0 + i])
@@ -934,11 +949,16 @@ void cpu_reset(core_t *c, uint32_t vtor)
 
 unsigned cpu_step(core_t *c)
 {
-    if (c->arb && take_pending(c))
-        return 12;                               /* exception entry latency */
+    if (c->arb && take_pending(c)) {
+        unsigned k = c->exit_pending ? EXC_TAILCHAIN_CYCLES : EXC_ENTRY_CYCLES;
+        c->exit_pending = 0;
+        return k;
+    }
+    unsigned extra = c->exit_pending;
+    c->exit_pending = 0;
     c->stall = 0;
     unsigned cyc = exec_one(c);
-    return (cyc ? cyc : 1) + c->stall;
+    return (cyc ? cyc : 1) + c->stall + extra;
 }
 
 bool cpu_can_run(const core_t *c, emu_time_t until) { return cycles_at(c, until) > c->cycles; }
@@ -955,10 +975,12 @@ void cpu_run(core_t *c, emu_time_t until)
         if (c->state != CORE_RUN)
             return;                              /* asleep: the clock follows the step end (or a wake-up) */
         if (c->arb && take_pending(c)) {
-            c->cycles += 12;                     /* exception entry latency */
+            c->cycles += c->exit_pending ? EXC_TAILCHAIN_CYCLES : EXC_ENTRY_CYCLES;
+            c->exit_pending = 0;
             continue;
         }
         c->arb = false;
+        if (c->exit_pending) { c->cycles += c->exit_pending; c->exit_pending = 0; }
         if (c->ntrace) {                         /* debugging: one instruction at a time, check the PC */
             uint64_t t2 = c->cycles + 64 < target ? c->cycles + 64 : target;
             while (c->cycles < t2 && c->state == CORE_RUN && !c->arb) {

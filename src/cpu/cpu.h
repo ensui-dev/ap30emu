@@ -114,6 +114,8 @@ struct core {
     unsigned nwatch;                             /* --watch: words whose changes are logged (no RAM fast path) */
     uint32_t watch[4];
     uint32_t stall;                              /* extra cycles accumulated by the current instruction */
+    uint8_t apb_rd_extra;                        /* extra cycles of a read from an APB peripheral (set by the SoC) */
+    uint8_t exit_pending;                        /* exception return cost not charged yet (tail-chaining replaces it) */
 
     core_state_t state;
     bool bus_err;
