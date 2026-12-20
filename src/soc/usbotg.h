@@ -22,6 +22,8 @@ void usbotg_bus_reset(struct soc *s, bool start);
 /* the bus has been idle for 3 ms (no reset, no SOF) with the pull-up on: the device sees suspend [USB 2.0 7.1.7.6]:
  * ErlySusp and USBSusp */
 void usbotg_bus_idle(struct soc *s);
+/* the speed the device enumerated at, from DCFG.DevSpd at the end of the bus reset: 0 high, 1 full, 2 low */
+unsigned usbotg_speed(struct soc *s);
 /* the host went away (cable out): the session ends */
 void usbotg_detach(struct soc *s);
 

@@ -94,6 +94,7 @@ jobs:
       - name: Test
         run: |
           CFLAGS="-O3 -g -arch arm64 -mmacosx-version-min=11.0" make BUILD=build-arm64 test-c
+          python3 -I tests/jit_smoke.py build-arm64/ap30emu
           build/ap30emu --version
       - name: Package
         run: |

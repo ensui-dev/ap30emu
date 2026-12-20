@@ -35,6 +35,8 @@ typedef struct sdcard {
     unsigned ext_len;                            /* non-block data (SCR, switch status): bytes */
     uint64_t reads, writes;                      /* sectors, for the exit report */
     uint64_t block_gap_ps;                       /* card-side pause before each further block of a multi-block read */
+    uint64_t access_ps[2];                       /* read access time of the first block: default / high speed mode */
+    uint32_t access_clk;                         /* + this many card clocks (the SD spec's NSAC part) */
 } sdcard_t;
 
 void sdcard_init(sdcard_t *c, const char *name, disk_t *d);

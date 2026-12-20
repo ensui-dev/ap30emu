@@ -13,7 +13,7 @@ Related: [MUNIX](https://github.com/ensui-dev/munix), the free firmware whose te
 the public AP30 documentation [hidizs-ap30-docs](https://ap30.ensui.dev).
 
 Status: **in development**, steps a-h of [docs/architecture.md](docs/architecture.md) § 10 done.
-* Modelled: both Cortex-M3 cores (interpreter and an x86-64 JIT), exception model and NVIC, the boot loader's
+* Modelled: both Cortex-M3 cores (interpreter, and JITs for x86-64 and ARM64 hosts), exception model and NVIC, the boot loader's
   hand-off, CRU / GRF / PMU, TIMER, WDT, GPIO, UART (to the log), SAR-ADC, PWM, the VOP and the panel controller
   (with the device's tearing), DMAC1 / DMAC2, PLL and clock changes, core B with PD_HIGH and the mailbox, core B's
   IMDCT36 / SYNTH / HIFIACC (FLAC, ALAC) accelerators, the SD/MMC hosts with the internal SD-NAND and a microSD card
@@ -45,8 +45,8 @@ install (SDL3 is built in). Check a download against `SHA256SUMS` from the same 
 | macOS 11 or newer | `ap30emu-VERSION-macos-universal.tar.gz` | Apple silicon and Intel. Not signed: the first time, right-click → Open, or `xattr -d com.apple.quarantine ap30emu` |
 | Windows 10 / 11 x86-64 | `ap30emu-VERSION-windows-x86_64.zip` | Not signed: SmartScreen may ask once (More info → Run anyway). Run it from a terminal: it prints its log there |
 
-The x86-64 JIT runs on Linux x86-64 and Intel Macs; elsewhere the interpreter runs everything, about half the speed
-(still about real time for the official firmware on a 2018 laptop). `ap30emu --version` prints the version.
+The JIT runs on Linux (x86-64 and AArch64) and on Macs (Intel and Apple silicon); on Windows the interpreter runs
+everything, about half the speed (still about real time for the official firmware on a 2018 laptop). `ap30emu --version` prints the version.
 
 ## Build and run
 ```
@@ -124,7 +124,7 @@ loads them next time; an overlay saved for a different base (other image, dump o
 A write to the boot area (physical sectors below 0x2000) raises a hardware warning: on the device it would
 destroy the loader and the recovery path.
 
-Debugging: `--profile FILE` samples where each core spends its (emulated) time; `--trace-pc ADDR[,ADDR]` logs registers, flags and ITSTATE whenever a core reaches an address;
+Debugging: `--profile FILE` samples where each core spends its (emulated) time; `--trace-pc ADDR[,ADDR]` (up to 32) logs registers, flags and ITSTATE whenever a core reaches an address;
 `--watch ADDR[,ADDR]` logs every CPU or DMA store that changes a word (both slow the emulator down).
 
 ## Rules

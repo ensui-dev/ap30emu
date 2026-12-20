@@ -30,9 +30,18 @@ def assemble_at(src, addr):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def assemble(body):
+    """body: assembly run from the reset vector (Thumb); the machine code, linked at CODE_PA"""
+    return assemble_at(".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n.thumb_func\nreset:\n" + body + "\n", CODE_PA)
+
+
 def image(body):
     """body: assembly run from the reset vector (Thumb). Returns the RKnanoFW image bytes."""
-    code = assemble_at(".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n.thumb_func\nreset:\n" + body + "\n", CODE_PA)
+    return image_of_code(assemble(body))
+
+
+def image_of_code(code):
+    """machine code linked at CODE_PA (entered at its first byte, Thumb) as an RKnanoFW image; no binutils needed"""
     vectors = struct.pack("<II", DATA_PA, CODE_PA | 1) + struct.pack("<I", CODE_PA | 1) * 14
     table_len = 8 + 32
     code_off = 0x100

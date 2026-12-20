@@ -3,7 +3,9 @@
 """ap30emu tests: CPU programs (IT blocks, branches, exception model, NVIC) assembled with
 arm-none-eabi binutils and run on the interpreter alone, plus host-side tool tests.
 Run with `make test`. CPU program tests are skipped when binutils are missing."""
+import collections
 import os
+import shlex
 import re
 import shutil
 import struct
@@ -23,7 +25,10 @@ import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import zlib  # noqa: E402
 
-EMU = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "ap30emu")
+# the emulator: build/ap30emu, or the command in $AP30EMU (e.g. "qemu-aarch64-static /path/ap30emu" to run
+# another host's build); a list, so call sites use [*EMU, ...]
+EMU = shlex.split(os.environ["AP30EMU"]) if os.environ.get("AP30EMU") else [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "ap30emu")]
+HAVE_EMU = bool(os.environ.get("AP30EMU")) or os.path.exists(EMU[0])
 
 LOG = 0x6000            # handlers append markers here: word 0 = count, then entries
 
@@ -532,7 +537,7 @@ def run_image(body, until="0.4s"):
         img, png = os.path.join(d, "t.img"), os.path.join(d, "t.png")
         with open(img, "wb") as f:
             f.write(mkfw.image(body))
-        p = subprocess.run([EMU, img, "--headless", "--until", until, "--dump-on-exit", png, "--no-tearing"], capture_output=True,
+        p = subprocess.run([*EMU, img, "--headless", "--until", until, "--dump-on-exit", png, "--no-tearing"], capture_output=True,
                            text=True, timeout=120)
         with open(png, "rb") as f:
             data = f.read()
@@ -549,7 +554,7 @@ def run_image(body, until="0.4s"):
     return p.stderr, pixel
 
 
-@unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class VopPanel(unittest.TestCase):
     def test_correct_sequence(self):
         log, px = run_image(SOC_PRE + DRAIN + SOC_POST)
@@ -615,7 +620,7 @@ def run_script(image_body, script, until="3s", extra=()):
             f.write(mkfw.image(image_body))
         with open(sc, "w") as f:
             f.write(script)
-        p = subprocess.run([EMU, img, "--headless", "--until", until, "--input", sc] + list(extra),
+        p = subprocess.run([*EMU, img, "--headless", "--until", until, "--input", sc] + list(extra),
                            capture_output=True, text=True, timeout=120)
     return p.returncode, p.stderr
 
@@ -652,7 +657,7 @@ MAILBOX_HELD = """
 """
 
 
-@unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Mailbox(unittest.TestCase):
     def test_held_core_and_pd_high_off(self):
         rc, log = run_script(MAILBOX_HELD, "0.3s quit\n")
@@ -681,7 +686,7 @@ STATE_DRAW = SOC_PRE + DRAIN + """
 """
 
 
-@unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class SaveStates(unittest.TestCase):
     def test_load_continues_identically(self):
         with tempfile.TemporaryDirectory() as d:
@@ -690,7 +695,7 @@ class SaveStates(unittest.TestCase):
                 f.write(mkfw.image(STATE_DRAW))
             def go(*args):
                 png = os.path.join(d, "%d.png" % len(os.listdir(d)))
-                p = subprocess.run([EMU, img, "--headless", "--dump-on-exit", png] + list(args),
+                p = subprocess.run([*EMU, img, "--headless", "--dump-on-exit", png] + list(args),
                                    capture_output=True, text=True, timeout=120)
                 if not os.path.exists(png):
                     return p, None
@@ -711,7 +716,7 @@ class SaveStates(unittest.TestCase):
             img, gif = os.path.join(d, "t.img"), os.path.join(d, "t.gif")
             with open(img, "wb") as f:
                 f.write(mkfw.image(STATE_DRAW))
-            p = subprocess.run([EMU, img, "--headless", "--until", "0.2s", "--gif", gif], capture_output=True,
+            p = subprocess.run([*EMU, img, "--headless", "--until", "0.2s", "--gif", gif], capture_output=True,
                                text=True, timeout=120)
             with open(gif, "rb") as f:
                 data = f.read()
@@ -769,7 +774,7 @@ TWO_CORES_SPIN = """
 """
 
 
-@unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Profile(unittest.TestCase):
     def test_samples_do_not_depend_on_the_quantum(self):
         # one sample per 997 cycles of running, whatever the slice length: with both cores running the default
@@ -780,7 +785,7 @@ class Profile(unittest.TestCase):
             with open(img, "wb") as f:
                 f.write(mkfw.image(TWO_CORES_SPIN))
             for q in ([], ["--quantum", "100us"]):
-                p = subprocess.run([EMU, img, "--headless", "--until", "0.05s", "--profile", prof] + q,
+                p = subprocess.run([*EMU, img, "--headless", "--until", "0.05s", "--profile", prof] + q,
                                    capture_output=True, text=True, timeout=120)
                 self.assertIn("coreB: released from reset", p.stderr)
                 with open(prof) as f:
@@ -805,7 +810,7 @@ def c_body(path):
 HAVE_GCC = shutil.which("arm-none-eabi-gcc") is not None
 
 
-@unittest.skipUnless(asm.TOOLS and HAVE_GCC and os.path.exists(EMU), "arm-none-eabi-gcc or build/ap30emu missing")
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class Usb(unittest.TestCase):
     def test_pc_enumerates_and_reads_a_mass_storage_device(self):
         body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))
@@ -813,11 +818,11 @@ class Usb(unittest.TestCase):
             img = os.path.join(d, "t.img")
             with open(img, "wb") as f:
                 f.write(mkfw.image(body))
-            p = subprocess.run([EMU, img, "--headless", "--until", "1s", "--vbus", "--usb", "pc"],
+            p = subprocess.run([*EMU, img, "--headless", "--until", "1s", "--vbus", "--usb", "pc"],
                                capture_output=True, text=True, timeout=120)
         log = p.stderr
         self.assertIn("uart1> usbdev up", log)
-        self.assertIn("usb host: device 1209:0001, USB 2.00, class 00, EP0 64 bytes", log)
+        self.assertIn("usb host: device 1209:0001 at high speed, USB 2.00, class 00, EP0 64 bytes", log)
         self.assertIn('usb host: manufacturer "ap30emu"', log)
         self.assertIn('usb host: product "USB test disk"', log)
         self.assertIn("usb host:   interface 0 alt 0: class 08/06/50 (mass storage, SCSI, bulk-only), 2 endpoint(s)", log)
@@ -881,7 +886,7 @@ class UsbIpClient:
 
 def emu_with_usbip(img, extra=()):
     """start the emulator with --usbip on a free port; returns (process, port, log lines)"""
-    p = subprocess.Popen([EMU, img, "--headless", "--until", "30s", "--usbip", "0"] + list(extra),
+    p = subprocess.Popen([*EMU, img, "--headless", "--until", "30s", "--usbip", "0"] + list(extra),
                          stderr=subprocess.PIPE, text=True)
     lines = []
     port = None
@@ -896,7 +901,7 @@ def emu_with_usbip(img, extra=()):
     return p, port, lines
 
 
-@unittest.skipUnless(asm.TOOLS and HAVE_GCC and os.path.exists(EMU), "arm-none-eabi-gcc or build/ap30emu missing")
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class UsbIp(unittest.TestCase):
     def test_a_client_attaches_and_uses_the_mass_storage_device(self):
         body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))
@@ -947,12 +952,202 @@ class UsbIp(unittest.TestCase):
             finally:
                 p.terminate()
                 p.wait(timeout=10)
+                p.stderr.close()
         log = "".join(lines)
         self.assertIn("usbip: device 1209:0001 attached by the client", log)
         self.assertNotIn("hardware warning", log.lower())
 
 
-@unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")
+def exfat_tree(img, part_off):
+    """an independent exFAT reader for the tests: {path: bytes or None for a folder}, checking every entry set's
+    checksum and name hash on the way (exFAT specification 6.3.3, 7.6.4)"""
+    f = open(img, "rb")
+
+    def rd(off, n):
+        f.seek(off)
+        return f.read(n)
+    v = part_off * 512
+    b = rd(v, 512)
+    assert b[3:11] == b"EXFAT   " and b[510:512] == b"\x55\xaa"
+    fat_off, fat_len, heap, count, root = struct.unpack_from("<IIIII", b, 80)
+    spc = 1 << b[109]
+    cb = 512 * spc
+    fat = rd(v + fat_off * 512, fat_len * 512)
+    up = {}
+
+    def data(first, size, nofat):
+        out, c = b"", first
+        while len(out) < size and c:
+            out += rd(v + (heap + (c - 2) * spc) * 512, cb)
+            c = c + 1 if nofat else struct.unpack_from("<I", fat, 4 * c)[0]
+            if c >= 0xFFFFFFF7:
+                c = 0
+        return out[:size]
+
+    def chain_bytes(first):
+        out, c = b"", first
+        while c and c < 0xFFFFFFF7:
+            out += rd(v + (heap + (c - 2) * spc) * 512, cb)
+            c = struct.unpack_from("<I", fat, 4 * c)[0]
+        return out
+    tree = {}
+
+    def walk(raw, prefix):
+        i = 0
+        while i + 32 <= len(raw) and raw[i]:
+            t = raw[i]
+            if t == 0x82:                        # up-case table
+                first, size = struct.unpack_from("<IQ", raw, i + 20)
+                tbl = struct.unpack("<%dH" % (size // 2), data(first, size, False))
+                k, c = 0, 0
+                while k < len(tbl):
+                    if tbl[k] == 0xFFFF and k + 1 < len(tbl):
+                        c += tbl[k + 1]
+                        k += 2
+                        continue
+                    up[c] = tbl[k]
+                    c += 1
+                    k += 1
+            if t != 0x85:
+                i += 32
+                continue
+            n = raw[i + 1] + 1
+            es = raw[i:i + 32 * n]
+            csum = 0
+            for k, byte in enumerate(es):
+                if k not in (2, 3):
+                    csum = (((csum & 1) << 15) + (csum >> 1) + byte) & 0xFFFF
+            assert csum == struct.unpack_from("<H", es, 2)[0], "set checksum"
+            attr = struct.unpack_from("<H", es, 4)[0]
+            flags, nlen, nhash = es[33], es[35], struct.unpack_from("<H", es, 36)[0]
+            first, size = struct.unpack_from("<IQ", es, 52)
+            name = b"".join(es[32 * k + 2:32 * k + 32] for k in range(2, n)).decode("utf-16-le")[:nlen]
+            h = 0
+            for ch in name:
+                c = up.get(ord(ch), ord(ch))
+                for byte in (c & 0xFF, c >> 8):
+                    h = (((h & 1) << 15) + (h >> 1) + byte) & 0xFFFF
+            assert h == nhash, "name hash of " + name
+            path = prefix + name
+            if attr & 0x10:
+                tree[path] = None
+                walk(data(first, size, bool(flags & 2)), path + "/")
+            else:
+                tree[path] = data(first, size, bool(flags & 2))
+            i += 32 * n
+    walk(chain_bytes(root), "")
+    f.close()
+    return tree
+
+
+def host_tree(d):
+    out = {}
+    for base, dirs, files in os.walk(d):
+        rel = os.path.relpath(base, d)
+        for x in dirs:
+            out[os.path.normpath(os.path.join(rel, x)).lstrip("./") if rel != "." else x] = None
+        for x in files:
+            with open(os.path.join(base, x), "rb") as fh:
+                out[os.path.join(rel, x) if rel != "." else x] = fh.read()
+    return out
+
+
+@unittest.skipUnless(HAVE_EMU, "build/ap30emu missing")
+class SdExfat(unittest.TestCase):
+    def test_sd_dir_as_exfat_holds_the_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src")
+            for sub in ("Music/Album One", "Empty", "Deep/a/b/c"):
+                os.makedirs(os.path.join(src, sub))
+            files = {"readme.txt": b"hello exFAT\n", "empty.bin": b"", "Music/A\u00e7\u00e3o \u00e9.txt": b"utf-8\n",
+                     "Deep/a/b/c/" + "L" * 200 + ".txt": b"long name\n"}
+            for name, size in (("Music/Album One/01.flac", 32768), ("Music/Album One/02.flac", 32769),
+                               ("Music/Album One/cover.jpg", 1234567)):
+                files[name] = bytes((i * 7 + len(name)) & 255 for i in range(size))
+            for name, data in files.items():
+                with open(os.path.join(src, name), "wb") as fh:
+                    fh.write(data)
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as fh:
+                fh.write(mkfw.image_of_code(jit_smoke.CODE))
+            card = os.path.join(d, "card.img")
+            for fs in ("exfat", "exfat:4K", "exfat:128K"):
+                p = subprocess.run([*EMU, img, "--headless", "--until", "0.01s", "--sd-dir", src, "--sd-fs", fs,
+                                    "--export-sd", card], capture_output=True, text=True, timeout=120)
+                self.assertIn("7 files from", p.stderr)
+                self.assertEqual(exfat_tree(card, 8192), host_tree(src), fs)
+                if shutil.which("fsck.exfat"):
+                    part = os.path.join(d, "part.img")
+                    with open(card, "rb") as a, open(part, "wb") as b:
+                        a.seek(8192 * 512)
+                        shutil.copyfileobj(a, b)
+                    r = subprocess.run(["fsck.exfat", "-n", part], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            p = subprocess.run([*EMU, img, "--headless", "--until", "0.01s", "--sd-fs", "exfat:3K"],
+                               capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(p.returncode, 0)
+
+
+import jit_smoke  # noqa: E402
+
+
+class JitSmoke(unittest.TestCase):
+    @unittest.skipUnless(asm.TOOLS, "binutils missing")
+    def test_code_is_the_assembled_source(self):
+        self.assertEqual(mkfw.assemble(jit_smoke.SOURCE), jit_smoke.CODE)
+
+    def test_smoke_checksum_is_the_programs(self):
+        n = 2000
+        s = bytearray(n)
+        p = 2
+        while p * p < n:
+            if not s[p]:
+                for q in range(p * p, n, p):
+                    s[q] = 1
+            p += 1
+        r0, m = 0, 0xFFFFFFFF
+        for k in range(2, n):
+            if not s[k]:
+                r0 ^= ((k >> 3) * k) & m
+            r0 = ((r0 << 1) | (r0 >> 31)) & m
+        for w in struct.unpack("<32I", bytes(s[:128])):
+            r0 = ((r0 + w) * 33) & m
+        self.assertEqual("%08x" % r0, jit_smoke.CHECKSUM)
+
+    @unittest.skipUnless(HAVE_EMU, "build/ap30emu missing")
+    def test_jit_runs_match_the_interpreter(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "s.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image_of_code(jit_smoke.CODE))
+            runs = [jit_smoke.run(EMU, img, *x) for x in (("--jit-hot", "1"), (), ("--no-jit",))]
+        self.assertTrue(all(r[0] == jit_smoke.CHECKSUM and r[1] == runs[2][1] and r[3] == 0 for r in runs), runs)
+
+    @unittest.skipUnless(HAVE_EMU, "build/ap30emu missing")
+    def test_trace_pc_inside_blocks_and_past_eight(self):
+        # --trace-pc fires at every arrival, also mid-block and at return addresses with the JIT compiling at once;
+        # the addresses that count are 9th to 12th (earlier builds kept 8 and dropped the rest without a word)
+        unused = ["0x%x" % (0x03050100 + 4 * k) for k in range(8)]          # past the program: never reached
+        hits = {0x0305000C: 2001, 0x03050026: 3004, 0x03050040: 1998, 0x03050076: 32}  # mid-block, IT, after a BL
+        arg = ",".join(unused + ["0x%x" % a for a in hits])
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "s.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image_of_code(jit_smoke.CODE))
+            for extra in (["--jit-hot", "1"], ["--no-jit"]):
+                p = subprocess.run(EMU + [img, "--headless", "--until", "0.2s", "--trace-pc", arg] + extra,
+                                   capture_output=True, text=True, timeout=600)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                seen = collections.Counter(int(x, 16) for x in re.findall(r"coreA: at (0x[0-9a-f]{8})", p.stderr))
+                self.assertEqual(dict(seen), hits, extra)
+            p = subprocess.run(EMU + [img, "--headless", "--until", "0.1s",
+                                      "--trace-pc", ",".join("0x%x" % (0x03050100 + 4 * k) for k in range(33))],
+                               capture_output=True, text=True, timeout=600)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("--trace-pc: at most 32 addresses", p.stderr)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Inputs(unittest.TestCase):
     def test_wheel_steps(self):
         rc, log = run_script(WHEEL_DECODER, "0.5s wheel +3\n1s wheel -2\n1.5s quit\n")
@@ -1010,15 +1205,15 @@ class Inputs(unittest.TestCase):
 
     def test_config_roundtrip_and_errors(self):
         with tempfile.TemporaryDirectory() as d:
-            out = subprocess.run([EMU, "--print-config"], capture_output=True, text=True).stdout
+            out = subprocess.run([*EMU, "--print-config"], capture_output=True, text=True).stdout
             cfg = os.path.join(d, "c.toml")
             with open(cfg, "w") as f:
                 f.write(out.replace('a             = ["X"]', 'a             = ["K", "L"]'))
-            again = subprocess.run([EMU, "--config", cfg, "--print-config"], capture_output=True, text=True).stdout
+            again = subprocess.run([*EMU, "--config", cfg, "--print-config"], capture_output=True, text=True).stdout
             self.assertIn('a             = ["K", "L"]', again)
             with open(cfg, "w") as f:
                 f.write("[keys]\nfly = \"F\"\n")
-            p = subprocess.run([EMU, "--config", cfg, "--print-config"], capture_output=True, text=True)
+            p = subprocess.run([*EMU, "--config", cfg, "--print-config"], capture_output=True, text=True)
             self.assertEqual(p.returncode, 1)
             self.assertIn("unknown action", p.stderr)
 

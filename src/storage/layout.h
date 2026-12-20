@@ -19,6 +19,11 @@ uint64_t fat32_size_for_dir(const char *dir);
 int fat32_make_volume_from_dir(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off, const char *dir,
                                char *err, int errlen, unsigned *files);
 
+/* MBR + exFAT (exfat.c) holding a copy of the host directory tree (dir NULL: empty); cluster_bytes 0 = Microsoft's
+ * default for the size; files and folders contiguous with NoFatChain */
+int exfat_make_volume_from_dir(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off, const char *dir,
+                               unsigned cluster_bytes, char *err, int errlen, unsigned *files);
+
 /* AP30 internal flash (SD-NAND, 983 040 sectors), AP30 storage.md § Partition and flash map:
  *   physical 0x40 + 0x400*i  IDB copies 0..4: only sector 1 (tag "NANO" at +0x0a, system zone MiB at +0x02)
  *   physical 0x2000          FW1 = the image      physical 0x11000  FW2 = the same image

@@ -13,6 +13,7 @@
 #include "usbip.h"
 #include "host_int.h"
 #include "../soc/soc.h"
+#include "../soc/usbotg.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -117,7 +118,7 @@ static void device_record(usbip_t *u, uint8_t *p)
     snprintf((char *)p + 256, 32, BUSID);
     put32(p + 288, 1);                           /* busnum */
     put32(p + 292, 1);                           /* devnum = the address the server gave it */
-    put32(p + 296, 3);                           /* USB_SPEED_HIGH */
+    put32(p + 296, usbotg_speed(u->s) == 0 ? 3 : usbotg_speed(u->s) == 1 ? 2 : 1);   /* USB_SPEED_HIGH / FULL / LOW */
     put16(p + 300, (uint32_t)(d[8] | d[9] << 8));
     put16(p + 302, (uint32_t)(d[10] | d[11] << 8));
     put16(p + 304, (uint32_t)(d[12] | d[13] << 8));

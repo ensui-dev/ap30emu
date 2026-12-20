@@ -17,10 +17,25 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   in (F5, `vbus on`) on the stock firmware brings up its USB Mode menu; File Transfer enumerates as the real player
   (`071b:3203`, two drives) and the log lists what the computer found: descriptors, each drive's name and size, its
   partition table. The default stays `charger`.
+* ARM64 JIT: Linux AArch64 and Apple silicon Macs now compile hot code to host code as x86-64 hosts do (same blocks,
+  same exactness: results identical to `--no-jit`). `--jit-hot N` compiles after N arrivals (1 = at once, for tests);
+  `tests/jit_smoke.py` checks a JIT against the interpreter without binutils or firmware images, and CI runs the tests
+  on an ARM64 runner too. The test scripts take another emulator command from `$AP30EMU` (e.g. through qemu-user).
 * USB/IP: `--usbip [ADDR:]PORT` exports the player's USB device to a real computer, which attaches it as if it were
   plugged in (Linux: `usbip attach -r 127.0.0.1 -b 1-1`): the stock firmware's File Transfer drives then show up as
   disks. Headless runs keep to wall time while it is on.
+* microSD cards from `--sd-dir` (or the blank `--microsd`) can be exFAT: `--sd-fs exfat[:CLUSTER]` (cluster size
+  such as 32K or 128K, default by card size; files and folders contiguous with NoFatChain, as a desktop system writes
+  them). Checked with fsck.exfat and an independent reader in the tests; the stock firmware plays from it and Aerogel
+  boots, writes and leaves it clean.
+* `--sd-read-latency m6a|US`: the microSD's read access time before a command's first block. `m6a` is fitted to the
+  card MUNIX M6a measured (single-block reads 11.19 ms / 905 us / 730 us at 400 kHz / 24 MHz / 48 MHz; emulated
+  11.19 ms / 899 us / 732 us); the default stays 100 us, which is what the internal flash measures.
+* USB enumerates at the speed the firmware asks for (DCFG.DevSpd): Aerogel's full-speed USB storage mode now works
+  with `--usb pc` and `--usbip` (one drive: the microSD).
 * `--trace-dev NAME[,NAME]` logs every register access to the named devices.
+* `--trace-pc` takes up to 32 addresses (was 8) and refuses more with an error; addresses past the eighth used to
+  be dropped silently, so they looked as if the code never ran there.
 * Input scripts: `battery MV` sets the battery voltage during a run, `battery MV TIME` changes it linearly over TIME
   (10 ms steps), so low-battery paths that start mid-session can be tested. `--battery` only set it at start-up.
 * `--profile` counted a core as busy far too often while both cores ran: every time slice, even one of ~50 cycles,

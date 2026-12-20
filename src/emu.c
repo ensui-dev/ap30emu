@@ -293,6 +293,10 @@ void emu_report(emu_t *e)
             emu_log(e, LOG_INFO, "%s: %llu countdown-loop passes skipped (%.1f %% of the instructions)", c->name,
                     (unsigned long long)c->loops_skipped, 200.0 * (double)c->loops_skipped / (double)(c->insn_count ? c->insn_count : 1));
     }
+    uint64_t jb, jbytes;
+    jit_stats(&jb, &jbytes);
+    if (jb) emu_log(e, LOG_DEBUG, "JIT: %llu blocks compiled, %llu KiB of host code", (unsigned long long)jb,
+                    (unsigned long long)(jbytes >> 10));
     if (e->nhwwarn) {
         emu_log(e, LOG_WARN, "%u kind(s) of hardware warning:", e->nhwwarn);
         for (unsigned i = 0; i < e->nhwwarn; i++)

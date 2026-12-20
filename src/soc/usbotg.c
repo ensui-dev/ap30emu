@@ -14,7 +14,8 @@
  *  - one transmit FIFO per IN endpoint (sizes from GNPTXFSIZ / DIEPTXFn); an IN token takes min(MPS, bytes left)
  *    from it, or NAKs while a whole packet is not there yet (DIEPINT.INTknTXFEmp);
  *  - NAK / STALL / endpoint enable / disable, SETUP sets NAK on both directions of EP0 and clears STALL;
- *  - bus reset (USBRst) and enumeration at high speed (EnumDone, DSTS.EnumSpd = 0), DSTS frame number from time;
+ *  - bus reset (USBRst) and enumeration (EnumDone) at the speed DCFG.DevSpd asks for (DSTS.EnumSpd), the DSTS frame
+ *    number from time;
  *  - suspend (ErlySusp + USBSusp) when the host leaves the bus idle for 3 ms after the pull-up comes on, as it does
  *    during its connect debounce [USB 2.0 7.1.7.3 / 7.1.7.6]; the stock firmware's attach detection waits for it.
  * Not modelled: host mode, DMA, SOF interrupts, suspend / resume / remote wake-up, isochronous timing, LPM.
@@ -95,7 +96,8 @@ typedef struct usbotg {
 
     bool irq_level;
     bool touched;                                /* the firmware has accessed the controller since reset */
-    bool enumerated;                             /* bus reset done at high speed */
+    bool enumerated;                             /* bus reset done */
+    uint8_t enum_spd;                            /* DSTS.EnumSpd: 0 high speed, 1 / 3 full speed, 2 low speed */
     uint64_t t_enum;                             /* time of EnumDone (frame numbers count from here) */
     uint64_t packets_in, packets_out, setups;
 } usbotg_t;
@@ -380,8 +382,9 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
     case 0x800: r = u->dcfg; break;
     case 0x804: r = u->dctl; break;
     case 0x808: {
-        uint64_t fn = u->enumerated ? (core_now(c) - u->t_enum) / (125 * PS_PER_US) : 0;
-        r = (uint32_t)((fn & 0x3FFF) << 8);      /* EnumSpd 0 = high speed */
+        uint64_t frame = u->enum_spd ? PS_PER_MS : 125 * PS_PER_US;   /* (micro)frames since the reset */
+        uint64_t fn = u->enumerated ? (core_now(c) - u->t_enum) / frame : 0;
+        r = (uint32_t)((fn & 0x3FFF) << 8) | ((uint32_t)u->enum_spd << 1);
         break;
     }
     case 0x810: r = u->diepmsk; break;
@@ -506,10 +509,12 @@ void usbotg_bus_reset(soc_t *s, bool start)
         u->ginnak = u->goutnak = false;
         emu_log(s->emu, LOG_DEBUG, "usb: bus reset");
     } else {
+        static const uint8_t spd[4] = { 0, 1, 2, 3 };   /* DCFG.DevSpd: HS, FS (HS PHY), LS, FS (48 MHz) */
+        u->enum_spd = spd[u->dcfg & 3];
         u->enumerated = true;
         u->t_enum = emu_now(s->emu);
         u->gintsts |= GI_ENUMDONE;
-        emu_log(s->emu, LOG_DEBUG, "usb: enumerated at high speed");
+        emu_log(s->emu, LOG_DEBUG, "usb: enumerated at %s speed", u->enum_spd == 0 ? "high" : u->enum_spd == 2 ? "low" : "full");
     }
     update(u);
 }
@@ -530,6 +535,12 @@ void usbotg_detach(soc_t *s)
     u->gotgint |= 1u << 2;                       /* session end detected */
     update(u);
     (void)s;
+}
+
+unsigned usbotg_speed(soc_t *s)
+{
+    (void)s;
+    return g_usb.enum_spd == 0 ? 0 : g_usb.enum_spd == 2 ? 2 : 1;
 }
 
 unsigned usbotg_mps(soc_t *s, unsigned ep, bool in)

@@ -35,7 +35,12 @@ unsigned dc_jop(exec_fn fn);
 uint32_t dc_expand_imm(uint32_t h1, uint32_t h2);
 unsigned dc_it_step(core_t *c, uint32_t h1, uint32_t h2);   /* an instruction inside an IT block */          /* Thumb-2 modified immediate (no carry) */
 
-/* ---- JIT (jit_x64.c; stubs elsewhere) ---- */
+/* ---- JIT (jit_x64.c or jit_arm64.c by host; stubs in jit_x64.c elsewhere) ---- */
+#if defined(__x86_64__) && (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__))
+#define JIT_X64 1
+#elif defined(__aarch64__) && (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__))
+#define JIT_ARM64 1
+#endif
 struct jit_block;
 /* run compiled code from c->r[15]: 0 = left normally (c->r[15] is the next PC), 1 = the next instructions must run
  * in the interpreter (the cycle target falls inside a straight run), -1 = no block here */

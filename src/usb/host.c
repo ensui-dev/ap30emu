@@ -77,7 +77,12 @@ struct usbhost {
 #define LOGI(h, ...) emu_log((h)->e, LOG_INFO, "usb host: " __VA_ARGS__)
 #define LOGD(h, ...) emu_log((h)->e, LOG_DEBUG, "usb host: " __VA_ARGS__)
 
-static emu_time_t wire_ps(unsigned bytes) { return PS_PER_US + (emu_time_t)bytes * 16667; }   /* 480 Mbit/s */
+static unsigned g_speed;                         /* of the device being talked to: 0 high, 1 full, 2 low */
+static emu_time_t wire_ps(unsigned bytes)        /* a packet on the wire: 480 / 12 / 1.5 Mbit/s */
+{
+    return g_speed == 0 ? PS_PER_US + (emu_time_t)bytes * 16667 : g_speed == 1 ? 5 * PS_PER_US + (emu_time_t)bytes * 666667
+           : 40 * PS_PER_US + (emu_time_t)bytes * 5333333;
+}
 
 static void at(usbhost_t *h, emu_time_t t) { event_schedule(h->e, &h->ev, t); }
 static void after(usbhost_t *h, emu_time_t dt) { at(h, emu_now(h->e) + dt); }
@@ -159,13 +164,13 @@ static void transact(usbhost_t *h)
             if (r == USB_ACK) complete = true;
         }
     } else if (x->kind == X_BULK_IN) {
-        mps = h->ep_mps[1][x->ep & 15] ? h->ep_mps[1][x->ep & 15] : 512;
+        mps = h->ep_mps[1][x->ep & 15] ? h->ep_mps[1][x->ep & 15] : g_speed ? 64 : 512;
         unsigned want = x->len - x->done < mps ? x->len - x->done : mps;
         r = usbotg_in(s, x->ep, x->buf + x->done, want, &n);
         cost = wire_ps(n);
         if (r == USB_ACK) { x->done += n; if (n < mps || x->done >= x->len) complete = true; }
     } else {
-        mps = h->ep_mps[0][x->ep & 15] ? h->ep_mps[0][x->ep & 15] : 512;
+        mps = h->ep_mps[0][x->ep & 15] ? h->ep_mps[0][x->ep & 15] : g_speed ? 64 : 512;
         unsigned chunk = x->len - x->done < mps ? x->len - x->done : mps;
         bool zlp_now = x->done >= x->len && x->len;
         r = usbotg_out(s, x->ep, x->buf + x->done, zlp_now ? 0 : chunk);
@@ -466,8 +471,9 @@ static void enum_next(usbhost_t *h, int res)
         control(h, 0x80, 6, 0x0100, 0, 18, h->dev, enum_next, 2 * PS_PER_MS);
         break;
     case 3:
-        LOGI(h, "device %04x:%04x, USB %x.%02x, class %02x, EP0 %u bytes, release %x.%02x, %u configuration(s)",
-             h->dev[8] | h->dev[9] << 8, h->dev[10] | h->dev[11] << 8, h->dev[3], h->dev[2], h->dev[4], h->dev[7],
+        LOGI(h, "device %04x:%04x at %s speed, USB %x.%02x, class %02x, EP0 %u bytes, release %x.%02x, %u configuration(s)",
+             h->dev[8] | h->dev[9] << 8, h->dev[10] | h->dev[11] << 8, g_speed == 0 ? "high" : g_speed == 1 ? "full" : "low",
+             h->dev[3], h->dev[2], h->dev[4], h->dev[7],
              h->dev[13], h->dev[12], h->dev[17]);
         control(h, 0x80, 6, 0x0200, 0, 9, h->cfg, enum_next, 20 * PS_PER_US);
         break;
@@ -590,6 +596,7 @@ static void tick(emu_t *e, void *arg)
         after(h, 10 * PS_PER_MS);
         break;
     case H_RECOVERY:
+        g_speed = usbotg_speed(h->s);
         h->state = H_RUN;
         h->step = 0;
         h->mps0 = 64;

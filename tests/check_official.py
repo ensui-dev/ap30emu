@@ -16,6 +16,7 @@ sample for sample, and the tone as MP3 (IMDCT36 and SYNTH). Frames are compared 
 outside a temporary directory, nothing printed but pass / fail and counts)."""
 import math
 import os
+import shlex
 import re
 import shutil
 import struct
@@ -25,7 +26,10 @@ import tempfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EMU = os.path.join(HERE, "..", "build", "ap30emu")
+# the emulator: build/ap30emu, or the command in $AP30EMU (e.g. "qemu-aarch64-static /path/ap30emu" to run
+# another host's build); a list, so call sites use [*EMU, ...]
+EMU = shlex.split(os.environ["AP30EMU"]) if os.environ.get("AP30EMU") else [os.path.join(HERE, "..", "build", "ap30emu")]
+HAVE_EMU = bool(os.environ.get("AP30EMU")) or os.path.exists(EMU[0])
 
 
 def pixels(path):
@@ -154,7 +158,7 @@ def run(image, d, until, script, extra=()):
     sc = os.path.join(d, "in.txt")
     with open(sc, "w") as f:
         f.write(script)
-    p = subprocess.run([EMU, image, "--headless", "--until", until, "--input", sc, "--persist", d] + list(extra),
+    p = subprocess.run([*EMU, image, "--headless", "--until", until, "--input", sc, "--persist", d] + list(extra),
                        capture_output=True, text=True, errors="replace", timeout=1200)
     return p.returncode, p.stderr
 
@@ -194,7 +198,7 @@ def codecs(image, d, allowed=frozenset()):
         mk(music)
         with open(os.path.join(k, "in.txt"), "w") as fh:
             fh.write(PLAY)
-        procs[kind] = subprocess.Popen([EMU, image, "--headless", "--until", "36s", "--input", os.path.join(k, "in.txt"),
+        procs[kind] = subprocess.Popen([*EMU, image, "--headless", "--until", "36s", "--input", os.path.join(k, "in.txt"),
                                         "--persist", k, "--sd-dir", music, "--wav", os.path.join(k, "out.wav")],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
     warn, gaps = {}, {}

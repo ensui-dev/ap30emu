@@ -105,7 +105,8 @@ struct core {
     uint32_t data2_ramoff;
     bool unalign_trp;                            /* CCR.UNALIGN_TRP: misaligned accesses take the slow path */
     unsigned ntrace;                             /* --trace-pc: addresses that log the registers when reached */
-    uint32_t trace_pc[8];
+#define CPU_MAX_TRACE 32
+    uint32_t trace_pc[CPU_MAX_TRACE];
     unsigned trace_hits;
     uint64_t run_target;                         /* cycle target of the current exec_run (busy-loop skipping) */
     uint64_t loops_skipped;                      /* countdown-loop passes skipped */

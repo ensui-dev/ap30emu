@@ -217,6 +217,12 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   official-firmware checks pass. Most of the remaining cost is per instruction in the handlers and the
   flush/check of the complex path; the next step is a JIT built on these classes.
 * 2026-11-27, JIT (x86-64; src/cpu/jit_x64.c, own code; --no-jit for the interpreter, other hosts interpret).
+  2026-12-20: src/cpu/jit_arm64.c, the same blocks and exits for AArch64 hosts (Linux, macOS with MAP_JIT and
+  per-thread write protection, the instruction cache flushed after each block). Guest flags stay bytes in core_t;
+  AArch64's NZCV after ADDS / SUBS has the guest's meaning, so CSET takes them and a guest condition is tested by
+  MSR NZCV + B.cond on the same code. Verified under qemu-user (no ARM64 hardware here): the unit tests with every
+  emulator run on the AArch64 build, tests/jit_smoke.py, official boots and the MUNIX checks with --jit-hot 1;
+  instruction counts, frames and WAVs identical to --no-jit. CI runs the tests on an ARM64 runner.
   Blocks start at branch targets reached 8 times and run straight through the decoded entries (up to 48
   instructions): DC_SIMPLE instructions become inline x86 on the guest registers and flag bytes in core_t (ADD /
   SUB / CMP set the bytes with SETcc; ARM C after a subtraction is NOT borrow); B, BL, B.W, B<c> and CBZ / CBNZ
@@ -362,6 +368,15 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   8523): the microSD's slower PIO on the device is not explained by a per-block pause (its DMA rate would drop
   too) and is left open [?]. The official firmware reads storage a little slower, so the regression baseline
   moves: three-run scenario coreA 1677222727 / 942730317 / 2454641282, coreB 6974290, WAV 9cbf4fd446b82670.
+* 2026-12-20, exFAT cards and read latency (prompted by third-party firmware whose cover decoder re-walked a path
+  every slice and ran 2-3x slower on a device with an exFAT card than emulated). src/storage/exfat.c builds exFAT volumes from
+  the public specification (boot regions with checksum, one FAT holding chains only for the bitmap, up-case table and
+  root; files and folders contiguous with NoFatChain; up-case table generated from Unicode simple mappings by
+  tools/gen_exfat_upcase.py); `--sd-fs exfat[:CLUSTER]`. Checked by fsck.exfat and by an independent reader in
+  run_tests (set checksums, name hashes, every byte). `--sd-read-latency m6a` sets the microSD's first-block access
+  time to a fit of MUNIX M6a R1's PIO CMD17 means (805 us + 198 clocks, High Speed 650 us + 198 clocks): emulated
+  11189 / 899 / 732 us at 400 kHz / 24 MHz / 48 MHz against 11190 / 905 / 730 measured. Off by default (100 us,
+  which the internal flash matches) so existing timings stay comparable; one card measured, other cards differ.
 * 2026-11-30, JIT indirect exits: after a handler that moved the PC (BX, POP / LDM with PC through the handler,
   LDR PC, exception entry) once every exit check has passed, and after the inline POP / LDM with PC, the block
   looks the new PC up in the block table at run time (same mapping, fetch-wait and cycle-target checks as a

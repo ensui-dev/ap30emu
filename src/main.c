@@ -55,9 +55,13 @@ static const char USAGE[] =
         "  --wav FILE          write the DAC output to FILE (32-bit float stereo WAV; a rate change starts FILE-2.wav)\n"
         "  --no-audio          no sound in the window\n"
         "  --rtc \"Y-M-D H:M:S\" RTC time at power-on (default: the host's local time)\n"
-        "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (debugging)\n"
+        "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (up to 32; debugging)\n"
         "  --watch A[,A..]     log every CPU store that changes one of these words (up to 16; debugging; slow)\n"
         "  --sd-dir DIR        microSD card built from a host directory (FAT32, long names; implies --microsd)\n"
+        "  --sd-read-latency L microSD read access time before a command's first block: m6a (fitted to the card MUNIX M6a\n"
+        "                      measured: ~0.9 / 0.73 ms per single-block read at 24 / 48 MHz) or microseconds (default 100)\n"
+        "  --sd-fs FS          file system of the built card (--sd-dir, --microsd): fat32 (default) or exfat[:CLUSTER]\n"
+        "                      (cluster size such as 32K or 128K; default by card size; files contiguous, NoFatChain)\n"
         "  --export-sd FILE / --export-emmc FILE   at exit, write the card / internal flash as seen by the\n"
         "                      firmware (base + its writes) to a sparse raw image\n"
         "  --profile FILE      write core A / B PC samples (every 997 running cycles) as 'core pc' lines\n"
@@ -75,7 +79,8 @@ static const char USAGE[] =
         "  --gif FILE          record the screen as an animated GIF, 25 frames per emulated second (headless)\n"
         "  --dump-every T:PREFIX  write the panel picture every T of emulated time as PREFIXnnnnnn.png\n"
         "                      (T = scan: at the end of every panel scan pass)\n"
-        "  --no-jit            interpreter only (default on x86-64: hot code is compiled to host code)\n"
+        "  --no-jit            interpreter only (default on x86-64 and ARM64: hot code is compiled to host code)\n"
+        "  --jit-hot N         compile a block after N arrivals (default 8; 1 = at once, for testing the JIT)\n"
         "  --ram-init MODE     RAM at power-on: zero (default) or random[:SEED] (noise, as on a device: finds\n"
         "                      reads of never-written RAM; the same seed gives the same run)\n"
         "  --no-tearing        show panel memory directly (default: rows appear as the 59.9 Hz scan reaches them)\n"
@@ -186,11 +191,15 @@ int main(int argc, char **argv)
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
     double speed = 0;
+    bool sd_exfat = false, sd_access_m6a = false;
+    unsigned sd_access_us = 0;
+    unsigned sd_cluster = 0;
     const char *usb_end = "charger", *trace_devs = 0, *usbip_addr = 0;
     bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
     const char *profile_path = 0;
     const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *export_path[2] = { 0, 0 };
     bool no_audio = false, no_tearing = false, no_jit = false;
+    int jit_hot = 0;
     long long rtc_secs = -1;
     const char *config_path = 0, *input_path = 0, *emmc_path = 0, *sd_path = 0, *persist = 0, *sd_dir = 0;
     gui_opts_t go = { .zoom = 3, .overlays = 0, .speed = 1.0, .until = 0 };
@@ -227,6 +236,28 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--emmc") && v) { emmc_path = v; i++; }
         else if (!strcmp(a, "--sd") && v) { sd_path = v; microsd = true; i++; }
         else if (!strcmp(a, "--sd-dir") && v) { sd_dir = v; microsd = true; i++; }
+        else if (!strcmp(a, "--sd-read-latency") && v) {
+            char *end;
+            if (!strcmp(v, "m6a")) sd_access_m6a = true;
+            else if ((sd_access_us = (unsigned)strtoul(v, &end, 10)) == 0 || *end || sd_access_us > 1000000)
+                return fail("--sd-read-latency: m6a or microseconds (1 to 1000000), not \"%s\"", v);
+            i++;
+        }
+        else if (!strcmp(a, "--sd-fs") && v) {
+            if (!strcmp(v, "fat32")) sd_exfat = false;
+            else if (!strncmp(v, "exfat", 5) && (!v[5] || v[5] == ':')) {
+                sd_exfat = true;
+                if (v[5]) {
+                    char *end;
+                    unsigned long k = strtoul(v + 6, &end, 10);
+                    if (*end == 'K' || *end == 'k') { k <<= 10; end++; }
+                    else if (*end == 'M' || *end == 'm') { k <<= 20; end++; }
+                    if (*end || !k) return fail("--sd-fs: a cluster size like exfat:32K, not \"%s\"", v);
+                    sd_cluster = (unsigned)k;
+                }
+            } else return fail("--sd-fs: fat32 or exfat[:CLUSTER], not \"%s\"", v);
+            i++;
+        }
         else if (!strcmp(a, "--export-sd") && v) { export_path[0] = v; i++; }
         else if (!strcmp(a, "--export-emmc") && v) { export_path[1] = v; i++; }
         else if (!strcmp(a, "--persist") && v) { persist = v; i++; }
@@ -239,6 +270,11 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--no-audio")) no_audio = true;
         else if (!strcmp(a, "--no-tearing")) no_tearing = true;
         else if (!strcmp(a, "--no-jit")) no_jit = true;
+        else if (!strcmp(a, "--jit-hot") && v) {
+            jit_hot = atoi(v);
+            if (jit_hot < 1 || jit_hot > 254) return fail("--jit-hot: a number from 1 to 254, not \"%s\"", v);
+            i++;
+        }
         else if (!strcmp(a, "--rtc") && v) {
             struct tm tm = { 0 };
             if (sscanf(v, "%d-%d-%d %d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min,
@@ -372,6 +408,7 @@ bad:
     e->log_level = log_level;
     e->strict = strict;
     e->no_jit = no_jit;
+    if (jit_hot) e->jit_hot = (unsigned)jit_hot;
     if (quantum) e->quantum = quantum;
     if (logpath && !(e->logf = fopen(logpath, "w"))) { perror(logpath); return 1; }
     g_window = !headless;
@@ -411,14 +448,19 @@ bad:
         uint64_t n = fat32_size_for_dir(sd_dir);
         unsigned nfiles = 0;
         disks[0] = disk_new("microSD", n);
-        if (fat32_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, derr, sizeof derr, &nfiles)) {
+        int brc = sd_exfat ? exfat_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, sd_cluster, derr, sizeof derr, &nfiles)
+                           : fat32_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, derr, sizeof derr, &nfiles);
+        if (brc) {
             fail("the microSD folder (--sd-dir): %s", derr);
             return 1;
         }
-        emu_log(e, LOG_INFO, "microSD: %u files from %s, %llu MiB card", nfiles, sd_dir, (unsigned long long)(n >> 11));
+        emu_log(e, LOG_INFO, "microSD: %u files from %s, %llu MiB card (%s)", nfiles, sd_dir, (unsigned long long)(n >> 11),
+                sd_exfat ? "exFAT" : "FAT32");
     } else {
         disks[0] = disk_new("microSD", 2097152);                 /* 1 GiB */
-        fat32_make_volume(disks[0], 0, 2097152, 8192, "MICROSD");
+        if (!sd_exfat) fat32_make_volume(disks[0], 0, 2097152, 8192, "MICROSD");
+        else if (exfat_make_volume_from_dir(disks[0], 0, 2097152, 8192, 0, sd_cluster, derr, sizeof derr, 0))
+            return fail("the microSD card (--sd-fs): %s", derr);
     }
     for (int k = 0; k < 2; k++) {
         if (persist) {
@@ -436,6 +478,18 @@ bad:
         /* pause between the blocks of a multi-block read: fitted to MUNIX M6b R1's DMA rates (2 MiB as 16 x 256
          * sectors, 4-bit 48 MHz HS: internal 19.8 MB/s, the one measured microSD 18.9 MB/s) [measured fit] */
         cards[k].block_gap_ps = k ? 3000 * 1000ull : 4100 * 1000ull;   /* ps */
+        /* read access time of a command's first block: 100 us [?]; the internal flash measures so (MUNIX M6a R1:
+         * CMD17 185 / 160 us at 24 / 48 MHz, emulated 183 / 175). --sd-read-latency sets the microSD's. */
+        cards[k].access_ps[0] = cards[k].access_ps[1] = 100 * PS_PER_US;
+        if (!k && sd_access_m6a) {
+            /* fitted to the microSD MUNIX M6a R1 measured (CMD17 11190 / 905 / 730 us at 400 kHz, 24 MHz and 48 MHz
+             * High Speed, PIO): 805 us + 198 card clocks in default speed mode, 650 us + 198 clocks in High Speed;
+             * M6A emulated with it: 11189 / 899 / 732 us. The internal flash keeps 100 us (measured as above). */
+            cards[k].access_ps[0] = 805 * PS_PER_US;
+            cards[k].access_ps[1] = 650 * PS_PER_US;
+            cards[k].access_clk = 198;
+        } else if (!k && sd_access_us)
+            cards[k].access_ps[0] = cards[k].access_ps[1] = (uint64_t)sd_access_us * PS_PER_US;
         s->card[k] = &cards[k];
     }
     s->card_present[1] = true;
@@ -459,8 +513,11 @@ bad:
         char *end;
         unsigned long a = strtoul(p, &end, 0);
         if (end == p) { fprintf(stderr, "ap30emu: --trace-pc: bad address list\n"); return 1; }
-        for (int k = 0; k < 2; k++)
-            if (e->core[k].ntrace < 8) e->core[k].trace_pc[e->core[k].ntrace++] = (uint32_t)a & ~1u;
+        for (int k = 0; k < 2; k++) {
+            if (e->core[k].ntrace >= CPU_MAX_TRACE)
+                return fail("--trace-pc: at most %d addresses (more were given)", CPU_MAX_TRACE);
+            e->core[k].trace_pc[e->core[k].ntrace++] = (uint32_t)a & ~1u;
+        }
         p = *end == ',' ? end + 1 : end;
     }
     FILE *gt = 0;

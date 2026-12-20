@@ -11,6 +11,7 @@ import argparse
 import array
 import math
 import os
+import shlex
 import re
 import subprocess
 import sys
@@ -19,7 +20,10 @@ import tempfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EMU = os.path.join(HERE, "..", "build", "ap30emu")
+# the emulator: build/ap30emu, or the command in $AP30EMU (e.g. "qemu-aarch64-static /path/ap30emu" to run
+# another host's build); a list, so call sites use [*EMU, ...]
+EMU = shlex.split(os.environ["AP30EMU"]) if os.environ.get("AP30EMU") else [os.path.join(HERE, "..", "build", "ap30emu")]
+HAVE_EMU = bool(os.environ.get("AP30EMU")) or os.path.exists(EMU[0])
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
 sys.path.insert(0, HERE)
 import blinktrace  # noqa: E402
@@ -27,7 +31,7 @@ import screentext  # noqa: E402
 
 
 def run(image, until, trace=None, extra=()):
-    cmd = [EMU, image, "--headless", "--until", until, "--log-level", "2"] + list(extra)
+    cmd = [*EMU, image, "--headless", "--until", until, "--log-level", "2"] + list(extra)
     if trace:
         cmd += ["--gpio-trace", trace]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)

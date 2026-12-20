@@ -24,7 +24,7 @@
 #define BIT(v, n)       (((v) >> (n)) & 1u)
 #define BITS(v, hi, lo) (((v) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1u))
 
-#if defined(__x86_64__) && (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__))
+#if defined(JIT_X64)
 #include <sys/mman.h>
 
 #define JIT_HOT 8                                /* arrivals before a block is compiled */
@@ -50,6 +50,9 @@ static uint32_t jit_epoch;
 static int jit_state;                            /* 0 = not set up, 1 = ready, -1 = unavailable */
 static ram_t *rams[32];
 static unsigned nrams;
+static uint64_t nblocks, nbytes;
+
+void jit_stats(uint64_t *blocks, uint64_t *bytes) { *blocks = nblocks; *bytes = nbytes; }
 
 /* ---- emitter ---- */
 #define OFF(f) ((int32_t)offsetof(core_t, f))
@@ -789,6 +792,8 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         exit_chain(taken[i].pc);
     }
     b->bytes = o - (uint32_t)(e0 - base) * 2;
+    nblocks++;
+    nbytes += (uint64_t)(bp - (uint8_t *)b);
     r->jit[idx] = b;
     return b;
 }
@@ -835,9 +840,10 @@ void jit_forget_ram(ram_t *r)
         if (rams[i] == r) { rams[i] = rams[--nrams]; break; }
 }
 
-#else  /* no JIT on this host */
+#elif !defined(JIT_ARM64)  /* no JIT on this host */
 
 int jit_run(core_t *c, uint64_t target, struct dc_entry *e) { (void)c; (void)target; (void)e; return -1; }
+void jit_stats(uint64_t *blocks, uint64_t *bytes) { *blocks = *bytes = 0; }
 void jit_invalidate(ram_t *r, uint32_t off, uint32_t len) { (void)r; (void)off; (void)len; }
 void jit_forget_ram(ram_t *r) { (void)r; }
 
