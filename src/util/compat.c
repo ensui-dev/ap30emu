@@ -76,11 +76,24 @@ void compat_gmtime(time_t t, struct tm *tm) { gmtime_s(tm, &t); }
 void compat_localtime(time_t t, struct tm *tm) { localtime_s(tm, &t); }
 time_t compat_timegm(struct tm *tm) { return _mkgmtime(tm); }
 
+
+uint64_t compat_monotonic_ns(void)
+{
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+}
+
+void compat_sleep_us(unsigned us) { Sleep(us >= 1000 ? us / 1000 : 1); }
+
 #else
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 int compat_open_read(const char *path) { return open(path, O_RDONLY | O_CLOEXEC); }
@@ -111,4 +124,18 @@ int compat_execv(const char *path, char *const argv[]) { return execvp(path, arg
 void compat_gmtime(time_t t, struct tm *tm) { gmtime_r(&t, tm); }
 void compat_localtime(time_t t, struct tm *tm) { localtime_r(&t, tm); }
 time_t compat_timegm(struct tm *tm) { return timegm(tm); }
+
+uint64_t compat_monotonic_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void compat_sleep_us(unsigned us)
+{
+    struct timespec ts = { (time_t)(us / 1000000u), (long)(us % 1000000u) * 1000L };
+    nanosleep(&ts, 0);
+}
+
 #endif

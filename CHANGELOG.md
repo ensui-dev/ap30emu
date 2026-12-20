@@ -17,6 +17,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   in (F5, `vbus on`) on the stock firmware brings up its USB Mode menu; File Transfer enumerates as the real player
   (`071b:3203`, two drives) and the log lists what the computer found: descriptors, each drive's name and size, its
   partition table. The default stays `charger`.
+* USB/IP: `--usbip [ADDR:]PORT` exports the player's USB device to a real computer, which attaches it as if it were
+  plugged in (Linux: `usbip attach -r 127.0.0.1 -b 1-1`): the stock firmware's File Transfer drives then show up as
+  disks. Headless runs keep to wall time while it is on.
 * `--trace-dev NAME[,NAME]` logs every register access to the named devices.
 * Input scripts: `battery MV` sets the battery voltage during a run, `battery MV TIME` changes it linearly over TIME
   (10 ms steps), so low-battery paths that start mid-session can be tested. `--battery` only set it at start-up.

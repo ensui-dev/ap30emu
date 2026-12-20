@@ -22,6 +22,7 @@
 #include "storage/disk.h"
 #include "storage/layout.h"
 #include "usb/host.h"
+#include "usb/usbip.h"
 #include "storage/sdcard.h"
 
 #ifndef AP30EMU_VERSION
@@ -42,6 +43,8 @@ static const char USAGE[] =
         "  --trace-dev NAME[,NAME]   log every register access to these devices (usb, mailbox, i2s, ...)\n"
         "  --usb pc|charger    what the USB cable leads to: a PC that enumerates the player, or a charger\n"
         "                      (default; power only)\n"
+        "  --usbip [ADDR:]PORT export the player's USB device to a real computer over USB/IP (bus id 1-1;\n"
+        "                      127.0.0.1 unless ADDR is given); headless runs then keep to wall time\n"
         "  --headphone-35 / --headphone-44 / --microsd   plugged / inserted from the start\n"
         "  --dac-hp-detect J   jack wired to the CS43198's HP_DETECT pin: none (default), 3.5 or 4.4\n"
         "  --input FILE        timed input script (see docs: '1.5s press a', '3s wheel +5', ...)\n"
@@ -183,7 +186,7 @@ int main(int argc, char **argv)
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
     double speed = 0;
-    const char *usb_end = "charger", *trace_devs = 0;
+    const char *usb_end = "charger", *trace_devs = 0, *usbip_addr = 0;
     bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
     const char *profile_path = 0;
     const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *export_path[2] = { 0, 0 };
@@ -229,6 +232,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--persist") && v) { persist = v; i++; }
         else if (!strcmp(a, "--trace-pc") && v) { trace_pcs = v; i++; }
         else if (!strcmp(a, "--trace-dev") && v) { trace_devs = v; i++; }
+        else if (!strcmp(a, "--usbip") && v) { usbip_addr = v; i++; }
         else if (!strcmp(a, "--watch") && v) { watch_addrs = v; i++; }
         else if (!strcmp(a, "--profile") && v) { profile_path = v; i++; }
         else if (!strcmp(a, "--wav") && v) { wav_path = v; i++; }
@@ -485,7 +489,12 @@ bad:
             }
         }
     }
-    usbhost_t *usbhost = !strcmp(usb_end, "pc") ? usbhost_new(s) : 0;
+    usbhost_t *usbhost = usbip_addr ? usbhost_new(s, false) : !strcmp(usb_end, "pc") ? usbhost_new(s, true) : 0;
+    usbip_t *usbip = 0;
+    if (usbip_addr) {
+        char uerr[200];
+        if (!(usbip = usbip_new(s, usbhost, usbip_addr, uerr, sizeof uerr))) return fail("%s", uerr);
+    }
     board_set_headphone(s->board, 0, cfg.hp35);
     board_set_headphone(s->board, 1, cfg.hp44);
     board_set_dac_hp_detect(s->board, cfg.dac_hp);
@@ -519,6 +528,7 @@ bad:
         i2s_report(s);
         i2s0_report(s);
         usbotg_report(s);
+        usbip_free(usbip);
         usbhost_report(usbhost);
         usbhost_free(usbhost);
         audio_close(audio);
@@ -546,8 +556,15 @@ bad:
     gif_t *gif = 0;
     emu_time_t gif_next = e->now;
     if (gif_path && !(gif = gif_open(gif_path, SCREEN_W, SCREEN_H))) return fail("%s: cannot write", gif_path);
+    uint64_t wall0 = compat_monotonic_ns();
+    emu_time_t emu0 = e->now;
     while (!e->stop && e->now < until) {
         emu_time_t step = e->now + PS_PER_MS;
+        if (usbip) {                             /* a real computer on the other end: keep to wall time */
+            uint64_t wall = compat_monotonic_ns() - wall0;
+            emu_time_t ahead = e->now - emu0 > wall * 1000ull ? e->now - emu0 - wall * 1000ull : 0;
+            if (ahead > PS_PER_MS) compat_sleep_us((unsigned)(ahead / PS_PER_US));
+        }
         for (unsigned k = 0; k < ndumps; k++)
             if (dumps[k].path && dumps[k].t > e->now && dumps[k].t < step) step = dumps[k].t;
         if (save_at.path && save_at.t > e->now && save_at.t < step) step = save_at.t;
@@ -622,6 +639,7 @@ bad:
         if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
         if (export_path[k] && disk_export(disks[k], export_path[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
     }
+    usbip_free(usbip);
     usbhost_report(usbhost);
     usbhost_free(usbhost);
     int rc = e->exit_code;

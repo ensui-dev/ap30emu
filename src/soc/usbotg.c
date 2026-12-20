@@ -569,6 +569,9 @@ usb_res_t usbotg_out(soc_t *s, unsigned ep, const uint8_t *data, unsigned len)
     if (!(e->ctl & EP_ENA) || (e->ctl & EP_NAKSTS) || u->goutnak || u->out_done[ep]) return USB_NAK;
     unsigned pkts = tsiz_pkts(ep, false, e->tsiz), xfer = tsiz_xfer(ep, e->tsiz), mps = ep_mps(u, ep, false);
     if (!pkts) return USB_NAK;
+    if (1 + (len + 3) / 4 + 1 > rx_depth(u))
+        emu_hwwarn(s->emu, "usb-rx-too-small", "usb: a %u-byte OUT packet on endpoint %u can never fit the %u-word "
+                   "receive FIFO (GRXFSIZ): it is NAKed for good", len, ep, rx_depth(u));
     if (!rx_room(u, 1 + (len + 3) / 4 + 1)) return USB_NAK;
     if (len > mps)
         emu_hwwarn(s->emu, "usb-babble", "usb: %u-byte OUT packet on endpoint %u with max packet size %u", len, ep, mps);

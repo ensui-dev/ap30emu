@@ -242,9 +242,9 @@ int main(void)
     while (GRSTCTL & 1) {}
     GAHBCFG = 0;                                 /* polled */
     DCFG = 0x08200000;                           /* high speed */
-    GRXFSIZ = 128;
-    GNPTXFSIZ = (16u << 16) | 128;
-    DIEPTXF1 = (128u << 16) | 144;
+    GRXFSIZ = 140;                               /* a 512-byte packet + its status entries */
+    GNPTXFSIZ = (16u << 16) | 140;
+    DIEPTXF1 = (128u << 16) | 156;
     DCTL &= ~2u;
     puts1("usbdev up\n");
 

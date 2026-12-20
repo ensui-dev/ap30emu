@@ -32,4 +32,8 @@ void    compat_gmtime(time_t t, struct tm *tm);
 void    compat_localtime(time_t t, struct tm *tm);
 time_t  compat_timegm(struct tm *tm);
 
+/* wall time for pacing: a monotonic clock in ns, and a sleep */
+uint64_t compat_monotonic_ns(void);
+void    compat_sleep_us(unsigned us);
+
 #endif

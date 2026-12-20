@@ -27,7 +27,8 @@ Status: **in development**, steps a-h of [docs/architecture.md](docs/architectur
   ALAC decode bit-exact, V1.8.3's gapless FLAC joins sample for sample (`make check-official`).
 * USB File Transfer: with `--usb pc`, plugging the cable in (F5, `vbus on`) connects the player to a built-in PC that
   enumerates it and reads both drives (internal volume and microSD) the way a computer does; the stock firmware shows
-  its USB Mode menu and connected screen. Connecting a real computer (USB/IP) is in progress.
+  its USB Mode menu and connected screen. `--usbip PORT` connects a real computer instead: attach the player with
+  USB/IP (`usbip attach -r 127.0.0.1 -b 1-1` on Linux) and its two drives appear as disks.
 * Not yet: HIFIACC's APE filters (high-compression APE files), USB audio, Bluetooth. Window audio can stutter in heavy
   phases on a slow host; headless output, including `--wav`, is exact regardless of speed.
 

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "host.h"
+#include "host_int.h"
 #include "../soc/soc.h"
 #include "../soc/usbotg.h"
 #include "../board/board.h"
@@ -30,6 +31,8 @@ typedef struct xfer {
     unsigned len, done;
     int stage;                                   /* control: 0 SETUP, 1 data, 2 status */
     bool data_in;
+    bool zlp, zlp_sent;                          /* bulk OUT: end a transfer of whole packets with a zero-length one */
+    bool no_timeout;                             /* a client (USB/IP) times out on its own and unlinks */
     emu_time_t start;
     done_fn fn;
 } xfer_t;
@@ -43,6 +46,13 @@ struct usbhost {
     xfer_t x;
     emu_time_t t_attach;
     uint64_t naks;
+    bool probe;                                  /* built-in PC: configure and probe; else export (USB/IP) */
+    bool ready;                                  /* export: addressed, descriptors read */
+    unsigned ep_mps[2][16];                      /* [in][ep] from the configuration descriptor */
+    usbhost_done_fn api_fn;
+    void *api_ctx;
+    void (*listener)(void *ctx, bool ready);
+    void *listener_ctx;
 
     /* enumeration */
     int step;
@@ -149,18 +159,24 @@ static void transact(usbhost_t *h)
             if (r == USB_ACK) complete = true;
         }
     } else if (x->kind == X_BULK_IN) {
-        mps = usbotg_mps(s, x->ep, true);
-        if (!mps) mps = h->msc_mps_in;
+        mps = h->ep_mps[1][x->ep & 15] ? h->ep_mps[1][x->ep & 15] : 512;
         unsigned want = x->len - x->done < mps ? x->len - x->done : mps;
         r = usbotg_in(s, x->ep, x->buf + x->done, want, &n);
         cost = wire_ps(n);
         if (r == USB_ACK) { x->done += n; if (n < mps || x->done >= x->len) complete = true; }
     } else {
-        mps = h->msc_mps_out;
+        mps = h->ep_mps[0][x->ep & 15] ? h->ep_mps[0][x->ep & 15] : 512;
         unsigned chunk = x->len - x->done < mps ? x->len - x->done : mps;
-        r = usbotg_out(s, x->ep, x->buf + x->done, chunk);
-        cost = wire_ps(chunk);
-        if (r == USB_ACK) { x->done += chunk; if (x->done >= x->len) complete = true; }
+        bool zlp_now = x->done >= x->len && x->len;
+        r = usbotg_out(s, x->ep, x->buf + x->done, zlp_now ? 0 : chunk);
+        cost = wire_ps(zlp_now ? 0 : chunk);
+        if (r == USB_ACK) {
+            if (zlp_now) complete = true;
+            else {
+                x->done += chunk;
+                if (x->done >= x->len && !(x->zlp && x->len % mps == 0)) complete = true;
+            }
+        }
     }
     if (r == USB_STALL) {
         LOGD(h, "STALL (%s, ep %u, stage %d)", x->kind == X_CTRL ? "control" : "bulk", x->ep, x->stage);
@@ -171,7 +187,7 @@ static void transact(usbhost_t *h)
         h->naks++;
         h->waiting = true;
         emu_time_t limit = x->kind == X_CTRL ? 5 * PS_PER_S : 30 * PS_PER_S;
-        if (emu_now(h->e) - x->start > limit) {
+        if (!x->no_timeout && emu_now(h->e) - x->start > limit) {
             LOGI(h, "%s transfer on endpoint %u got no answer for %llu s: given up", x->kind == X_CTRL ? "control" :
                  "bulk", x->ep, (unsigned long long)(limit / PS_PER_S));
             finish(h, R_TIMEOUT);
@@ -225,6 +241,7 @@ static void log_config(usbhost_t *h)
         } else if (p[1] == 5 && p[0] >= 7) {
             static const char *type[4] = { "control", "isochronous", "bulk", "interrupt" };
             unsigned mps = p[4] | (p[5] & 7) << 8;
+            h->ep_mps[(p[2] & 0x80) ? 1 : 0][p[2] & 15] = mps;
             LOGI(h, "    endpoint 0x%02x %s %s, %u bytes", p[2], (p[2] & 0x80) ? "IN" : "OUT", type[p[3] & 3], mps);
             if ((p[3] & 3) == 2 && h->msc_if >= 0) {
                 if ((p[2] & 0x80) && h->msc_in < 0) { h->msc_in = p[2] & 15; h->msc_mps_in = mps; }
@@ -411,7 +428,15 @@ static void next_string(usbhost_t *h)
         return;
     }
     h->msc_if = h->msc_in = h->msc_out = -1;
+    memset(h->ep_mps, 0, sizeof h->ep_mps);
     log_config(h);
+    if (!h->probe) {                             /* export: the client configures the device itself */
+        h->ready = true;
+        h->state = H_IDLE;
+        LOGI(h, "ready to export, %.3f s after the cable went in", (double)(emu_now(h->e) - h->t_attach) / (double)PS_PER_S);
+        if (h->listener) h->listener(h->listener_ctx, true);
+        return;
+    }
     h->step = 10;
     control(h, 0x00, 9, h->cfg[5], 0, 0, 0, enum_next, 20 * PS_PER_US);   /* SET_CONFIGURATION */
 }
@@ -479,6 +504,68 @@ static void enum_next(usbhost_t *h, int res)
     }
 }
 
+/* ---- the API for an exporting client (USB/IP, host_int.h) --------------------------------------------------------- */
+static void api_done(usbhost_t *h, int res)
+{
+    usbhost_done_fn fn = h->api_fn;
+    h->api_fn = 0;
+    if (fn) fn(h->api_ctx, res == R_OK ? 0 : res == R_STALL ? USBHOST_STALL : USBHOST_TIMEOUT, h->x.done);
+}
+
+void usbhost_control(usbhost_t *h, const uint8_t setup[8], uint8_t *buf, usbhost_done_fn fn, void *ctx)
+{
+    control(h, setup[0], setup[1], (uint16_t)(setup[2] | setup[3] << 8), (uint16_t)(setup[4] | setup[5] << 8),
+            (uint16_t)(setup[6] | setup[7] << 8), buf, api_done, 2 * PS_PER_US);
+    h->x.no_timeout = true;
+    h->api_fn = fn;
+    h->api_ctx = ctx;
+}
+
+void usbhost_bulk(usbhost_t *h, bool in, unsigned ep, uint8_t *buf, unsigned len, bool zlp, usbhost_done_fn fn,
+                  void *ctx)
+{
+    bulk(h, in, ep, buf, len, api_done);
+    h->x.zlp = zlp;
+    h->x.no_timeout = true;
+    h->api_fn = fn;
+    h->api_ctx = ctx;
+}
+
+bool usbhost_ready(const usbhost_t *h) { return h->ready; }
+bool usbhost_busy(const usbhost_t *h) { return h->busy; }
+
+void usbhost_cancel(usbhost_t *h)
+{
+    if (!h->busy) return;
+    event_cancel(h->e, &h->ev);
+    h->busy = h->waiting = false;
+    h->api_fn = 0;
+}
+
+const uint8_t *usbhost_device_desc(const usbhost_t *h) { return h->dev; }
+const uint8_t *usbhost_config_desc(const usbhost_t *h, unsigned *len) { *len = h->cfg_len; return h->cfg; }
+
+void usbhost_set_listener(usbhost_t *h, void (*fn)(void *ctx, bool ready), void *ctx)
+{
+    h->listener = fn;
+    h->listener_ctx = ctx;
+}
+
+/* the device went away (unplugged, disconnected, reset again): a client's transfer fails, the export ends */
+static void lost(usbhost_t *h)
+{
+    if (h->busy && h->api_fn) {
+        usbhost_done_fn fn = h->api_fn;
+        h->api_fn = 0;
+        h->busy = h->waiting = false;
+        fn(h->api_ctx, USBHOST_GONE, h->x.done);
+    }
+    if (h->ready) {
+        h->ready = false;
+        if (h->listener) h->listener(h->listener_ctx, false);
+    }
+}
+
 /* ---- connection ------------------------------------------------------------------------------------------------- */
 static void tick(emu_t *e, void *arg)
 {
@@ -491,6 +578,7 @@ static void tick(emu_t *e, void *arg)
         after(h, 97 * PS_PER_MS);
         break;
     case H_DEBOUNCE:
+        lost(h);
         LOGD(h, "bus reset");
         usbotg_bus_reset(h->s, true);
         h->state = H_RESET;
@@ -532,6 +620,7 @@ static void kick(void *arg, uint64_t when)
     if (h->state >= H_BUS_IDLE && !usbotg_pullup(h->s)) {
         LOGI(h, "the device disconnected (pull-up off)");
         event_cancel(h->e, &h->ev);
+        lost(h);
         h->busy = h->waiting = false;
         h->state = H_WAIT_PULLUP;
         return;
@@ -554,15 +643,17 @@ static void on_vbus(void *ctx, bool on)
     } else if (!on && h->state != H_OFF) {
         LOGI(h, "cable out");
         event_cancel(h->e, &h->ev);
+        lost(h);
         usbotg_detach(h->s);
         h->busy = h->waiting = false;
         h->state = H_OFF;
     }
 }
 
-usbhost_t *usbhost_new(soc_t *s)
+usbhost_t *usbhost_new(soc_t *s, bool probe)
 {
     usbhost_t *h = calloc(1, sizeof *h);
+    h->probe = probe;
     h->s = s;
     h->e = s->emu;
     h->msc_if = h->msc_in = h->msc_out = -1;

@@ -22,6 +22,7 @@ ifneq ($(findstring mingw,$(TARGET)),)
 EXE     := .exe
 CFLAGS  += -D_FILE_OFFSET_BITS=64
 LDFLAGS += -static
+LDLIBS  += -lws2_32
 endif
 
 HAVE_SDL := $(if $(HEADLESS),,$(shell $(PKG_CONFIG) --exists sdl3 && echo 1))
@@ -33,7 +34,7 @@ LDLIBS  += -lm
 
 SRCS := src/main.c src/front/compose.c src/front/sdl.c src/front/input.c src/util/toml.c src/emu.c src/bus.c src/cpu/cpu.c src/cpu/exec.c src/cpu/jit_x64.c \
         src/soc/soc.c src/soc/cru.c src/soc/sysctl.c src/soc/timer.c src/soc/gpio.c \
-        src/soc/uart.c src/soc/saradc.c src/soc/pwm.c src/soc/vop.c src/soc/dmac.c src/soc/accel.c src/soc/synth_window.c src/soc/mailbox.c src/soc/usbotg.c src/usb/host.c src/soc/mshc.c src/soc/i2c.c src/soc/i2s.c src/soc/i2s0.c src/soc/acodec.c src/storage/disk.c src/storage/sdcard.c src/storage/layout.c src/board/board.c \
+        src/soc/uart.c src/soc/saradc.c src/soc/pwm.c src/soc/vop.c src/soc/dmac.c src/soc/accel.c src/soc/synth_window.c src/soc/mailbox.c src/soc/usbotg.c src/usb/host.c src/usb/usbip.c src/soc/mshc.c src/soc/i2c.c src/soc/i2s.c src/soc/i2s0.c src/soc/acodec.c src/storage/disk.c src/storage/sdcard.c src/storage/layout.c src/board/board.c \
         src/board/panel.c src/board/cs43198.c src/board/rtc.c src/front/audio.c src/loader/rkfw.c src/util/png.c src/util/gif.c src/util/compat.c src/state.c
 OBJS := $(SRCS:%.c=$(BUILD)/%.o)
 

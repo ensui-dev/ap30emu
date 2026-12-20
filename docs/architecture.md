@@ -130,6 +130,9 @@ RK312X TRM ch26, the same controller family; features from TRM ch14); src/usb/ho
 (`--usb pc`): bus idle 3 ms (the device suspends; the stock attach detection waits for that), reset, enumeration,
 a mass-storage probe of every LUN. FIFO sizes at reset are an assumption (the stock firmware never programs them and
 needs 128 words in FIFO 0). Test: tests/usbdev.c, a small mass-storage device built with arm-none-eabi-gcc.
+src/usb/usbip.c exports the device over USB/IP (protocol 1.1.1): the host addresses it and reads its descriptors,
+then relays the client's URBs one at a time through the same transfer engine; the socket is polled every emulated
+millisecond (a host event), and headless runs pace to wall time. Test: a Python USB/IP client in run_tests.py.
 
 ## Decisions (user, 2026-11-25)
 1. CPU core: own ARMv7-M interpreter in C; SDL3 for window and audio.

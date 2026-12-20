@@ -7,6 +7,9 @@ import os
 import re
 import shutil
 import struct
+import time
+import threading
+import socket
 import sys
 import unittest
 
@@ -823,6 +826,129 @@ class Usb(unittest.TestCase):
         self.assertIn("usb host: LUN 0: 64 blocks of 512 bytes", log)
         self.assertIn('usb host: LUN 0 block 0: FAT boot sector, volume label "TESTDISK   "', log)
         self.assertIn("usb host: mass storage probe done", log)
+        self.assertNotIn("hardware warning", log.lower())
+
+
+class UsbIpClient:
+    """a minimal USB/IP client (protocol 1.1.1, as the Linux kernel's usbip documents it)"""
+    def __init__(self, port):
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.seq = 0
+
+    def recv(self, n):
+        b = b""
+        while len(b) < n:
+            k = self.s.recv(n - len(b))
+            if not k:
+                raise EOFError("connection closed")
+            b += k
+        return b
+
+    def devlist(self):
+        self.s.sendall(struct.pack(">HHI", 0x0111, 0x8005, 0))
+        _, code, status, n = struct.unpack(">HHII", self.recv(12))
+        devs = []
+        for _ in range(n):
+            d = self.recv(312)
+            vid, pid = struct.unpack(">HH", d[300:304])
+            ifs = [self.recv(4)[:3] for _ in range(d[311])]
+            devs.append((d[256:288].rstrip(b"\0").decode(), vid, pid, ifs))
+        return devs
+
+    def attach(self, busid="1-1"):
+        self.s.sendall(struct.pack(">HHI", 0x0111, 0x8003, 0) + busid.encode().ljust(32, b"\0"))
+        _, code, status = struct.unpack(">HHI", self.recv(8))
+        if status == 0:
+            self.recv(312)
+        return status
+
+    def submit(self, ep, din, length, setup=b"\0" * 8, data=b"", flags=0):
+        self.seq += 1
+        self.s.sendall(struct.pack(">IIIIIIIIII", 1, self.seq, 0x10001, din, ep, flags, length, 0, 0, 0) + setup + data)
+        return self.seq
+
+    def reply(self):
+        h = self.recv(48)
+        cmd, seq, _, _, _, status, actual = struct.unpack(">IIIIIiI", h[:28])
+        return cmd, seq, status, actual
+
+    def xfer(self, ep, din, length, setup=b"\0" * 8, data=b""):
+        seq = self.submit(ep, din, length, setup, data)
+        cmd, rseq, status, actual = self.reply()
+        assert cmd == 3 and rseq == seq, (cmd, rseq, seq)
+        return status, (self.recv(actual) if din and actual else b"")
+
+
+def emu_with_usbip(img, extra=()):
+    """start the emulator with --usbip on a free port; returns (process, port, log lines)"""
+    p = subprocess.Popen([EMU, img, "--headless", "--until", "30s", "--usbip", "0"] + list(extra),
+                         stderr=subprocess.PIPE, text=True)
+    lines = []
+    port = None
+    for line in p.stderr:
+        lines.append(line)
+        m = re.search(r"usbip: listening on 127\.0\.0\.1:(\d+)", line)
+        if m:
+            port = int(m.group(1))
+        if "ready to attach" in line:
+            break
+    threading.Thread(target=lambda: lines.extend(p.stderr), daemon=True).start()
+    return p, port, lines
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and os.path.exists(EMU), "arm-none-eabi-gcc or build/ap30emu missing")
+class UsbIp(unittest.TestCase):
+    def test_a_client_attaches_and_uses_the_mass_storage_device(self):
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            p, port, lines = emu_with_usbip(img, ["--vbus"])
+            try:
+                self.assertIsNotNone(port, "".join(lines))
+                c = UsbIpClient(port)
+                self.assertEqual(c.devlist(), [("1-1", 0x1209, 0x0001, [b"\x08\x06\x50"])])
+                c.s.close()
+                c = UsbIpClient(port)
+                self.assertEqual(c.attach("2-1"), 1)
+                c.s.close()
+                c = UsbIpClient(port)
+                self.assertEqual(c.attach(), 0)
+                st, dev = c.xfer(0, 1, 18, bytes([0x80, 6, 0, 1, 0, 0, 18, 0]))
+                self.assertEqual((st, dev[8:12]), (0, bytes([0x09, 0x12, 0x01, 0x00])))
+                self.assertEqual(c.xfer(0, 0, 0, bytes([0, 9, 1, 0, 0, 0, 0, 0]))[0], 0)
+
+                def scsi(cb, length, din, data=b""):
+                    cbw = struct.pack("<IIIBBB", 0x43425355, c.seq + 1, length, 0x80 if din else 0, 0, len(cb))
+                    cbw += cb.ljust(16, b"\0")
+                    self.assertEqual(c.xfer(2, 0, 31, data=cbw)[0], 0)
+                    got = b""
+                    if length and din:
+                        st, got = c.xfer(1, 1, length)
+                        self.assertEqual(st, 0)
+                    elif length:
+                        self.assertEqual(c.xfer(2, 0, length, data=data)[0], 0)
+                    st, csw = c.xfer(1, 1, 13)
+                    self.assertEqual((st, csw[:4], csw[12]), (0, b"USBS", 0))
+                    return got
+
+                self.assertEqual(scsi(bytes([0x12, 0, 0, 0, 36, 0]), 36, True)[8:24], b"AP30EMU TEST DIS")
+                block = bytes(range(256)) * 2
+                scsi(bytes([0x2A, 0, 0, 0, 0, 5, 0, 0, 1, 0]), 512, False, block)
+                self.assertEqual(scsi(bytes([0x28, 0, 0, 0, 0, 5, 0, 0, 1, 0]), 512, True), block)
+                # an IN URB with nothing to send waits (NAK); unlinking it cancels it
+                seq = c.submit(1, 1, 13)
+                time.sleep(0.05)
+                c.s.sendall(struct.pack(">IIIII", 2, seq + 1, 0x10001, 0, 0) + struct.pack(">I", seq) + b"\0" * 24)
+                cmd, rseq, status, _ = c.reply()
+                self.assertEqual((cmd, rseq, status), (4, seq + 1, -104))
+                c.s.close()
+            finally:
+                p.terminate()
+                p.wait(timeout=10)
+        log = "".join(lines)
+        self.assertIn("usbip: device 1209:0001 attached by the client", log)
         self.assertNotIn("hardware warning", log.lower())
 
 

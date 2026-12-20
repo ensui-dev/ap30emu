@@ -8,10 +8,14 @@
 #ifndef AP30EMU_USB_HOST_H
 #define AP30EMU_USB_HOST_H
 
+#include <stdbool.h>
+
 struct soc;
 typedef struct usbhost usbhost_t;
 
-usbhost_t *usbhost_new(struct soc *s);
+/* probe: the built-in PC (configure, probe mass storage); else export mode for USB/IP: address the device, read
+ * its descriptors and leave the rest to the client */
+usbhost_t *usbhost_new(struct soc *s, bool probe);
 void usbhost_free(usbhost_t *h);
 void usbhost_report(usbhost_t *h);
 
