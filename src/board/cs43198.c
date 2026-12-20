@@ -315,10 +315,24 @@ bool cs43198_output(cs43198_t *d, emu_time_t t, double fs, int32_t l, int32_t r,
     if (pwr & (PDN_HP | PDN_ASP | PDN_XTAL)) return false;
     double att[2] = { att_at(d, 0, t), att_at(d, 1, t) };
     unsigned code = cs43198_get(d, R_ASP_SPRATE);
-    if (code < 7 && fs > 0 && fabs(fs - rate_codes[code]) > rate_codes[code] * 0.01 && !d->warned_rate) {
-        d->warned_rate = true;
-        emu_log(d->soc->emu, LOG_WARN, "CS43198: ASP_SPRATE says %d Hz but LRCK runs at %.0f Hz (DS: the code must "
-                "match; the DS lists 32-384 kHz only)", rate_codes[code], fs);
+    bool bad = code < 7 && fs > 0 && fabs(fs - rate_codes[code]) > rate_codes[code] * 0.01;
+    if (bad) {
+        if (!d->rate_bad) {                      /* a stretch starts: the first three are logged as they come */
+            d->rate_bad = true;
+            d->rate_bad_t0 = t;
+            if (++d->rate_bad_runs <= 3)
+                emu_log(d->soc->emu, LOG_WARN, "CS43198: ASP_SPRATE says %d Hz but LRCK runs at %.0f Hz (DS: the code "
+                        "must match; the DS lists 32-384 kHz only)", rate_codes[code], fs);
+        }
+        d->rate_bad_t1 = t;
+        d->rate_bad_frames++;
+    } else if (d->rate_bad && fs > 0) {          /* a stretch ends */
+        d->rate_bad = false;
+        emu_time_t len = d->rate_bad_t1 - d->rate_bad_t0;
+        if (len > d->rate_bad_longest) d->rate_bad_longest = len;
+        if (d->rate_bad_runs <= 3)
+            emu_log(d->soc->emu, LOG_INFO, "CS43198: ASP_SPRATE and LRCK agree again (%.0f Hz) after %.3f ms", fs,
+                    (double)len / PS_PER_MS);
     }
     uint8_t va = cs43198_get(d, R_VOL_A), vb = cs43198_get(d, R_VOL_B), hp = cs43198_get(d, R_HP_CTL);
     double fullscale = (((hp >> 4) & 3) == 3) ? 1.0 : 0.705;     /* 2 Vrms (+1 dB) vs 1.41 Vrms */
@@ -330,4 +344,14 @@ bool cs43198_output(cs43198_t *d, emu_time_t t, double fs, int32_t l, int32_t r,
     *ol = (float)(sl * ga);
     *or_ = (float)(sr * gb);
     return true;
+}
+
+void cs43198_report(cs43198_t *d)
+{
+    if (!d->rate_bad_runs) return;
+    emu_time_t longest = d->rate_bad_longest;
+    if (d->rate_bad && d->rate_bad_t1 - d->rate_bad_t0 > longest) longest = d->rate_bad_t1 - d->rate_bad_t0;
+    emu_log(d->soc->emu, LOG_INFO, "CS43198: ASP_SPRATE and LRCK disagreed in %u stretch(es), %llu frames, the "
+            "longest %.3f ms; %s", d->rate_bad_runs, (unsigned long long)d->rate_bad_frames, (double)longest / PS_PER_MS,
+            d->rate_bad ? "still disagreeing at the end" : "agreeing at the end");
 }

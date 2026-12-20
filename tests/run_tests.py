@@ -774,6 +774,43 @@ TWO_CORES_SPIN = """
 """
 
 
+# core B stores 0xAB at its address 0x40 (HIGHRAM0 through the alias at 0); core A writes a TIMER register
+WATCH_ALIAS = """
+  ldr r4, =0x01000000          @ HIGHRAM0 = core B's address 0
+  ldr r1, =0x00010000
+  str r1, [r4]                 @ initial SP
+  ldr r1, =0x00000101
+  str r1, [r4, #4]             @ reset vector: 0x100, Thumb
+  ldr r1, =0x20AB2140          @ movs r1, #0x40 ; movs r0, #0xAB
+  str r1, [r4, #0x100]
+  ldr r1, =0xE7FE6008          @ str r0, [r1] ; b .
+  str r1, [r4, #0x104]
+  ldr r4, =0x40180000          @ CRU
+  ldr r1, =0x00040000
+  str r1, [r4, #0xCC]          @ SOFTRST3 bit 2 = 0: release core B
+  ldr r4, =0x400E0000          @ TIMER channel 0
+  ldr r1, =0x12345678
+  str r1, [r4]                 @ load count
+1:b 1b
+"""
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class Watch(unittest.TestCase):
+    def test_alias_store_and_device_register(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(WATCH_ALIAS))
+            for w in ("0x01000040", "0x40"):         # HIGHRAM0's own address, or core B's alias of it
+                p = subprocess.run([*EMU, img, "--headless", "--until", "0.02s", "--watch", w + ",0x400E0000"],
+                                   capture_output=True, text=True, timeout=120)
+                self.assertRegex(p.stderr, r"coreB: watch 0x%08x: 0x00000000 -> 0x000000ab by pc 0x00000104 "
+                                           r"lr 0x[0-9a-f]{8}( \(store at 0x00000040\))?\n" % int(w, 16))
+                self.assertEqual(w == "0x01000040", "(store at 0x00000040)" in p.stderr)
+                self.assertRegex(p.stderr, r"coreA: watch 0x400e0000: \S+ write32 of 0x12345678 at 0x400e0000 by pc")
+
+
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Profile(unittest.TestCase):
     def test_samples_do_not_depend_on_the_quantum(self):
@@ -832,6 +869,51 @@ class Usb(unittest.TestCase):
         self.assertIn('usb host: LUN 0 block 0: FAT boot sector, volume label "TESTDISK   "', log)
         self.assertIn("usb host: mass storage probe done", log)
         self.assertNotIn("hardware warning", log.lower())
+
+    def test_state_saved_mid_session_continues_identically(self):
+        # the built-in PC is part of the state: saved during enumeration (string descriptors) and during the SCSI
+        # probe, a loaded run logs the rest of the session and ends as the straight run does; a run without the PC
+        # refuses the state
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img, st = os.path.join(d, "t.img"), os.path.join(d, "s.state")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            def go(*args):
+                p = subprocess.run([*EMU, img, "--headless", "--vbus"] + list(args), capture_output=True, text=True,
+                                   timeout=120)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                return p.stderr
+            for t in (0.1621, 0.1625):
+                a = go("--until", "0.3s", "--usb", "pc", "--save-state", "%gs:%s" % (t, st))
+                b = go("--until", "%gs" % (0.3 - t), "--usb", "pc", "--load-state", st)
+                after = lambda log: [x for x in re.findall(r"^\[ *([0-9.]+)\] info  (usb host: .*)$", log, re.M)
+                                     if float(x[0]) >= t]
+                self.assertTrue(after(b), b)
+                self.assertEqual(after(a), after(b))
+                self.assertIn("usb host: mass storage probe done", b)
+                counts = [re.findall(r"core[AB]: .* (\d+) instructions", x) for x in (a, b)]
+                self.assertTrue(counts[0] and counts[0] == counts[1], counts)
+            p = subprocess.run([*EMU, img, "--headless", "--vbus", "--until", "0.1s", "--load-state", st],
+                               capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("saved with --usb pc, this run has --usb charger", p.stderr)
+
+    def test_usbip_export_plugs_in_again_after_a_load(self):
+        # a USB/IP client can't be saved: after loading, the exporting host enumerates the device afresh
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img, st = os.path.join(d, "t.img"), os.path.join(d, "s.state")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            go = lambda *args: subprocess.run([*EMU, img, "--headless", "--vbus", "--usbip", "0"] + list(args),
+                                              capture_output=True, text=True, timeout=120)
+            a = go("--until", "0.21s", "--save-state", "0.2s:" + st)
+            self.assertEqual(a.stderr.count("usb host: device 1209:0001"), 1, a.stderr)
+            b = go("--until", "0.3s", "--load-state", st)
+            self.assertEqual(b.returncode, 0, b.stderr[-2000:])
+            self.assertEqual(b.stderr.count("usb host: device 1209:0001"), 1, b.stderr)
+            self.assertNotIn("hardware warning", b.stderr.lower())
 
 
 class UsbIpClient:

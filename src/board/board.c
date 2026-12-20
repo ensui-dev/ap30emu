@@ -326,6 +326,9 @@ void board_audio_frame(board_t *b, emu_time_t t, double fs, int32_t l, int32_t r
     if (b->sink) b->sink(b->sink_ctx, fs, ol, orr);
 }
 
+void board_report(board_t *b) { cs43198_report(&b->dac); }
+const struct cs43198 *board_dac(const board_t *b) { return &b->dac; }
+
 uint64_t board_audio_frames(const board_t *b, uint64_t *audible)
 {
     if (audible) *audible = b->audible_frames;

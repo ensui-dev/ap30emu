@@ -336,6 +336,10 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   instruction counts after the load) on the official V1.7.8 and V1.8.3, MUNIX M6B / M7C / M8B and Aerogel 1.6; the
   first M8B check found the mailbox missing from the state. A compatibility chunk (cards, their contents, devices,
   events) is checked before a load changes anything.
+  The built-in USB host joined the state on 2026-12-20: in `--usb pc` mode its event is a machine event and the
+  struct is saved with its callbacks as indices into a table and its transfer buffer as an offset into the struct
+  (in that mode every buffer is the host's own); the USB setting is part of the compatibility chunk. In `--usbip`
+  mode the host stays outside (its client can't be saved) and replays a plug-in after the board's VBUS is restored.
 * 2026-11-30, DMAC1 hardware handshake for the SD / eMMC hosts (requested for MUNIX M6b;
   TRM ch. 8 CFGx / CTLx, ch. 10 FIFOTH / CTRL / STATUS). DMAC: a channel whose peripheral side uses hardware
   handshaking (HS_SEL_SRC / HS_SEL_DST = 0) asks the peripheral on SRC_PER / DEST_PER before each transaction and

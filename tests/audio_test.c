@@ -12,6 +12,7 @@
 #include <string.h>
 #include "../src/soc/soc.h"
 #include "../src/board/board.h"
+#include "../src/board/cs43198.h"
 
 static emu_t *e;
 static soc_t *s;
@@ -160,6 +161,29 @@ int main(void)
     if (fabs(got.l - g) >= 1e-3 || fabs(got.r + g) >= 1e-3) printf("level l %f r %f want %f\n", got.l, got.r, g);
     CHECK(fabs(got.l - g) < 1e-3 && fabs(got.r + g) < 1e-3, "DAC level: half scale at -6 dB, both channels");
     CHECK(got.audible > 800, "no underrun gaps while topped up");
+
+    /* ASP_SPRATE set to 48 kHz for ~5 ms while LRCK runs at 44.1 kHz, then back: one stretch, reported as ended */
+    dac_write(0x01000B, 2);
+    for (int t = 0; t < 50; t++) {
+        run_us(100);
+        unsigned lvl = rd(I2S1 + 0x0C) & 0x3F;
+        for (; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
+    }
+    dac_write(0x01000B, 1);
+    for (int t = 0; t < 20; t++) {
+        run_us(100);
+        unsigned lvl = rd(I2S1 + 0x0C) & 0x3F;
+        for (; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
+    }
+    {
+        const cs43198_t *dac = board_dac(s->board);
+        double ms = (double)dac->rate_bad_longest / PS_PER_MS;
+        printf("rate stretches %u, frames %llu, longest %.3f ms\n", dac->rate_bad_runs,
+               (unsigned long long)dac->rate_bad_frames, ms);
+        CHECK(dac->rate_bad_runs == 1 && !dac->rate_bad && ms > 4.5 && ms < 7.0 &&
+              dac->rate_bad_frames > 44100 * 4.5 / 1000 && dac->rate_bad_frames < 44100 * 7.0 / 1000,
+              "ASP_SPRATE / LRCK mismatch: one stretch of ~5 ms, ended");
+    }
 
     wr(GPIO2 + 0x00, rd(GPIO2 + 0x00) | 2);      /* mute line */
     got.audible = 0;

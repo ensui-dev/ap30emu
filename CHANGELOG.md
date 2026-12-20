@@ -34,6 +34,18 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * USB enumerates at the speed the firmware asks for (DCFG.DevSpd): Aerogel's full-speed USB storage mode now works
   with `--usb pc` and `--usbip` (one drive: the microSD).
 * `--trace-dev NAME[,NAME]` logs every register access to the named devices.
+* Save states cover a USB session: with `--usb pc` the computer is saved too, so a state taken mid-enumeration or
+  mid-transfer continues exactly (before, the loaded run had the cable in and nobody at the other end). With
+  `--usbip` the computer plugs the device in again after a load. A state saved with another USB setting is refused.
+  States from earlier builds don't load (they never did across builds).
+* `--watch` matches the RAM word, not the address: a core B store through its alias of HIGHRAM0 at address 0
+  shows on a watch of 0x0100xxxx (and the other way round); before, it was invisible. A watched device register
+  logs every CPU write to it (before: nothing).
+* CS43198: an ASP_SPRATE / LRCK mismatch is reported per stretch (start, end and length for the first three) and
+  summed up at exit, ending with whether the two agree at the end, so a transient at a rate change can be told
+  from a lasting mismatch. It was one warning per run.
+* The exit line `audio: N frames from I2S1, M audible` says that the WAV file holds all N frames, silent underrun
+  slots included.
 * `--trace-pc` takes up to 32 addresses (was 8) and refuses more with an error; addresses past the eighth used to
   be dropped silently, so they looked as if the code never ran there.
 * Input scripts: `battery MV` sets the battery voltage during a run, `battery MV TIME` changes it linearly over TIME

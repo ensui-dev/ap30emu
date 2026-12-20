@@ -110,10 +110,10 @@ static bool dma_access(dmac_t *d, uint32_t addr, int size, uint32_t *v, bool wri
         if (write) {
             if (r->kind == REG_ROM) return false;
             const core_t *k = &d->soc->emu->core[0];
-            for (unsigned i = 0; i < k->nwatch; i++)
-                if (addr <= k->watch[i] + 3 && addr + (uint32_t)size > k->watch[i])
-                    emu_log(d->soc->emu, LOG_INFO, "%s: watch 0x%08x: DMA write of 0x%08x at 0x%08x", d->name,
-                            k->watch[i], *v, addr);
+            uint32_t so = r->ram_off + (addr - r->base);
+            for (int i = cpu_watch_hit(k, r->ram, so, size, 0); i >= 0; i = cpu_watch_hit(k, r->ram, so, size, i + 1))
+                emu_log(d->soc->emu, LOG_INFO, "%s: watch 0x%08x: DMA write of 0x%08x at 0x%08x", d->name,
+                        k->watch[i], *v, addr);
             memcpy(p, v, (size_t)size);
             ram_written(r->ram, r->ram_off + (addr - r->base), (uint32_t)size);
         }

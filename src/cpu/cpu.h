@@ -116,6 +116,9 @@ struct core {
     unsigned nwatch;                             /* --watch: words whose changes are logged (no RAM fast path) */
 #define CPU_MAX_WATCH 16
     uint32_t watch[CPU_MAX_WATCH];
+    struct { struct ram *ram; uint32_t off; } watch_at[CPU_MAX_WATCH][2];   /* the RAM word at each address in core
+                                                  * A's and core B's map (cpu_watch_resolve): stores through an alias
+                                                  * (core B's HIGHRAM0 at 0) match too; no RAM = a device register */
     uint32_t stall;                              /* extra cycles accumulated by the current instruction */
     uint8_t apb_rd_extra;                        /* extra cycles of a read from an APB peripheral (set by the SoC) */
     uint8_t exit_pending;                        /* exception return cost not charged yet (tail-chaining replaces it) */
@@ -147,6 +150,10 @@ void cpu_reset(core_t *c, uint32_t vtor);
 void cpu_run(core_t *c, emu_time_t until);
 /* At least one whole cycle lies between the core's local time and `until` (cpu_run would execute). */
 bool cpu_can_run(const core_t *c, emu_time_t until);
+/* after the watch addresses are set: find the RAM word behind each in both cores' maps */
+void cpu_watch_resolve(core_t *c, bus_map_t *const maps[2]);
+/* a store of `size` bytes at offset `off` of `ram` touches watch entry i (by core A's list, the same for both) */
+int cpu_watch_hit(const core_t *c, const struct ram *ram, uint32_t off, int size, int from);
 /* One step of the run loop: take a preempting exception or execute one
  * instruction. Returns the cycles used. */
 unsigned cpu_step(core_t *c);

@@ -29,7 +29,13 @@ typedef struct cs43198 {
     double att0[2], att_target[2];
     emu_time_t ramp_t0[2];
     bool ramp_soft[2];                               /* debounce */
-    bool warned_outfs, warned_reserved, warned_rate;
+    bool warned_outfs, warned_reserved;
+    /* ASP_SPRATE against the LRCK rate: stretches of output frames that disagree (a transient at a rate change or
+     * a lasting mismatch), reported as they start and end and summed up at exit */
+    bool rate_bad;
+    emu_time_t rate_bad_t0, rate_bad_t1, rate_bad_longest;   /* current stretch: first / last frame */
+    uint64_t rate_bad_frames;
+    unsigned rate_bad_runs;
 } cs43198_t;
 
 void cs43198_init(cs43198_t *d, soc_t *s);
@@ -38,6 +44,8 @@ void cs43198_reset(cs43198_t *d);
 void cs43198_power(cs43198_t *d, bool on);
 /* HP_DETECT pin level (true = high: floating or no plug) */
 void cs43198_hp_pin(cs43198_t *d, bool high);
+/* at exit: the ASP_SPRATE / LRCK summary, if they ever disagreed */
+void cs43198_report(cs43198_t *d);
 uint8_t cs43198_get(const cs43198_t *d, uint32_t reg);
 /* one frame from the serial port (left-aligned 32-bit samples) -> output gain applied, or false when silent */
 bool cs43198_output(cs43198_t *d, emu_time_t t, double fs, int32_t l, int32_t r, float *ol, float *or_);

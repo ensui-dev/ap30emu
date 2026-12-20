@@ -56,7 +56,7 @@ static const char USAGE[] =
         "  --no-audio          no sound in the window\n"
         "  --rtc \"Y-M-D H:M:S\" RTC time at power-on (default: the host's local time)\n"
         "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (up to 32; debugging)\n"
-        "  --watch A[,A..]     log every CPU store that changes one of these words (up to 16; debugging; slow)\n"
+        "  --watch A[,A..]     log every store that changes one of these words, or write to this register (up to 16; slow)\n"
         "  --sd-dir DIR        microSD card built from a host directory (FAT32, long names; implies --microsd)\n"
         "  --sd-read-latency L microSD read access time before a command's first block: m6a (fitted to the card MUNIX M6a\n"
         "                      measured: ~0.9 / 0.73 ms per single-block read at 24 / 48 MHz) or microseconds (default 100)\n"
@@ -509,6 +509,7 @@ bad:
         }
         p = *end == ',' ? end + 1 : end;
     }
+    for (int k = 0; k < 2; k++) cpu_watch_resolve(&e->core[k], e->map);
     for (const char *p = trace_pcs; p && *p;) {
         char *end;
         unsigned long a = strtoul(p, &end, 0);
@@ -684,10 +685,11 @@ bad:
     i2s_report(s);
     i2s0_report(s);
     usbotg_report(s);
+    board_report(s->board);
     uint64_t audible, frames = board_audio_frames(s->board, &audible);
     if (frames)
         emu_log(e, LOG_INFO, "audio: %llu frames from I2S1, %llu audible%s", (unsigned long long)frames,
-                (unsigned long long)audible, wav_path ? " (written to the WAV file)" : "");
+                (unsigned long long)audible, wav_path ? " (the WAV file holds all frames, silent gaps included)" : "");
     audio_close(audio);
     for (int k = 0; k < 2; k++) {
         emu_log(e, LOG_INFO, "%s: %llu sectors read, %llu written%s", disk_name(disks[k]),

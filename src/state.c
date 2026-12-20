@@ -9,10 +9,11 @@
 #include "board/board.h"
 #include "storage/disk.h"
 #include "storage/sdcard.h"
+#include "usb/host.h"
 #include "util/compat.h"
 
 #define STATE_MAGIC   "AP30EMU-STATE\0\0"
-#define STATE_FORMAT  1u
+#define STATE_FORMAT  2u
 
 void st_fail(st_t *st, const char *fmt, ...)
 {
@@ -108,7 +109,7 @@ static void header(st_t *st, emu_t *e, soc_t *s)
 /* everything a state must match in this run, checked before anything is changed */
 static void compat(st_t *st, soc_t *s, disk_t *disks[2])
 {
-    struct { uint8_t card[2], disk[2]; uint64_t disk_id[2]; uint32_t nstubs, nevents; } c = { { 0 }, { 0 }, { 0 }, 0, 0 };
+    struct { uint8_t card[2], disk[2]; uint64_t disk_id[2]; uint32_t nstubs, nevents, usb; } c = { { 0 }, { 0 }, { 0 }, 0, 0, 0 };
     for (int k = 0; k < 2; k++) {
         c.card[k] = s->card[k] != 0;
         c.disk[k] = disks[k] != 0;
@@ -116,11 +117,15 @@ static void compat(st_t *st, soc_t *s, disk_t *disks[2])
     }
     c.nstubs = s->nstubs;
     c.nevents = emu_machine_events();
+    c.usb = (uint32_t)usbhost_mode();
     if (!st->load) { st_bytes(st, "compat", &c, sizeof c); return; }
     __typeof__(c) g;
     st_bytes(st, "compat", &g, sizeof g);
     if (st->err) return;
-    if (memcmp(g.card, c.card, 2) || memcmp(g.disk, c.disk, 2))
+    static const char *const usb[] = { "--usb charger", "--usb pc", "--usbip" };
+    if (g.usb != c.usb)
+        st_fail(st, "saved with %s, this run has %s", g.usb < 3 ? usb[g.usb] : "another USB setting", usb[c.usb]);
+    else if (memcmp(g.card, c.card, 2) || memcmp(g.disk, c.disk, 2))
         st_fail(st, "saved with other cards (--microsd / --sd / --sd-dir / --emmc)");
     else if (g.disk_id[0] != c.disk_id[0])
         st_fail(st, "saved with another microSD (other card image or folder contents)");
@@ -157,6 +162,7 @@ static void machine(st_t *st, emu_t *e, soc_t *s, disk_t *disks[2])
         if (s->card[k]) sdcard_state(st, s->card[k]);
         if (disks[k]) disk_state(st, disks[k]);
     }
+    usbhost_state(st);                           /* after the board: a USB/IP export plugs in again if VBUS is on */
     emu_events_state(st, e);                     /* last: the modules' events are restored by now */
 }
 

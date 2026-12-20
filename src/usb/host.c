@@ -15,6 +15,7 @@
 #include "../soc/soc.h"
 #include "../soc/usbotg.h"
 #include "../board/board.h"
+#include "../state.h"
 
 enum { H_OFF, H_WAIT_PULLUP, H_BUS_IDLE, H_DEBOUNCE, H_RESET, H_RECOVERY, H_RUN, H_IDLE };
 enum { X_CTRL, X_BULK_IN, X_BULK_OUT };
@@ -78,6 +79,7 @@ struct usbhost {
 #define LOGD(h, ...) emu_log((h)->e, LOG_DEBUG, "usb host: " __VA_ARGS__)
 
 static unsigned g_speed;                         /* of the device being talked to: 0 high, 1 full, 2 low */
+static usbhost_t *g_host;                        /* the one host (the controller has one port) */
 static emu_time_t wire_ps(unsigned bytes)        /* a packet on the wire: 480 / 12 / 1.5 Mbit/s */
 {
     return g_speed == 0 ? PS_PER_US + (emu_time_t)bytes * 16667 : g_speed == 1 ? 5 * PS_PER_US + (emu_time_t)bytes * 666667
@@ -665,7 +667,8 @@ usbhost_t *usbhost_new(soc_t *s, bool probe)
     h->e = s->emu;
     h->msc_if = h->msc_in = h->msc_out = -1;
     event_init(&h->ev, tick, h);
-    event_host(&h->ev);                          /* the host is outside the machine: not in save states */
+    if (!probe) event_host(&h->ev);              /* export: driven by a client outside, not in save states */
+    g_host = h;
     usbotg_set_host(s, kick, h);
     board_on_vbus(s->board, on_vbus, h);
     if (board_vbus(s->board)) on_vbus(h, true);
@@ -682,5 +685,52 @@ void usbhost_free(usbhost_t *h)
     if (!h) return;
     usbotg_set_host(h->s, 0, 0);
     board_on_vbus(h->s->board, 0, 0);
+    if (g_host == h) g_host = 0;
     free(h);
+}
+
+/* ---- save states ------------------------------------------------------------------------------------------------ */
+int usbhost_mode(void) { return !g_host ? 0 : g_host->probe ? 1 : 2; }
+
+/* The built-in PC is part of the saved machine: a loaded run continues the session exactly where it was (mid
+ * enumeration, mid SCSI command). Callbacks and buffers are saved as indices and offsets. A USB/IP client lives
+ * outside and can't be saved: after a load the computer sees the device go and plugs it in afresh (bus reset,
+ * enumeration), as a real one does when the device resets. Called after the board (VBUS) is restored. */
+void usbhost_state(st_t *st)
+{
+    usbhost_t *h = g_host;
+    if (!h) return;
+    if (!h->probe) {
+        if (st->load && !st->err) {
+            event_cancel(h->e, &h->ev);
+            lost(h);
+            h->busy = h->waiting = false;
+            h->state = H_OFF;
+            if (board_vbus(h->s->board)) on_vbus(h, true);
+        }
+        return;
+    }
+    static const done_fn fns[] = { 0, bot_csw_done, bot_read_csw, bot_data_done, bot_cbw_done, msc_next, max_lun_done,
+                                   enum_next };
+    const unsigned nfns = sizeof fns / sizeof fns[0];
+    struct { uint32_t xfn, cmd, buf; uint32_t speed; } v = { 0, 0, 0, g_speed };
+    if (!st->load) {
+        while (v.xfn < nfns && fns[v.xfn] != h->x.fn) v.xfn++;
+        while (v.cmd < nfns && fns[v.cmd] != h->cmd_done) v.cmd++;
+        const uint8_t *b = h->x.buf, *base = (const uint8_t *)h;
+        if (b && (b < base || b >= base + sizeof *h)) { st_fail(st, "usb host: a transfer buffer outside the host"); return; }
+        v.buf = b ? (uint32_t)(b - base) + 1 : 0;
+        if (v.xfn == nfns || v.cmd == nfns) { st_fail(st, "usb host: an unknown callback"); return; }
+    }
+    ST_STRUCT(st, "usb host", h, ST_KEEP(usbhost_t, s), ST_KEEP(usbhost_t, e), ST_KEEP(usbhost_t, ev),
+              ST_KEEP(usbhost_t, x.buf), ST_KEEP(usbhost_t, x.fn), ST_KEEP(usbhost_t, api_fn),
+              ST_KEEP(usbhost_t, api_ctx), ST_KEEP(usbhost_t, listener), ST_KEEP(usbhost_t, listener_ctx),
+              ST_KEEP(usbhost_t, cmd_done));
+    st_bytes(st, "usb host links", &v, sizeof v);
+    if (!st->load || st->err) return;
+    if (v.xfn >= nfns || v.cmd >= nfns || v.buf > sizeof *h) { st_fail(st, "usb host: bad links"); return; }
+    h->x.fn = fns[v.xfn];
+    h->cmd_done = fns[v.cmd];
+    h->x.buf = v.buf ? (uint8_t *)h + v.buf - 1 : 0;
+    g_speed = v.speed;
 }

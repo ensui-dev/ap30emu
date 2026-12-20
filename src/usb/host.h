@@ -19,4 +19,9 @@ usbhost_t *usbhost_new(struct soc *s, bool probe);
 void usbhost_free(usbhost_t *h);
 void usbhost_report(usbhost_t *h);
 
+/* save states: 0 no host (charger), 1 the built-in PC, 2 USB/IP export; the host's part of a state */
+struct st;
+int usbhost_mode(void);
+void usbhost_state(struct st *st);
+
 #endif

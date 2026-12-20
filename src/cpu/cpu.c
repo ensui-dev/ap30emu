@@ -129,18 +129,22 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
         uint8_t *p = r->ram->data + r->ram_off + (addr - r->base);
         if (write) {
             if (r->kind == REG_ROM) return data_fault(c, addr);
-            if (c->nwatch) {
-                for (unsigned i = 0; i < c->nwatch; i++) {
-                    uint32_t w = c->watch[i];
-                    if (addr > w + 3 || addr + (uint32_t)size <= w) continue;
-                    uint8_t *wp = p - (addr - w);
+            if (c->nwatch) {                     /* matched by RAM word, so a store through an alias counts */
+                uint32_t so = r->ram_off + (addr - r->base);
+                for (int i = cpu_watch_hit(c, r->ram, so, size, 0); i >= 0; i = cpu_watch_hit(c, r->ram, so, size, i + 1)) {
+                    int j = c->watch_at[i][0].ram == r->ram && so <= c->watch_at[i][0].off + 3 &&
+                            so + (uint32_t)size > c->watch_at[i][0].off ? 0 : 1;
+                    uint8_t *wp = r->ram->data + c->watch_at[i][j].off;
                     uint32_t old = ram_get(wp, 4);
                     ram_put(p, size, *v);
-                    ram_written(r->ram, r->ram_off + (addr - r->base), (uint32_t)size);
+                    ram_written(r->ram, so, (uint32_t)size);
                     uint32_t now = ram_get(wp, 4);
-                    if (now != old)
-                        emu_log(c->emu, LOG_INFO, "%s: watch 0x%08x: 0x%08x -> 0x%08x by pc 0x%08x lr 0x%08x",
-                                c->name, w, old, now, c->insn_pc, c->r[14]);
+                    if (now == old) continue;
+                    char via[32] = "";
+                    if (addr < c->watch[i] || addr > c->watch[i] + 3)
+                        snprintf(via, sizeof via, " (store at 0x%08x)", addr);
+                    emu_log(c->emu, LOG_INFO, "%s: watch 0x%08x: 0x%08x -> 0x%08x by pc 0x%08x lr 0x%08x%s",
+                            c->name, c->watch[i], old, now, c->insn_pc, c->r[14], via);
                 }
             }
             ram_put(p, size, *v);
@@ -156,6 +160,10 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
         uint32_t off = addr - d->base;
         if (write) {
             if (d->write) d->write(d->ctx, c, off, *v, size);
+            for (unsigned i = 0; i < c->nwatch; i++)   /* a register: every write (reading back could have effects) */
+                if (addr <= c->watch[i] + 3 && addr + (uint32_t)size > c->watch[i])
+                    emu_log(c->emu, LOG_INFO, "%s: watch 0x%08x: %s write%d of 0x%08x at 0x%08x by pc 0x%08x lr 0x%08x",
+                            c->name, c->watch[i], d->name, size * 8, *v, addr, c->insn_pc, c->r[14]);
         } else {
             *v = d->read ? d->read(d->ctx, c, off, size) : 0;
         }
@@ -965,6 +973,26 @@ unsigned cpu_step(core_t *c)
     return (cyc ? cyc : 1) + c->stall + extra;
 }
 
+void cpu_watch_resolve(core_t *c, bus_map_t *const maps[2])
+{
+    for (unsigned i = 0; i < c->nwatch; i++)
+        for (int k = 0; k < 2; k++) {
+            region_t *r = bus_lookup(maps[k], c->watch[i]);
+            bool ram = r && (r->kind == REG_RAM || r->kind == REG_ROM) && c->watch[i] + 3 - r->base < r->size;
+            c->watch_at[i][k].ram = ram ? r->ram : 0;
+            c->watch_at[i][k].off = ram ? r->ram_off + (c->watch[i] - r->base) : 0;
+        }
+}
+
+int cpu_watch_hit(const core_t *c, const ram_t *ram, uint32_t off, int size, int from)
+{
+    for (unsigned i = (unsigned)from; i < c->nwatch; i++)
+        for (int k = 0; k < 2; k++)
+            if (c->watch_at[i][k].ram == ram && off <= c->watch_at[i][k].off + 3 && off + (uint32_t)size > c->watch_at[i][k].off)
+                return (int)i;
+    return -1;
+}
+
 bool cpu_can_run(const core_t *c, emu_time_t until) { return cycles_at(c, until) > c->cycles; }
 
 void cpu_run(core_t *c, emu_time_t until)
@@ -1047,7 +1075,8 @@ void cpu_state(st_t *st, core_t *c)
               ST_KEEP(core_t, data_ptr), ST_KEEP(core_t, data_ram), ST_KEEP(core_t, data2_ptr),
               ST_KEEP(core_t, data2_ram), ST_KEEP(core_t, ntrace), ST_KEEP(core_t, trace_pc),
               ST_KEEP(core_t, trace_hits), ST_KEEP(core_t, prof_pc), ST_KEEP(core_t, prof_n),
-              ST_KEEP(core_t, prof_cap), ST_KEEP(core_t, prof_left), ST_KEEP(core_t, nwatch), ST_KEEP(core_t, watch));
+              ST_KEEP(core_t, prof_cap), ST_KEEP(core_t, prof_left), ST_KEEP(core_t, nwatch), ST_KEEP(core_t, watch),
+              ST_KEEP(core_t, watch_at));
     if (!st->err) {                              /* save and load: the code caches restart cold (state.c) */
         c->fetch_size = c->data_size = c->data2_size = 0;   /* fast paths refill on the next access */
         c->fetch_dc = 0;

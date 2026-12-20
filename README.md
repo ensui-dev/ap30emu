@@ -111,8 +111,9 @@ F11 saves the whole machine (both cores, memory, devices, the panel, the DAC, th
 to them) to `ap30emu.state` (`--state FILE` for another file); F10 loads it. Headless: `--save-state T:FILE` saves
 at emulated time T, `--load-state FILE` starts from a state, and all times (`--until`, `--dump-*`, the input
 script) then count from it. A loaded run continues exactly as the run that saved it. A state belongs to one
-emulator build, one image and the same cards (`--sd`, `--sd-dir`, `--microsd`, `--emmc`); a mismatch is refused
-before anything changes. Boot once to a menu or into a track, save, and start there every time.
+emulator build, one image, the same cards (`--sd`, `--sd-dir`, `--microsd`, `--emmc`) and the same USB setting; a
+mismatch is refused before anything changes. With `--usb pc` the computer is part of the state; with `--usbip` it
+plugs the device in again after a load (a client can't be saved). Boot once to a menu or into a track, save, and start there every time.
 
 ## Storage
 The internal flash (SD-NAND, 983 040 sectors) is built from the image unless `--emmc DUMP` gives a raw dump: IDB
@@ -125,7 +126,8 @@ A write to the boot area (physical sectors below 0x2000) raises a hardware warni
 destroy the loader and the recovery path.
 
 Debugging: `--profile FILE` samples where each core spends its (emulated) time; `--trace-pc ADDR[,ADDR]` (up to 32) logs registers, flags and ITSTATE whenever a core reaches an address;
-`--watch ADDR[,ADDR]` logs every CPU or DMA store that changes a word (both slow the emulator down).
+`--watch ADDR[,ADDR]` logs every CPU or DMA store that changes a word, also through an alias such as core B's
+HIGHRAM0 at address 0, and every CPU write to a device register at that address (both slow the emulator down).
 
 ## Rules
 * Licence: MIT (COPYING), compatible with GPL-2.0-only.
