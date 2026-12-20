@@ -21,8 +21,13 @@ TARGET  := $(shell $(CC) -dumpmachine)
 ifneq ($(findstring mingw,$(TARGET)),)
 EXE     := .exe
 CFLAGS  += -D_FILE_OFFSET_BITS=64
-LDFLAGS += -static
+LDFLAGS += -static -B$(BUILD)/win/
 LDLIBS  += -lws2_32
+WINDRES ?= $(if $(filter %gcc,$(CC)),$(patsubst %gcc,%windres,$(CC)),windres)
+# The manifest (src/win: UTF-8 code page, long paths) is linked as default-manifest.o from $(BUILD)/win/: the
+# MinGW driver links a file of that name when it finds one (-B is searched first), so it takes the place of a
+# toolchain's default manifest instead of clashing with it.
+MANIFEST := $(BUILD)/win/default-manifest.o
 endif
 
 HAVE_SDL := $(if $(HEADLESS),,$(shell $(PKG_CONFIG) --exists sdl3 && echo 1))
@@ -43,8 +48,12 @@ PICOBJS := $(LIBSRCS:%.c=$(BUILD)/pic/%.o)
 
 all: $(BUILD)/ap30emu$(EXE)
 
-$(BUILD)/ap30emu$(EXE): $(OBJS)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/ap30emu$(EXE): $(OBJS) $(MANIFEST)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+
+$(BUILD)/win/default-manifest.o: src/win/ap30emu.rc src/win/ap30emu.manifest
+	@mkdir -p $(dir $@)
+	$(WINDRES) -O coff -I src/win -i $< -o $@
 
 # objects built for another configuration (window / headless, static SDL, target) are rebuilt
 CONFIG_STAMP := $(BUILD)/.config-$(if $(HAVE_SDL),sdl,headless)$(if $(SDL_STATIC),-static)-$(TARGET)

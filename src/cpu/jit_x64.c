@@ -14,7 +14,10 @@
  *     instruction that caused such a write (epoch check).
  * Register use inside blocks: rbx = core, r12 = cycles, r13 = instructions not yet added to insn_count,
  * r14 = cycle target, rbp = &jit_epoch, r15d = epoch at entry; eax / ecx / edx / rdi / rsi scratch.
- * Elsewhere (other hosts, mmap refused) jit_run() returns -1 and the interpreter runs everything.
+ * Calls into C follow the host's convention: System V (Linux, macOS, BSD) or Windows x64 (arguments in rcx, rdx,
+ * r8; 32 bytes of shadow space; rdi / rsi callee-saved, so the entry saves them; code from VirtualAlloc). The
+ * registers blocks keep across calls are callee-saved in both, and Windows' volatile set is within System V's.
+ * Elsewhere (other hosts, executable memory refused) jit_run() returns -1 and the interpreter runs everything.
  */
 #include <stddef.h>
 #include <stdlib.h>
@@ -25,7 +28,13 @@
 #define BITS(v, hi, lo) (((v) >> (lo)) & ((1u << ((hi) - (lo) + 1)) - 1u))
 
 #if defined(JIT_X64)
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#define JIT_WIN64 1
+#else
 #include <sys/mman.h>
+#endif
 
 #define JIT_HOT 8                                /* arrivals before a block is compiled */
 #define JIT_MAX_INSNS 48
@@ -97,9 +106,15 @@ static void exit_pc(uint32_t pc, int st) { mov_mem_imm(R(15), pc); b1(0xB8); b4(
 
 static void call_handler(exec_fn fn, uint32_t h1, uint32_t h2)
 {
+#ifdef JIT_WIN64
+    b1(0x48); b1(0x89); b1(0xD9);                /* mov rcx, rbx */
+    b1(0xBA); b4(h1);                            /* mov edx, h1 */
+    b1(0x41); b1(0xB8); b4(h2);                  /* mov r8d, h2 */
+#else
     b1(0x48); b1(0x89); b1(0xDF);                /* mov rdi, rbx */
     b1(0xBE); b4(h1);                            /* mov esi, h1 */
     b1(0xBA); b4(h2);                            /* mov edx, h2 */
+#endif
     b1(0x48); b1(0xB8); b8((uint64_t)(uintptr_t)fn);   /* mov rax, fn */
     b1(0xFF); b1(0xD0);                          /* call rax */
 }
@@ -109,19 +124,36 @@ static void emit_trampolines(void)
 {
     enter = (enter_fn)(void *)bp;
     b1(0x53); b1(0x55); b1(0x41); b1(0x54); b1(0x41); b1(0x55); b1(0x41); b1(0x56); b1(0x41); b1(0x57);
+#ifdef JIT_WIN64
+    b1(0x57); b1(0x56);                          /* push rdi, rsi */
+    b1(0x48); b1(0x83); b1(0xEC); b1(0x28);      /* sub rsp, 40: shadow space, rsp % 16 == 0 at calls */
+    b1(0x48); b1(0x89); b1(0xCB);                /* mov rbx, rcx */
+    b1(0x49); b1(0x89); b1(0xD6);                /* mov r14, rdx */
+    b1(0x4C); b1(0x89); b1(0xCD);                /* mov rbp, r9 */
+#else
     b1(0x48); b1(0x83); b1(0xEC); b1(0x08);      /* sub rsp, 8: calls from blocks see rsp % 16 == 0 */
     b1(0x48); b1(0x89); b1(0xFB);                /* mov rbx, rdi */
     b1(0x49); b1(0x89); b1(0xF6);                /* mov r14, rsi */
     b1(0x48); b1(0x89); b1(0xCD);                /* mov rbp, rcx */
+#endif
     b1(0x44); b1(0x8B); b1(0x7D); b1(0x00);      /* mov r15d, [rbp] */
     b1(0x4C); op1(0x8B, 4, OFF(cycles));         /* mov r12, [rbx + cycles] */
     b1(0x45); b1(0x31); b1(0xED);                /* xor r13d, r13d */
+#ifdef JIT_WIN64
+    b1(0x41); b1(0xFF); b1(0xE0);                /* jmp r8 */
+#else
     b1(0xFF); b1(0xE2);                          /* jmp rdx */
+#endif
     while ((uintptr_t)bp & 15) b1(0xCC);
     exit_code = bp;
     b1(0x4C); op1(0x89, 4, OFF(cycles));         /* mov [rbx + cycles], r12 */
     b1(0x4C); op1(0x01, 5, OFF(insn_count));     /* add [rbx + insn_count], r13 */
+#ifdef JIT_WIN64
+    b1(0x48); b1(0x83); b1(0xC4); b1(0x28);      /* add rsp, 40 */
+    b1(0x5E); b1(0x5F);                          /* pop rsi, rdi */
+#else
     b1(0x48); b1(0x83); b1(0xC4); b1(0x08);      /* add rsp, 8 */
+#endif
     b1(0x41); b1(0x5F); b1(0x41); b1(0x5E); b1(0x41); b1(0x5D); b1(0x41); b1(0x5C); b1(0x5D); b1(0x5B);
     b1(0xC3);
     while ((uintptr_t)bp & 15) b1(0xCC);
@@ -130,8 +162,13 @@ static void emit_trampolines(void)
 
 static bool setup(void)
 {
+#ifdef JIT_WIN64
+    void *m = VirtualAlloc(NULL, JIT_BUF_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!m) return false;
+#else
     void *m = mmap(0, JIT_BUF_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return false;
+#endif
     buf = bp = m;
     emit_trampolines();
     return true;
@@ -765,9 +802,14 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
     for (unsigned i = 0; i < ninv; i++) {
         patch(inv[i].field[0], bp);
         patch(inv[i].field[1], bp);
+#ifdef JIT_WIN64
+        b1(0x4C); b1(0x89); b1(0xC1);            /* mov rcx, r8 (edx already holds the offset) */
+        b1(0x41); b1(0xB8); b4(inv[i].size);     /* mov r8d, size */
+#else
         b1(0x4C); b1(0x89); b1(0xC7);            /* mov rdi, r8 */
         b1(0x89); b1(0xD6);                      /* mov esi, edx */
         b1(0xBA); b4(inv[i].size);               /* mov edx, size */
+#endif
         b1(0x48); b1(0xB8); b8((uint64_t)(uintptr_t)ram_code_invalidate);
         b1(0xFF); b1(0xD0);                      /* call rax */
         b1(0x44); b1(0x39); b1(0x7D); b1(0x00);  /* cmp [rbp], r15d */

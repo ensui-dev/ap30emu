@@ -16,20 +16,21 @@ Status: **in development**, steps a-h of [docs/architecture.md](docs/architectur
 * Modelled: both Cortex-M3 cores (interpreter, and JITs for x86-64 and ARM64 hosts), exception model and NVIC, the boot loader's
   hand-off, CRU / GRF / PMU, TIMER, WDT, GPIO, UART (to the log), SAR-ADC, PWM, the VOP and the panel controller
   (with the device's tearing), DMAC1 / DMAC2, PLL and clock changes, core B with PD_HIGH and the mailbox, core B's
-  IMDCT36 / SYNTH / HIFIACC (FLAC, ALAC) accelerators, the SD/MMC hosts with the internal SD-NAND and a microSD card
+  IMDCT36 / SYNTH / HIFIACC (FLAC, ALAC, APE) accelerators, the SD/MMC hosts with the internal SD-NAND and a microSD card
   built from a host folder, I2C with the RTC and the CS43198 DAC, the ACODEC PLL, I2S1 out (to a WAV file or the
   window's sound) and I2S0 in, inputs, an SDL3 window.
 * MUNIX test images T0, M2, M3, M3B, M4, M4D, M4N, M5, M5B, M6A, M6B, M7A, M7B, M7C, M7D, M8A and M8B pass their checks (`make check`), several
   against values measured on a device (M4's frame times within 0.1 %, the panel's tear drift within 10 %, M7B's
   176.4 kHz running 0.68 % fast as on the device).
 * Official firmware, from your own copy: V1.8.3, V1.7.8, the factory 5.0.0 and the July 0.0.0 build boot to their
-  UI, keep their settings (`--persist`) and play WAV, FLAC, ALAC, MP3, AAC and Ogg Vorbis from microSD; FLAC and
-  ALAC decode bit-exact, V1.8.3's gapless FLAC joins sample for sample (`make check-official`).
+  UI, keep their settings (`--persist`) and play WAV, FLAC, ALAC, APE, MP3, AAC and Ogg Vorbis from microSD; FLAC,
+  ALAC and APE (all compression levels) decode bit-exact, V1.8.3's gapless FLAC joins sample for sample
+  (`make check-official`).
 * USB File Transfer: with `--usb pc`, plugging the cable in (F5, `vbus on`) connects the player to a built-in PC that
   enumerates it and reads both drives (internal volume and microSD) the way a computer does; the stock firmware shows
   its USB Mode menu and connected screen. `--usbip PORT` connects a real computer instead: attach the player with
   USB/IP (`usbip attach -r 127.0.0.1 -b 1-1` on Linux) and its two drives appear as disks.
-* Not yet: HIFIACC's APE filters (high-compression APE files), USB audio, Bluetooth. Window audio can stutter in heavy
+* Not yet: USB audio, Bluetooth. Window audio can stutter in heavy
   phases on a slow host; headless output, including `--wav`, is exact regardless of speed.
 
 Not affiliated with Hidizs or Rockchip. No firmware is included: official images are your own copy.
@@ -45,8 +46,9 @@ install (SDL3 is built in). Check a download against `SHA256SUMS` from the same 
 | macOS 11 or newer | `ap30emu-VERSION-macos-universal.tar.gz` | Apple silicon and Intel. Not signed: the first time, right-click → Open, or `xattr -d com.apple.quarantine ap30emu` |
 | Windows 10 / 11 x86-64 | `ap30emu-VERSION-windows-x86_64.zip` | Not signed: SmartScreen may ask once (More info → Run anyway). Run it from a terminal: it prints its log there |
 
-The JIT runs on Linux (x86-64 and AArch64) and on Macs (Intel and Apple silicon); on Windows the interpreter runs
-everything, about half the speed (still about real time for the official firmware on a 2018 laptop). `ap30emu --version` prints the version.
+The JIT runs on every release build: Linux (x86-64 and AArch64), Macs (Intel and Apple silicon) and Windows x86-64.
+On Windows, file and folder names outside ASCII (`--sd-dir`) need Windows 10 version 1903 or later, which runs the
+emulator in UTF-8. `ap30emu --version` prints the version.
 
 ## Build and run
 ```

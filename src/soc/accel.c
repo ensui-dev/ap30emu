@@ -20,8 +20,13 @@
  *   device for orders >= 3; orders 1-2 are wrong on the device and warn here). Input FIFO +0x40, output FIFO
  *   +0xa0 (DMAC2 requests 1 / 0): each input word is filtered at once and queued for the output; a read with
  *   nothing queued makes a DMA channel wait (bus_wait). +0x08 bit 15 = all n samples done, only while +0x04
- *   bit 15 is set; bit 0 = input room; bit 16 = 8 outputs queued. APE (0 / 1), FFT (2) and MAC (4) are not
- *   modelled: the input passes through unchanged with a hardware warning.
+ *   bit 15 is set; bit 0 = input room; bit 16 = 8 outputs queued. APE (functions 0 and 1, one per channel):
+ *   Monkey's Audio's NN filters of compression levels 2000-5000, chosen by +0x20 (orders and shifts, bit 31 =
+ *   file version 3980 or later), each channel keeping its own filter memories across blocks; a write to +0x20
+ *   with bit 21 set clears both (the stock module does it when a stream opens). Register use from the stock
+ *   module as run here and from echo-mini-newfw's HIFIACC notes ([EM], from the Echo Mini's stock module); the
+ *   filter maths is the format's, exact as decoders compute it; not checked on a device. FFT (2) and MAC (4)
+ *   are not modelled: the input passes through unchanged with a hardware warning.
  */
 #include <math.h>
 #include <string.h>
@@ -35,6 +40,14 @@
 #define IRQ_SYNTH 1
 #define IRQ_IMDCT 7
 #define HIFI_MAXN 8192
+#define APE_MAXORDER 1280
+#define APE_SLACK 512
+
+typedef struct {                                 /* one NN filter's memory */
+    int16_t coef[APE_MAXORDER], d[APE_MAXORDER + APE_SLACK], a[APE_MAXORDER + APE_SLACK];
+    int pos;                                     /* the next value goes to d[pos] / a[pos] */
+    int32_t avg;
+} ape_nn_t;
 
 typedef struct accel {
     soc_t *soc;
@@ -58,6 +71,9 @@ typedef struct accel {
     int32_t hf_q[HIFI_MAXN];
     unsigned hf_func, hf_n, hf_nin, hf_qhead, hf_qtail;
     bool hf_run;
+    /* HIFIACC's APE filters: per channel (function 0 / 1), up to three NN filters run in a row */
+    ape_nn_t ape[2][3];
+    int ape_set;                                 /* the filter set ape[][] holds: -1 none, else an index of ape_sets */
 } accel_t;
 
 static accel_t g_acc;
@@ -194,6 +210,69 @@ static int32_t sext(int64_t v, unsigned bits)
 
 static int sign(int64_t v) { return (v > 0) - (v < 0); }
 
+/* The APE filters: Monkey's Audio's NN filters (the format's public decoder behaviour), one channel at a time,
+ * the smallest filter first. +0x20 (bit 31 = file version 3980 or later) selects the set of a compression level:
+ * the order bits (26-30) and the shifts (nibbles at 16, 12, 8) the stock module writes are matched as a whole. */
+static const struct { uint32_t cfg; int n, order[3], shift[3]; } ape_sets[] = {
+    { 0x040b0000u, 1, { 16 }, { 11 } },                          /* level 2000 */
+    { 0x100b0000u, 1, { 64 }, { 11 } },                          /* 3000 */
+    { 0x280ad000u, 2, { 32, 256 }, { 10, 13 } },                 /* 4000 */
+    { 0x440bdf00u, 3, { 16, 256, 1280 }, { 11, 13, 15 } },       /* 5000 */
+};
+#define APE_CFG_MASK 0x7C0FFF00u
+#define APE_CFG_NEW 0x80000000u                  /* version 3980 and later: the newer adaptation */
+#define APE_CFG_CLEAR 0x00200000u                /* written once when a stream opens: clears both channels */
+
+static void ape_clear(accel_t *a)
+{
+    memset(a->ape, 0, sizeof a->ape);
+    for (int c = 0; c < 2; c++)
+        for (int k = 0; k < 3; k++) a->ape[c][k].pos = APE_MAXORDER;
+}
+
+static int ape_find(uint32_t cfg)
+{
+    for (int i = 0; i < (int)(sizeof ape_sets / sizeof ape_sets[0]); i++)
+        if ((cfg & APE_CFG_MASK) == ape_sets[i].cfg) return i;
+    return -1;
+}
+
+static int32_t ape_filter(accel_t *a, int32_t x)
+{
+    int set = a->ape_set;
+    if (set < 0) return x;
+    bool newer = a->hf_reg[0x20 / 4] & APE_CFG_NEW;
+    for (int k = 0; k < ape_sets[set].n; k++) {
+        ape_nn_t *f = &a->ape[a->hf_func & 1][k];
+        int order = ape_sets[set].order[k], shift = ape_sets[set].shift[k], sg = -sign(x);
+        const int16_t *d = f->d + f->pos - order, *ad = f->a + f->pos - order;
+        uint32_t dot = 0;
+        for (int i = 0; i < order; i++) {
+            dot += (uint32_t)(f->coef[i] * d[i]);
+            f->coef[i] = (int16_t)(f->coef[i] + sg * ad[i]);
+        }
+        int32_t y = (int32_t)((uint32_t)x + (uint32_t)(int32_t)(((int64_t)(int32_t)dot + (1ll << (shift - 1))) >> shift));
+        int16_t *ap = f->a + f->pos;
+        f->d[f->pos] = y > 32767 ? 32767 : y < -32768 ? -32768 : (int16_t)y;
+        if (newer) {
+            uint32_t m = y < 0 ? 0u - (uint32_t)y : (uint32_t)y;
+            *ap = m ? (int16_t)(-sign(y) * (8 << ((m > f->avg * 3ll) + (m > (uint32_t)(f->avg + f->avg / 3))))) : 0;
+            f->avg += (int32_t)(m - (uint32_t)f->avg) / 16;
+            ap[-1] >>= 1; ap[-2] >>= 1; ap[-8] >>= 1;
+        } else {
+            *ap = y == 0 ? 0 : (int16_t)(((y >> 28) & 8) - 4);
+            ap[-4] >>= 1; ap[-8] >>= 1;
+        }
+        if (++f->pos == APE_MAXORDER + APE_SLACK) {
+            memmove(f->d, f->d + APE_SLACK, APE_MAXORDER * sizeof f->d[0]);
+            memmove(f->a, f->a + APE_SLACK, APE_MAXORDER * sizeof f->a[0]);
+            f->pos = APE_MAXORDER;
+        }
+        x = y;
+    }
+    return x;
+}
+
 static void hf_start(accel_t *a, uint32_t v)
 {
     emu_t *e = a->soc->emu;
@@ -205,9 +284,16 @@ static void hf_start(accel_t *a, uint32_t v)
     if ((a->hf_func == 3 || a->hf_func == 5) && order && order < 3)
         emu_hwwarn(e, "hifiacc-order", "hifiacc: %s filter of order %u: the device gives wrong results below "
                    "order 3 ([EM]); the model computes the exact filter", a->hf_func == 3 ? "ALAC" : "FLAC", order);
-    if (a->hf_func != 3 && a->hf_func != 5)
+    if (a->hf_func < 2) {
+        int set = ape_find(a->hf_reg[0x20 / 4]);
+        if (set < 0)
+            emu_hwwarn(e, "hifiacc-ape-config", "hifiacc: APE filter configuration 0x%08x is none the stock module "
+                       "writes (levels 2000-5000): input passes through", a->hf_reg[0x20 / 4]);
+        if (set != a->ape_set) ape_clear(a);    /* another level: the memories hold nothing useful [?] */
+        a->ape_set = set;
+    } else if (a->hf_func != 3 && a->hf_func != 5)
         emu_hwwarn(e, "hifiacc-function", "hifiacc: function %u (%s) is not modelled: input passes through",
-                   a->hf_func, a->hf_func < 2 ? "APE filter" : a->hf_func == 2 ? "FFT" : "MAC");
+                   a->hf_func, a->hf_func == 2 ? "FFT" : "MAC");
 }
 
 static int32_t hf_filter(accel_t *a, int32_t x)
@@ -240,6 +326,7 @@ static int32_t hf_filter(accel_t *a, int32_t x)
         }
         return out;
     }
+    if (a->hf_func < 2) return ape_filter(a, x);
     return x;
 }
 
@@ -284,6 +371,7 @@ static void hf_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     }
     if (off < 0x40) {
         a->hf_reg[off / 4] = v;
+        if (off == 0x20 && (v & APE_CFG_CLEAR)) ape_clear(a);
         if (off == 0x0c) {
             if ((v & 3) == 3) hf_start(a, v);
             else a->hf_run = false;
@@ -328,6 +416,8 @@ void accel_reset(soc_t *s)
     a->sy_pos[0] = a->sy_pos[1] = 0;
     a->hf_run = false;
     a->hf_nin = a->hf_qhead = a->hf_qtail = 0;
+    ape_clear(a);
+    a->ape_set = -1;
     irq_set_core(s->emu, 1, IRQ_SYNTH, false);
     irq_set_core(s->emu, 1, IRQ_IMDCT, false);
 }

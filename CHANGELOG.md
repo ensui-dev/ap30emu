@@ -7,6 +7,17 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Windows: the x86-64 JIT runs there too (calls into C follow the Windows x64 convention; code memory from
+  VirtualAlloc). The same blocks as on Linux, the same instruction counts and frames as `--no-jit`; about 1.6 times
+  the interpreter's speed, as on Linux (measured under Wine).
+* Windows: the executable carries a manifest that runs it in UTF-8 (Windows 10 1903 and later), so `--sd-dir`
+  folders and paths with names outside ASCII work; such names came out garbled on the card before. Long paths are
+  allowed where the system enables them. The manifest is linked in place of the toolchain's default one.
+* Core B's HIFIACC runs the APE filters (functions 0 and 1): Monkey's Audio's NN filters of compression levels 2000
+  to 5000, file versions before and after 3980, each channel keeping its memories across blocks. APE files of every
+  level, 16 and 24 bit, now play bit-exact on the official firmware (they decoded to noise above level 1000).
+  `tests/apeenc.c`, a small test encoder of our own, makes the files; run_tests checks it against ffmpeg,
+  check_official plays its output on all four official releases.
 * Window: F4 shows a status line (audio rate, USB, card, headphones, core B); R records the screen as an animated GIF;
   dropping an image on the window restarts with it, dropping a `.state` file loads it. Headless: `--gif FILE`.
 * `--ram-init random[:SEED]` fills RAM with seeded noise at power-on instead of zeros, as a cold device has, so

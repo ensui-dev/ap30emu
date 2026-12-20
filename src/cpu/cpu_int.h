@@ -36,7 +36,7 @@ uint32_t dc_expand_imm(uint32_t h1, uint32_t h2);
 unsigned dc_it_step(core_t *c, uint32_t h1, uint32_t h2);   /* an instruction inside an IT block */          /* Thumb-2 modified immediate (no carry) */
 
 /* ---- JIT (jit_x64.c or jit_arm64.c by host; stubs in jit_x64.c elsewhere) ---- */
-#if defined(__x86_64__) && (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__))
+#if defined(__x86_64__) && (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__) || defined(_WIN32))
 #define JIT_X64 1
 #elif defined(__aarch64__) && (defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__))
 #define JIT_ARM64 1

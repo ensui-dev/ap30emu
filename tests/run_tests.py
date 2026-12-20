@@ -4,6 +4,7 @@
 arm-none-eabi binutils and run on the interpreter alone, plus host-side tool tests.
 Run with `make test`. CPU program tests are skipped when binutils are missing."""
 import collections
+import math
 import os
 import shlex
 import re
@@ -1168,6 +1169,52 @@ class SdExfat(unittest.TestCase):
             p = subprocess.run([*EMU, img, "--headless", "--until", "0.01s", "--sd-fs", "exfat:3K"],
                                capture_output=True, text=True, timeout=120)
             self.assertNotEqual(p.returncode, 0)
+
+
+
+import check_official  # noqa: E402
+
+
+def write_wav(path, frames, ch, fs=44100, bits=16):
+    n = bits // 8
+    data = b"".join(v.to_bytes(n, "little", signed=True) for f in frames for v in f)
+    with open(path, "wb") as fh:
+        fh.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " +
+                 struct.pack("<IHHIIHH", 16, 1, ch, fs, fs * n * ch, n * ch, bits) + b"data" +
+                 struct.pack("<I", len(data)) + data)
+    return data
+
+
+@unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "cc or ffmpeg missing")
+class ApeEncoder(unittest.TestCase):
+    """tests/apeenc.c makes the APE files of check_official's HIFIACC checks: ffmpeg must decode them exactly"""
+
+    def test_every_level_and_version_decodes_exactly(self):
+        with tempfile.TemporaryDirectory() as d:
+            enc = check_official.build_apeenc(d)
+            self.assertTrue(enc)
+            x, frames = 7, []
+            for i in range(30000):                 # tones, noise, and a clipped loud stretch
+                x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+                nz = ((x >> 8) & 0x7FF) - 1024
+                v = 9000 * math.sin(i * 0.0627) + 4000 * math.sin(i * 0.31) + nz
+                v *= 4 if 12000 <= i < 15000 else 1
+                frames.append(tuple(max(-32768, min(32767, int(v * (1 + c) / 2 + c * nz))) for c in range(2)))
+            frames24 = [tuple(max(-(1 << 23), v * 256 + ((i * 37 + c * 11) % 511) - 255) for c, v in enumerate(f))
+                        for i, f in enumerate(frames)]
+            for ch, bits in ((2, 16), (1, 16), (2, 24)):
+                wav = os.path.join(d, "in%d-%d.wav" % (ch, bits))
+                pcm = write_wav(wav, [f[:ch] for f in (frames24 if bits == 24 else frames)], ch, bits=bits)
+                for version, levels in ((3990, (1000, 2000, 3000, 4000, 5000)), (3970, (2000, 3000, 4000))):
+                    for level in levels:
+                        ape = os.path.join(d, "t.ape")
+                        subprocess.run([enc, "-l", str(level), "-v", str(version)] +
+                                       (["-b", "8192"] if version >= 3980 else []) + [wav, ape], check=True)
+                        out = subprocess.run(["ffmpeg", "-loglevel", "error", "-err_detect", "crccheck+explode", "-i",
+                                              ape, "-f", "s%dle" % bits, "-"], capture_output=True, timeout=120)
+                        self.assertEqual(out.returncode, 0, out.stderr)
+                        self.assertTrue(out.stdout == pcm, "%d ch, %d bit, version %d, level %d"
+                                        % (ch, bits, version, level))
 
 
 import jit_smoke  # noqa: E402

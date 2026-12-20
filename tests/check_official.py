@@ -12,7 +12,9 @@ on the main menu (the trigger code is absent from that build), so the language-l
 clock the microSD above 50 MHz (confirmed in its code), so the warning checks accept sd-clock-too-fast there. A third boot plays a generated tone from a microSD card and the recorded output is analysed.
 With the flac, ffmpeg and lame tools installed, four more boots run in parallel: a generated noisy three-tone
 signal as WAV, FLAC and ALAC (core B's HIFIACC filters, LPC orders >= 3), whose decoded output must be identical
-sample for sample, and the tone as MP3 (IMDCT36 and SYNTH). Frames are compared in memory only (nothing is written
+sample for sample, and the tone as MP3 (IMDCT36 and SYNTH). With a C compiler, two more: the signal as APE (HIFIACC's
+APE filters; files from tests/apeenc.c) at level 5000 over three frames, and as 24-bit at level 4000 in file version
+3970 against the 24-bit WAV. Frames are compared in memory only (nothing is written
 outside a temporary directory, nothing printed but pass / fail and counts)."""
 import math
 import os
@@ -72,6 +74,18 @@ def write_mix(path, fs=44100, seconds=5):
     with open(path, "wb") as f:
         f.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " +
                 struct.pack("<IHHIIHH", 16, 1, 2, fs, fs * 4, 4, 16) + b"data" + struct.pack("<I", len(data)) + data)
+
+
+def write_mix24(src, dst):
+    """the 16-bit mix as 24-bit samples (shifted up, a deterministic pattern in the 8 new bits)"""
+    d = open(src, "rb").read()
+    v = struct.unpack("<%dh" % ((len(d) - 44) // 2), d[44:])
+    data = b"".join(max(-(1 << 23), x * 256 + (i * 37) % 511 - 255).to_bytes(3, "little", signed=True)
+                    for i, x in enumerate(v))
+    with open(dst, "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " +
+                struct.pack("<IHHIIHH", 16, 1, 2, 44100, 44100 * 6, 6, 24) + b"data" + struct.pack("<I", len(data)) +
+                data)
 
 
 def samples(path):
@@ -154,6 +168,16 @@ def language_list(image):
     return header_date(image) >= "20260819"
 
 
+def build_apeenc(d):
+    """tests/apeenc.c (a test encoder of our own) built into d with the host C compiler, or None"""
+    cc = shutil.which(os.environ.get("CC", "cc")) or shutil.which("cc")
+    if not cc:
+        return None
+    exe = os.path.join(d, "apeenc")
+    p = subprocess.run([cc, "-O2", "-o", exe, os.path.join(HERE, "apeenc.c")], capture_output=True)
+    return exe if p.returncode == 0 else None
+
+
 def run(image, d, until, script, extra=()):
     sc = os.path.join(d, "in.txt")
     with open(sc, "w") as f:
@@ -189,6 +213,15 @@ def codecs(image, d, allowed=frozenset()):
     }
     if gapless(image):
         make["gapless"] = lambda m: flac_pair(mix, m)
+    enc = build_apeenc(d)
+    if enc:                                      # HIFIACC's APE filters: the extra-high level over 3 frames; 24-bit, file version 3970
+        make["ape"] = lambda m: subprocess.run([enc, "-l", "5000", "-b", "73728", mix, os.path.join(m, "mix.ape")],
+                                               check=True)
+        mix24 = os.path.join(d, "mix24.wav")
+        write_mix24(mix, mix24)
+        make["wav24"] = lambda m: shutil.copy(mix24, m)
+        make["ape24"] = lambda m: subprocess.run([enc, "-l", "4000", "-v", "3970", mix24, os.path.join(m, "mix.ape")],
+                                                 check=True)
     procs = {}
     for kind, mk in make.items():
         k = os.path.join(d, kind)
@@ -215,7 +248,16 @@ def codecs(image, d, allowed=frozenset()):
         joined = [("gapless: two FLAC tracks play as the one file did (same samples across the join)",
                    same_audio(pcm["flac"], pcm["gapless"], seconds=4)),
                   ("gapless playback: no hardware warning", not warn["gapless"])]
-    return joined + [
+    ape = []
+    if "ape" in procs:
+        ape = [("APE level 5000 playback is lossless, across frames (same output as the WAV)",
+                same_audio(pcm["wav"], pcm["ape"])),
+               ("APE 24-bit level 4000, file version 3970, playback is lossless (same output as the 24-bit WAV)",
+                same_audio(pcm["wav24"], pcm["ape24"])),
+               ("APE playback: no hardware warning", not (warn["ape"] or warn["ape24"] or warn["wav24"]))]
+    else:
+        print("skip  APE checks (no C compiler for tests/apeenc.c)")
+    return joined + ape + [
         ("FLAC playback is lossless (same output as the WAV)", same_audio(pcm["wav"], pcm["flac"])),
         ("ALAC playback is lossless (same output as the WAV)", same_audio(pcm["wav"], pcm["alac"])),
         ("MP3 playback: 440 Hz left, 660 Hz right at 44.1 kHz",
@@ -223,7 +265,8 @@ def codecs(image, d, allowed=frozenset()):
         ("MP3 playback: level within 0.5 dB of the WAV's",
          left[1] > 0 and abs(20 * math.log10(left[1] / (12000 / 32768)) + 43) < 0.5),
         ("FLAC / ALAC / MP3 playback: no hardware warning", not any(warn[k] for k in ("flac", "alac", "mp3"))),
-        ("WAV / FLAC / ALAC / MP3%s playback: no audible underrun" % (" / gapless" if "gapless" in gaps else ""),
+        ("WAV / FLAC / ALAC / MP3%s%s playback: no audible underrun" % (" / gapless" if "gapless" in gaps else "",
+                                                                       " / APE" if "ape" in gaps else ""),
          not any(gaps.values())),
     ]
 

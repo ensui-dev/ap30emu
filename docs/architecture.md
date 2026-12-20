@@ -217,6 +217,10 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   official-firmware checks pass. Most of the remaining cost is per instruction in the handlers and the
   flush/check of the complex path; the next step is a JIT built on these classes.
 * 2026-11-27, JIT (x86-64; src/cpu/jit_x64.c, own code; --no-jit for the interpreter, other hosts interpret).
+  2026-12-20: Windows x86-64 too (the Windows x64 convention for calls into C: arguments in rcx / rdx / r8, 32 bytes
+  of shadow space, rdi / rsi saved by the entry; VirtualAlloc). Its volatile registers are a subset of System V's,
+  so code that assumed System V clobbers stays right. Under Wine: the same 1159 blocks for 5 s of V1.8.3, the same
+  instruction counts and frame as --no-jit and as the Linux build, run_tests 43/43 with the Windows build.
   2026-12-20: src/cpu/jit_arm64.c, the same blocks and exits for AArch64 hosts (Linux, macOS with MAP_JIT and
   per-thread write protection, the instruction cache flushed after each block). Guest flags stay bytes in core_t;
   AArch64's NZCV after ADDS / SUBS has the guest's meaning, so CSET takes them and a guest condition is tested by
@@ -372,6 +376,21 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   8523): the microSD's slower PIO on the device is not explained by a per-block pause (its DMA rate would drop
   too) and is left open [?]. The official firmware reads storage a little slower, so the regression baseline
   moves: three-run scenario coreA 1677222727 / 942730317 / 2454641282, coreB 6974290, WAV 9cbf4fd446b82670.
+* 2026-12-20, HIFIACC's APE filters (src/soc/accel.c). The TRM lists the function only; the register use is
+  echo-mini-newfw's (docs/HIFIACC.md, from the Echo Mini's stock APE module [EM]) and was seen again with
+  `--trace-dev hifiacc,dmac2` on official V1.8.3: when a stream opens, +0x0c = 0x1000 << 15, +0x20 = the
+  configuration, then the same | 0x200000, +0x10 = 3, +0x00 = 0x01080108, +0x04 = 0x830083 and a start with no data;
+  then per channel and block of 4096 samples, +0x0c = function (0 = Y, 1 = X) | n << 15, +0x20 = 0x80000000 and then
+  the configuration, the start, and the in-place DMAC2 transfer; the end is read from DMAC2 (RawTfr), not +0x08.
+  The model: the configuration word as a whole picks one of the four filter sets of Monkey's Audio levels 2000-5000
+  (orders 16; 64; 32 + 256; 16 + 256 + 1280; shifts from the nibbles at bits 16 / 12 / 8), bit 31 picks the
+  adaptation of file versions 3980 and later, each channel keeps its own memories across blocks, a write with bit
+  21 set clears both. Results: mixes encoded by tests/apeenc.c (our own encoder, checked against ffmpeg with CRC
+  checks for every level, both versions, mono and stereo, 16 and 24 bit) play identically to the WAV on V1.8.3:
+  level 5000 over frame boundaries, level 4000 as file version 3970, levels 2000 and 3000, mono, and 24-bit 96 kHz
+  at levels 5000 and 4000 (3970); check_official's APE boots pass on V1.8.3, V1.7.8, 5.0.0 and the July build. Not on a device: whether
+  the hardware matches the format's maths in corner cases (saturation, 32-bit overflow of the dot product) is
+  open.
 * 2026-12-20, exFAT cards and read latency (prompted by third-party firmware whose cover decoder re-walked a path
   every slice and ran 2-3x slower on a device with an exFAT card than emulated). src/storage/exfat.c builds exFAT volumes from
   the public specification (boot regions with checksum, one FAT holding chains only for the bitmap, up-case table and
@@ -421,7 +440,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   firmware never loads one), so the model carries the standard D[512] (ISO 11172-3 table 3-B.3; values from the
   public-domain PDMP3, src/soc/synth_window.c, NOTICE). HIFIACC: FLAC (function 5) and ALAC (function 3) filters in
   exact integer maths behind the FIFOs at +0x40 / +0xa0, done bit +0x08[15] gated by +0x04[15]; an empty output
-  FIFO makes the DMA channel wait. APE (0 / 1), FFT (2) and MAC (4): pass-through with a hardware warning. DMAC
+  FIFO makes the DMA channel wait. APE (0 / 1): modelled since 2026-12-20 (note above). FFT (2) and MAC (4): pass-through with a hardware warning. DMAC
   fixes: a channel whose source is not ready (bus_wait on the read) no longer writes the destination; DMAC2 uses
   core B's address map: stock passes HIGHRAM addresses at 0x0100xxxx (dualcore.md § DMA transfer), and the
   HIGHRAM0 alias at 0 is accepted as well [inferred]. Results (official V1.7.8, tests/check_official.py): a noisy
