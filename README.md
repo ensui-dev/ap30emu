@@ -25,7 +25,10 @@ Status: **in development**, steps a-h of [docs/architecture.md](docs/architectur
 * Official firmware, from your own copy: V1.8.3, V1.7.8, the factory 5.0.0 and the July 0.0.0 build boot to their
   UI, keep their settings (`--persist`) and play WAV, FLAC, ALAC, MP3, AAC and Ogg Vorbis from microSD; FLAC and
   ALAC decode bit-exact, V1.8.3's gapless FLAC joins sample for sample (`make check-official`).
-* Not yet: HIFIACC's APE filters (high-compression APE files), USB, Bluetooth. Window audio can stutter in heavy
+* USB File Transfer: with `--usb pc`, plugging the cable in (F5, `vbus on`) connects the player to a built-in PC that
+  enumerates it and reads both drives (internal volume and microSD) the way a computer does; the stock firmware shows
+  its USB Mode menu and connected screen. Connecting a real computer (USB/IP) is in progress.
+* Not yet: HIFIACC's APE filters (high-compression APE files), USB audio, Bluetooth. Window audio can stutter in heavy
   phases on a slow host; headless output, including `--wav`, is exact regardless of speed.
 
 Not affiliated with Hidizs or Rockchip. No firmware is included: official images are your own copy.

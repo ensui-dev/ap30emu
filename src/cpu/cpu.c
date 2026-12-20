@@ -159,6 +159,9 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
         } else {
             *v = d->read ? d->read(d->ctx, c, off, size) : 0;
         }
+        if (c->emu->trace_mask >> (d->trace_id & 63) & 1)
+            emu_log(c->emu, LOG_INFO, "trace %s %s%d +0x%03x %s 0x%08x (%s pc 0x%08x)", d->name, write ? "W" : "R",
+                    size * 8, off, write ? "<-" : "->", *v, c->name, c->insn_pc);
         if (c->state == CORE_STALL) return false;
         if (c->bus_err) return data_fault(c, addr);
         return true;

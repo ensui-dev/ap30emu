@@ -13,6 +13,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   firmware reading never-written RAM shows up.
 * `--watch` takes up to 16 addresses (was 4) and refuses more with an error; extra addresses used to be
   dropped silently.
+* USB: the OTG controller works in device mode, and `--usb pc` puts a computer at the other end of the cable. Plugging
+  in (F5, `vbus on`) on the stock firmware brings up its USB Mode menu; File Transfer enumerates as the real player
+  (`071b:3203`, two drives) and the log lists what the computer found: descriptors, each drive's name and size, its
+  partition table. The default stays `charger`.
+* `--trace-dev NAME[,NAME]` logs every register access to the named devices.
 * Input scripts: `battery MV` sets the battery voltage during a run, `battery MV TIME` changes it linearly over TIME
   (10 ms steps), so low-battery paths that start mid-session can be tested. `--battery` only set it at start-up.
 * `--profile` counted a core as busy far too often while both cores ran: every time slice, even one of ~50 cycles,

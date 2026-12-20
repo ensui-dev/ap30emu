@@ -123,7 +123,13 @@ h. I2S, codec model, audio out: official playback.
 
 Known gaps (questions to the specifications' owner when a step reaches them): the HIFI / IMDCT / SYNTH accelerators
 used by the stock codecs; the stock firmware's handling of the reserved partition and the boot-loader area on a
-built layout; USB and the Bluetooth module protocol on UART1.
+built layout; the Bluetooth module protocol on UART1.
+
+USB (2026-12-20): src/soc/usbotg.c models the OTG controller in device / slave mode (register layout from the public
+RK312X TRM ch26, the same controller family; features from TRM ch14); src/usb/host.c is the PC at the other end
+(`--usb pc`): bus idle 3 ms (the device suspends; the stock attach detection waits for that), reset, enumeration,
+a mass-storage probe of every LUN. FIFO sizes at reset are an assumption (the stock firmware never programs them and
+needs 128 words in FIFO 0). Test: tests/usbdev.c, a small mass-storage device built with arm-none-eabi-gcc.
 
 ## Decisions (user, 2026-11-25)
 1. CPU core: own ARMv7-M interpreter in C; SDL3 for window and audio.

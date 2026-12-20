@@ -21,6 +21,7 @@
 #include "front/audio.h"
 #include "storage/disk.h"
 #include "storage/layout.h"
+#include "usb/host.h"
 #include "storage/sdcard.h"
 
 #ifndef AP30EMU_VERSION
@@ -38,6 +39,9 @@ static const char USAGE[] =
         "  --fw2               boot as if from FW2 (PMU_SYS_REG3 marker 0x18CF)\n"
         "  --battery MV        battery voltage (default 3950 mV)\n"
         "  --vbus              USB power connected from the start\n"
+        "  --trace-dev NAME[,NAME]   log every register access to these devices (usb, mailbox, i2s, ...)\n"
+        "  --usb pc|charger    what the USB cable leads to: a PC that enumerates the player, or a charger\n"
+        "                      (default; power only)\n"
         "  --headphone-35 / --headphone-44 / --microsd   plugged / inserted from the start\n"
         "  --dac-hp-detect J   jack wired to the CS43198's HP_DETECT pin: none (default), 3.5 or 4.4\n"
         "  --input FILE        timed input script (see docs: '1.5s press a', '3s wheel +5', ...)\n"
@@ -179,6 +183,7 @@ int main(int argc, char **argv)
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
     double speed = 0;
+    const char *usb_end = "charger", *trace_devs = 0;
     bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
     const char *profile_path = 0;
     const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *export_path[2] = { 0, 0 };
@@ -223,6 +228,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--export-emmc") && v) { export_path[1] = v; i++; }
         else if (!strcmp(a, "--persist") && v) { persist = v; i++; }
         else if (!strcmp(a, "--trace-pc") && v) { trace_pcs = v; i++; }
+        else if (!strcmp(a, "--trace-dev") && v) { trace_devs = v; i++; }
         else if (!strcmp(a, "--watch") && v) { watch_addrs = v; i++; }
         else if (!strcmp(a, "--profile") && v) { profile_path = v; i++; }
         else if (!strcmp(a, "--wav") && v) { wav_path = v; i++; }
@@ -292,6 +298,10 @@ int main(int argc, char **argv)
             i++;
         }
         else if (!strcmp(a, "--vbus")) vbus = true;
+        else if (!strcmp(a, "--usb") && v) {
+            if (strcmp(v, "pc") && strcmp(v, "charger")) return fail("--usb: pc or charger, not \"%s\"", v);
+            usb_end = v; i++;
+        }
         else if (!strcmp(a, "--stop-on-reset")) stop_on_reset = true;
         else if (a[0] == '-') goto bad;
         else if (!image) { image = a; image_arg = i; }
@@ -457,6 +467,25 @@ bad:
 
     board_set_battery_mv(s->board, cfg.battery_mv);
     board_set_vbus(s->board, cfg.vbus);
+    if (trace_devs) {
+        char names[256];
+        snprintf(names, sizeof names, "%s", trace_devs);
+        for (char *t = strtok(names, ","); t; t = strtok(0, ",")) {
+            bool found = false;
+            for (unsigned k = 0; k < s->ndevs; k++)
+                if (!strcmp(s->devs[k].name, t)) { e->trace_mask |= 1ull << (s->devs[k].trace_id & 63); found = true; }
+            if (!found) {
+                char known[600] = "";
+                for (unsigned k = 0; k < s->ndevs; k++)
+                    if (!strstr(known, s->devs[k].name)) {
+                        strncat(known, " ", sizeof known - strlen(known) - 1);
+                        strncat(known, s->devs[k].name, sizeof known - strlen(known) - 1);
+                    }
+                return fail("--trace-dev: no device \"%s\"; devices:%s", t, known);
+            }
+        }
+    }
+    usbhost_t *usbhost = !strcmp(usb_end, "pc") ? usbhost_new(s) : 0;
     board_set_headphone(s->board, 0, cfg.hp35);
     board_set_headphone(s->board, 1, cfg.hp44);
     board_set_dac_hp_detect(s->board, cfg.dac_hp);
@@ -489,6 +518,9 @@ bad:
         emu_report(e);
         i2s_report(s);
         i2s0_report(s);
+        usbotg_report(s);
+        usbhost_report(usbhost);
+        usbhost_free(usbhost);
         audio_close(audio);
         for (int k = 0; k < 2; k++)
             if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
@@ -577,6 +609,7 @@ bad:
     }
     i2s_report(s);
     i2s0_report(s);
+    usbotg_report(s);
     uint64_t audible, frames = board_audio_frames(s->board, &audible);
     if (frames)
         emu_log(e, LOG_INFO, "audio: %llu frames from I2S1, %llu audible%s", (unsigned long long)frames,
@@ -589,6 +622,8 @@ bad:
         if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
         if (export_path[k] && disk_export(disks[k], export_path[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
     }
+    usbhost_report(usbhost);
+    usbhost_free(usbhost);
     int rc = e->exit_code;
     if (gt) fclose(gt);
     if (e->logf) fclose(e->logf);

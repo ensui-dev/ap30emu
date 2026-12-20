@@ -147,6 +147,7 @@ static void machine(st_t *st, emu_t *e, soc_t *s, disk_t *disks[2])
     i2s0_state(st);
     mshc_state(st);
     mailbox_state(st);
+    usbotg_state(st);
     vop_state(st);
     board_state(st, s->board);
     for (int k = 0; k < 2; k++) {

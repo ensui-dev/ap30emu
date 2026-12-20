@@ -210,6 +210,9 @@ static inline struct sdcard *soc_card(soc_t *s, unsigned which) { return s->card
 void vop_init(soc_t *s, device_t *d);
 void vop_reset(soc_t *s);
 void stub_init(soc_t *s, device_t *d, const char *name, uint32_t base, uint32_t size);
+void usbotg_init(soc_t *s, device_t *d);   /* usbotg.c; the host's side in usbotg.h */
+void usbotg_reset(soc_t *s);
+void usbotg_report(soc_t *s);
 
 /* tracing helper: log an access when the device's trace bit is set */
 void soc_trace(soc_t *s, const char *dev, bool write, uint32_t off, uint32_t val, int size);

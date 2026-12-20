@@ -1,0 +1,588 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (c) the ap30emu contributors */
+/*
+ * Built-in USB host (see host.h). Timing follows the USB 2.0 specification where it sets one: 100 ms attach
+ * debounce (7.1.7.3) with the bus idle, so the device suspends after 3 ms (7.1.7.6), 50 ms root-port reset (7.1.7.5, TDRSTR), 10 ms reset recovery (TRSTRCY), 2 ms after
+ * SET_ADDRESS (9.2.6.3). A packet takes its high-speed wire time; a NAKed transaction is tried again as soon as
+ * the device side changes (an endpoint enabled, FIFO written), or after 1 ms, as a host controller keeps polling.
+ * Mass storage: USB Mass Storage Class Bulk-Only Transport 1.0 with SCSI commands (SPC / SBC).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "host.h"
+#include "../soc/soc.h"
+#include "../soc/usbotg.h"
+#include "../board/board.h"
+
+enum { H_OFF, H_WAIT_PULLUP, H_BUS_IDLE, H_DEBOUNCE, H_RESET, H_RECOVERY, H_RUN, H_IDLE };
+enum { X_CTRL, X_BULK_IN, X_BULK_OUT };
+enum { R_OK = 0, R_STALL = -1, R_TIMEOUT = -2 };
+
+typedef struct usbhost usbhost_t;
+typedef void (*done_fn)(usbhost_t *h, int res);
+
+typedef struct xfer {
+    int kind;
+    unsigned ep;
+    uint8_t setup[8];
+    uint8_t *buf;
+    unsigned len, done;
+    int stage;                                   /* control: 0 SETUP, 1 data, 2 status */
+    bool data_in;
+    emu_time_t start;
+    done_fn fn;
+} xfer_t;
+
+struct usbhost {
+    soc_t *s;
+    emu_t *e;
+    event_t ev;
+    int state;
+    bool busy, waiting;                          /* a transfer is running / it got NAKed and waits for the device */
+    xfer_t x;
+    emu_time_t t_attach;
+    uint64_t naks;
+
+    /* enumeration */
+    int step;
+    unsigned mps0, nstr, cur_str, enum_tries;
+    uint8_t dev[18], cfg[1024];
+    unsigned cfg_len;
+    uint16_t lang;
+    uint8_t buf[4096];
+
+    /* mass storage */
+    int msc_if, msc_in, msc_out;
+    unsigned msc_mps_in, msc_mps_out;
+    unsigned max_lun, lun, tries;
+    uint32_t tag;
+    int mstep;
+    uint8_t cbw[31], csw[13], data[4096];
+    unsigned data_len;
+    bool data_in;
+    void (*cmd_done)(usbhost_t *h, int status);
+};
+
+#define LOGI(h, ...) emu_log((h)->e, LOG_INFO, "usb host: " __VA_ARGS__)
+#define LOGD(h, ...) emu_log((h)->e, LOG_DEBUG, "usb host: " __VA_ARGS__)
+
+static emu_time_t wire_ps(unsigned bytes) { return PS_PER_US + (emu_time_t)bytes * 16667; }   /* 480 Mbit/s */
+
+static void at(usbhost_t *h, emu_time_t t) { event_schedule(h->e, &h->ev, t); }
+static void after(usbhost_t *h, emu_time_t dt) { at(h, emu_now(h->e) + dt); }
+
+/* ---- transfers -------------------------------------------------------------------------------------------------- */
+static void start(usbhost_t *h, emu_time_t delay)
+{
+    h->busy = true;
+    h->waiting = false;
+    h->x.done = 0;
+    h->x.stage = 0;
+    h->x.start = emu_now(h->e) + delay;
+    after(h, delay);
+}
+
+static void control(usbhost_t *h, uint8_t rt, uint8_t req, uint16_t val, uint16_t idx, uint16_t len, uint8_t *buf,
+                    done_fn fn, emu_time_t delay)
+{
+    xfer_t *x = &h->x;
+    memset(x, 0, sizeof *x);
+    x->kind = X_CTRL;
+    uint8_t s[8] = { rt, req, (uint8_t)val, (uint8_t)(val >> 8), (uint8_t)idx, (uint8_t)(idx >> 8), (uint8_t)len,
+                     (uint8_t)(len >> 8) };
+    memcpy(x->setup, s, 8);
+    x->buf = buf;
+    x->len = len;
+    x->data_in = rt & 0x80;
+    x->fn = fn;
+    start(h, delay);
+}
+
+static void bulk(usbhost_t *h, bool in, unsigned ep, uint8_t *buf, unsigned len, done_fn fn)
+{
+    xfer_t *x = &h->x;
+    memset(x, 0, sizeof *x);
+    x->kind = in ? X_BULK_IN : X_BULK_OUT;
+    x->ep = ep;
+    x->buf = buf;
+    x->len = len;
+    x->fn = fn;
+    start(h, 20 * PS_PER_US);
+}
+
+static void finish(usbhost_t *h, int res)
+{
+    h->busy = false;
+    h->waiting = false;
+    if (h->x.fn) h->x.fn(h, res);
+}
+
+/* one transaction of the running transfer */
+static void transact(usbhost_t *h)
+{
+    xfer_t *x = &h->x;
+    soc_t *s = h->s;
+    usb_res_t r;
+    unsigned n = 0, mps;
+    emu_time_t cost = wire_ps(0);
+    bool next_stage = false, complete = false;
+    if (x->kind == X_CTRL) {
+        mps = h->mps0;
+        if (x->stage == 0) {
+            r = usbotg_setup(s, x->setup);
+            cost = wire_ps(8);
+            if (r == USB_ACK) { x->stage = x->len ? 1 : 2; next_stage = true; }
+        } else if (x->stage == 1 && x->data_in) {
+            unsigned want = x->len - x->done < mps ? x->len - x->done : mps;
+            r = usbotg_in(s, 0, x->buf + x->done, want, &n);
+            cost = wire_ps(n);
+            if (r == USB_ACK) { x->done += n; if (n < mps || x->done >= x->len) { x->stage = 2; next_stage = true; } }
+        } else if (x->stage == 1) {
+            unsigned chunk = x->len - x->done < mps ? x->len - x->done : mps;
+            r = usbotg_out(s, 0, x->buf + x->done, chunk);
+            cost = wire_ps(chunk);
+            if (r == USB_ACK) { x->done += chunk; if (x->done >= x->len) { x->stage = 2; next_stage = true; } }
+        } else {                                 /* status: the opposite direction, zero length */
+            if (x->data_in && x->len) r = usbotg_out(s, 0, 0, 0);
+            else r = usbotg_in(s, 0, h->buf, 0, &n);
+            if (r == USB_ACK) complete = true;
+        }
+    } else if (x->kind == X_BULK_IN) {
+        mps = usbotg_mps(s, x->ep, true);
+        if (!mps) mps = h->msc_mps_in;
+        unsigned want = x->len - x->done < mps ? x->len - x->done : mps;
+        r = usbotg_in(s, x->ep, x->buf + x->done, want, &n);
+        cost = wire_ps(n);
+        if (r == USB_ACK) { x->done += n; if (n < mps || x->done >= x->len) complete = true; }
+    } else {
+        mps = h->msc_mps_out;
+        unsigned chunk = x->len - x->done < mps ? x->len - x->done : mps;
+        r = usbotg_out(s, x->ep, x->buf + x->done, chunk);
+        cost = wire_ps(chunk);
+        if (r == USB_ACK) { x->done += chunk; if (x->done >= x->len) complete = true; }
+    }
+    if (r == USB_STALL) {
+        LOGD(h, "STALL (%s, ep %u, stage %d)", x->kind == X_CTRL ? "control" : "bulk", x->ep, x->stage);
+        finish(h, R_STALL);
+        return;
+    }
+    if (r == USB_NAK) {
+        h->naks++;
+        h->waiting = true;
+        emu_time_t limit = x->kind == X_CTRL ? 5 * PS_PER_S : 30 * PS_PER_S;
+        if (emu_now(h->e) - x->start > limit) {
+            LOGI(h, "%s transfer on endpoint %u got no answer for %llu s: given up", x->kind == X_CTRL ? "control" :
+                 "bulk", x->ep, (unsigned long long)(limit / PS_PER_S));
+            finish(h, R_TIMEOUT);
+            return;
+        }
+        after(h, PS_PER_MS);                     /* or earlier, when the device side changes (kick) */
+        return;
+    }
+    h->waiting = false;
+    if (complete) {
+        at(h, emu_now(h->e) + cost);             /* the handshake ends after the packet */
+        h->x.stage = 3;
+        return;
+    }
+    after(h, cost + (next_stage ? 2 * PS_PER_US : 0));
+}
+
+/* ---- descriptors ------------------------------------------------------------------------------------------------ */
+static void ascii_of(const uint8_t *d, unsigned n, char *out, unsigned cap)
+{
+    unsigned k = 0;
+    for (unsigned i = 2; i + 1 < n && k + 1 < cap; i += 2) {
+        unsigned c = d[i] | d[i + 1] << 8;
+        out[k++] = c >= 32 && c < 127 ? (char)c : '?';
+    }
+    out[k] = 0;
+}
+
+static const char *class_name(unsigned c, unsigned sub, unsigned proto)
+{
+    if (c == 8) return sub == 6 && proto == 0x50 ? "mass storage, SCSI, bulk-only" : "mass storage";
+    if (c == 1) return sub == 1 ? "audio control" : sub == 2 ? "audio streaming" : "audio";
+    if (c == 3) return "HID";
+    if (c == 0xFF) return "vendor";
+    return "?";
+}
+
+static void log_config(usbhost_t *h)
+{
+    const uint8_t *d = h->cfg;
+    unsigned n = h->cfg_len;
+    if (n >= 9)
+        LOGI(h, "configuration %u: %u interface(s), %s-powered, %u mA", d[5], d[4], (d[7] & 0x40) ? "self" : "bus",
+             d[8] * 2u);
+    for (unsigned i = 0; i + 2 <= n && d[i] >= 2; i += d[i]) {
+        const uint8_t *p = d + i;
+        if (p[1] == 4 && p[0] >= 9) {
+            LOGI(h, "  interface %u alt %u: class %02x/%02x/%02x (%s), %u endpoint(s)", p[2], p[3], p[5], p[6], p[7],
+                 class_name(p[5], p[6], p[7]), p[4]);
+            if (p[5] == 8 && p[6] == 6 && p[7] == 0x50 && h->msc_if < 0) h->msc_if = p[2];
+        } else if (p[1] == 5 && p[0] >= 7) {
+            static const char *type[4] = { "control", "isochronous", "bulk", "interrupt" };
+            unsigned mps = p[4] | (p[5] & 7) << 8;
+            LOGI(h, "    endpoint 0x%02x %s %s, %u bytes", p[2], (p[2] & 0x80) ? "IN" : "OUT", type[p[3] & 3], mps);
+            if ((p[3] & 3) == 2 && h->msc_if >= 0) {
+                if ((p[2] & 0x80) && h->msc_in < 0) { h->msc_in = p[2] & 15; h->msc_mps_in = mps; }
+                if (!(p[2] & 0x80) && h->msc_out < 0) { h->msc_out = p[2] & 15; h->msc_mps_out = mps; }
+            }
+        }
+    }
+}
+
+/* ---- mass storage (bulk-only transport) ------------------------------------------------------------------------ */
+static void msc_next(usbhost_t *h, int status);
+
+static void bot_csw_done(usbhost_t *h, int res)
+{
+    uint32_t sig = h->csw[0] | h->csw[1] << 8 | h->csw[2] << 16 | (uint32_t)h->csw[3] << 24;
+    uint32_t tag = h->csw[4] | h->csw[5] << 8 | h->csw[6] << 16 | (uint32_t)h->csw[7] << 24;
+    if (res || h->x.done != 13 || sig != 0x53425355u || tag != h->tag) {
+        LOGI(h, "bad CSW (result %d, %u bytes, signature 0x%08x, tag %u for %u)", res, h->x.done, sig, tag, h->tag);
+        h->cmd_done(h, -1);
+        return;
+    }
+    h->cmd_done(h, h->csw[12]);
+}
+
+static void bot_read_csw(usbhost_t *h, int res)
+{
+    (void)res;
+    bulk(h, true, (unsigned)h->msc_in, h->csw, 13, bot_csw_done);
+}
+
+static void bot_data_done(usbhost_t *h, int res)
+{
+    h->data_len = h->x.done;
+    if (res == R_STALL) {                        /* clear the halt, then the CSW */
+        control(h, 0x02, 0x01, 0, (uint16_t)(h->data_in ? 0x80 | h->msc_in : h->msc_out), 0, 0, bot_read_csw,
+                20 * PS_PER_US);
+        return;
+    }
+    bot_read_csw(h, res);
+}
+
+static void bot_cbw_done(usbhost_t *h, int res)
+{
+    if (res) { h->cmd_done(h, -1); return; }
+    unsigned len = h->cbw[8] | h->cbw[9] << 8;
+    if (!len) { bot_read_csw(h, 0); return; }
+    if (h->data_in) bulk(h, true, (unsigned)h->msc_in, h->data, len, bot_data_done);
+    else bulk(h, false, (unsigned)h->msc_out, h->data, len, bot_data_done);
+}
+
+static void scsi(usbhost_t *h, const uint8_t *cb, unsigned cblen, unsigned len, bool in,
+                 void (*fn)(usbhost_t *h, int status))
+{
+    memset(h->cbw, 0, sizeof h->cbw);
+    uint32_t tag = ++h->tag;
+    uint8_t head[15] = { 0x55, 0x53, 0x42, 0x43, (uint8_t)tag, (uint8_t)(tag >> 8), (uint8_t)(tag >> 16),
+                         (uint8_t)(tag >> 24), (uint8_t)len, (uint8_t)(len >> 8), (uint8_t)(len >> 16),
+                         (uint8_t)(len >> 24), (uint8_t)(in ? 0x80 : 0), (uint8_t)h->lun, (uint8_t)cblen };
+    memcpy(h->cbw, head, 15);
+    memcpy(h->cbw + 15, cb, cblen);
+    h->data_in = in;
+    h->data_len = 0;
+    h->cmd_done = fn;
+    bulk(h, false, (unsigned)h->msc_out, h->cbw, 31, bot_cbw_done);
+}
+
+static void trim(char *s) { for (size_t n = strlen(s); n && s[n - 1] == ' '; n--) s[n - 1] = 0; }
+
+static void log_block0(usbhost_t *h)
+{
+    const uint8_t *b = h->data;
+    if (h->data_len < 512) { LOGI(h, "LUN %u block 0: %u bytes", h->lun, h->data_len); return; }
+    bool sig = b[510] == 0x55 && b[511] == 0xAA;
+    if (sig && (b[0] == 0xEB || b[0] == 0xE9) && !memcmp(b + 82, "FAT32", 5))
+        LOGI(h, "LUN %u block 0: FAT32 boot sector, volume label \"%.11s\"", h->lun, (const char *)b + 71);
+    else if (sig && (b[0] == 0xEB || b[0] == 0xE9) && !memcmp(b + 54, "FAT", 3))
+        LOGI(h, "LUN %u block 0: FAT boot sector, volume label \"%.11s\"", h->lun, (const char *)b + 43);
+    else if (sig) {
+        const uint8_t *p = b + 446;
+        LOGI(h, "LUN %u block 0: partition table, first partition type 0x%02x at block %u, %u blocks", h->lun, p[4],
+             p[8] | p[9] << 8 | p[10] << 16 | (unsigned)p[11] << 24, p[12] | p[13] << 8 | p[14] << 16 | (unsigned)p[15] << 24);
+    } else
+        LOGI(h, "LUN %u block 0: no boot signature", h->lun);
+}
+
+/* per LUN: INQUIRY -> TEST UNIT READY (retried while not ready) -> READ CAPACITY -> READ block 0 */
+static void msc_next(usbhost_t *h, int status)
+{
+    static const uint8_t inquiry[6] = { 0x12, 0, 0, 0, 36, 0 }, tur[6] = { 0 }, sense[6] = { 0x03, 0, 0, 0, 18, 0 };
+    static const uint8_t cap[10] = { 0x25 }, rd[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    switch (h->mstep++) {
+    case 0:
+        scsi(h, inquiry, 6, 36, true, msc_next);
+        break;
+    case 1: {
+        if (status) { LOGI(h, "LUN %u: INQUIRY failed (status %d)", h->lun, status); h->mstep = 6; msc_next(h, 0); break; }
+        char vendor[9], product[17], rev[5];
+        memcpy(vendor, h->data + 8, 8); vendor[8] = 0; trim(vendor);
+        memcpy(product, h->data + 16, 16); product[16] = 0; trim(product);
+        memcpy(rev, h->data + 32, 4); rev[4] = 0; trim(rev);
+        LOGI(h, "LUN %u: \"%s\" \"%s\" \"%s\", type %u%s", h->lun, vendor, product, rev, h->data[0] & 31,
+             (h->data[1] & 0x80) ? ", removable" : "");
+        h->tries = 0;
+        scsi(h, tur, 6, 0, false, msc_next);
+        break;
+    }
+    case 2:
+        if (status) {                            /* not ready: sense, then try again a little later */
+            h->mstep = 20;
+            scsi(h, sense, 6, 18, true, msc_next);
+            break;
+        }
+        scsi(h, cap, 10, 8, true, msc_next);
+        break;
+    case 3: {
+        if (status || h->data_len < 8) { LOGI(h, "LUN %u: READ CAPACITY failed", h->lun); h->mstep = 6; msc_next(h, 0); break; }
+        uint32_t last = (uint32_t)h->data[0] << 24 | h->data[1] << 16 | h->data[2] << 8 | h->data[3];
+        uint32_t bs = (uint32_t)h->data[4] << 24 | h->data[5] << 16 | h->data[6] << 8 | h->data[7];
+        double bytes = (last + 1.0) * bs;
+        LOGI(h, "LUN %u: %u blocks of %u bytes (%.1f %s)", h->lun, last + 1, bs,
+             bytes >= 1048576.0 ? bytes / 1048576.0 : bytes / 1024.0, bytes >= 1048576.0 ? "MiB" : "KiB");
+        scsi(h, rd, 10, 512, true, msc_next);
+        break;
+    }
+    case 4:
+        if (status) LOGI(h, "LUN %u: READ of block 0 failed (status %d)", h->lun, status);
+        else log_block0(h);
+        /* fall through */
+    case 5: case 6:
+        if (h->lun < h->max_lun) {
+            h->lun++;
+            h->mstep = 0;
+            msc_next(h, 0);
+        } else {
+            LOGI(h, "mass storage probe done, %.3f s after the cable went in",
+                 (double)(emu_now(h->e) - h->t_attach) / (double)PS_PER_S);
+            h->state = H_IDLE;
+        }
+        break;
+    case 20: {                                   /* sense data of a failed TEST UNIT READY */
+        unsigned key = h->data_len >= 14 ? h->data[2] & 15 : 0, asc = h->data_len >= 14 ? h->data[12] : 0;
+        if (key == 2 && asc == 0x3A) {           /* medium not present: final, as a PC treats it */
+            LOGI(h, "LUN %u: no medium", h->lun);
+            h->mstep = 6;
+            msc_next(h, 0);
+            break;
+        }
+        if (h->tries++ == 0 || h->tries % 10 == 0)
+            LOGI(h, "LUN %u: not ready (sense key %u, ASC 0x%02x)%s", h->lun, key, asc,
+                 h->tries > 1 ? ", still" : ", trying again every 0.5 s");
+        if (h->tries > 120) { LOGI(h, "LUN %u: never became ready", h->lun); h->mstep = 6; msc_next(h, 0); break; }
+        h->mstep = 21;                           /* wait, then TEST UNIT READY again (tick calls back) */
+        after(h, PS_PER_S / 2);
+        break;
+    }
+    case 21:
+        h->mstep = 2;
+        scsi(h, tur, 6, 0, false, msc_next);
+        break;
+    }
+}
+
+static void max_lun_done(usbhost_t *h, int res)
+{
+    h->max_lun = res == R_OK && h->x.done == 1 ? h->buf[0] : 0;
+    LOGI(h, "mass storage: %u LUN(s)%s", h->max_lun + 1, res == R_STALL ? " (GET MAX LUN stalled)" : "");
+    h->lun = 0;
+    h->mstep = 0;
+    msc_next(h, 0);
+}
+
+/* ---- enumeration ------------------------------------------------------------------------------------------------ */
+static void enum_next(usbhost_t *h, int res);
+
+/* manufacturer, product, serial number (those the device descriptor names), then SET_CONFIGURATION */
+static void next_string(usbhost_t *h)
+{
+    while (h->nstr < 3 && !h->dev[14 + h->nstr]) h->nstr++;
+    if (h->nstr < 3) {
+        h->cur_str = h->nstr++;
+        h->step = 7;
+        control(h, 0x80, 6, (uint16_t)(0x0300 | h->dev[14 + h->cur_str]), h->lang, 255, h->buf, enum_next,
+                20 * PS_PER_US);
+        return;
+    }
+    h->msc_if = h->msc_in = h->msc_out = -1;
+    log_config(h);
+    h->step = 10;
+    control(h, 0x00, 9, h->cfg[5], 0, 0, 0, enum_next, 20 * PS_PER_US);   /* SET_CONFIGURATION */
+}
+
+static void enum_next(usbhost_t *h, int res)
+{
+    if (res) {                                   /* as a PC does: reset the port and start over, a few times */
+        LOGI(h, "enumeration step %d failed (%s)%s", h->step, res == R_STALL ? "STALL" : "no answer",
+             h->enum_tries < 5 ? ": resetting the port" : ": given up");
+        if (h->enum_tries++ < 5) {
+            h->state = H_DEBOUNCE;
+            after(h, 100 * PS_PER_MS);
+        } else
+            h->state = H_IDLE;
+        return;
+    }
+    switch (h->step++) {
+    case 0:                                      /* the first 64 bytes of the device descriptor, at address 0 */
+        control(h, 0x80, 6, 0x0100, 0, 64, h->buf, enum_next, 0);
+        break;
+    case 1:
+        if (h->x.done >= 8) h->mps0 = h->buf[7];
+        if (h->mps0 != 8 && h->mps0 != 16 && h->mps0 != 32 && h->mps0 != 64) h->mps0 = 64;
+        control(h, 0x00, 5, 1, 0, 0, 0, enum_next, 20 * PS_PER_US);   /* SET_ADDRESS 1 */
+        break;
+    case 2:
+        control(h, 0x80, 6, 0x0100, 0, 18, h->dev, enum_next, 2 * PS_PER_MS);
+        break;
+    case 3:
+        LOGI(h, "device %04x:%04x, USB %x.%02x, class %02x, EP0 %u bytes, release %x.%02x, %u configuration(s)",
+             h->dev[8] | h->dev[9] << 8, h->dev[10] | h->dev[11] << 8, h->dev[3], h->dev[2], h->dev[4], h->dev[7],
+             h->dev[13], h->dev[12], h->dev[17]);
+        control(h, 0x80, 6, 0x0200, 0, 9, h->cfg, enum_next, 20 * PS_PER_US);
+        break;
+    case 4: {
+        unsigned total = h->cfg[2] | h->cfg[3] << 8;
+        if (total > sizeof h->cfg) total = sizeof h->cfg;
+        control(h, 0x80, 6, 0x0200, 0, (uint16_t)total, h->cfg, enum_next, 20 * PS_PER_US);
+        break;
+    }
+    case 5:
+        h->cfg_len = h->x.done;
+        control(h, 0x80, 6, 0x0300, 0, 255, h->buf, enum_next, 20 * PS_PER_US);   /* languages */
+        break;
+    case 6:
+        h->lang = h->x.done >= 4 ? (uint16_t)(h->buf[2] | h->buf[3] << 8) : 0x0409;
+        h->nstr = 0;
+        next_string(h);
+        break;
+    case 7: {                                    /* a string came back */
+        static const char *what[3] = { "manufacturer", "product", "serial number" };
+        char text[128];
+        ascii_of(h->buf, h->x.done, text, sizeof text);
+        LOGI(h, "%s \"%s\"", what[h->cur_str], text);
+        next_string(h);
+        break;
+    }
+    case 10:
+        LOGI(h, "configured, %.3f s after the cable went in", (double)(emu_now(h->e) - h->t_attach) / (double)PS_PER_S);
+        if (h->msc_if >= 0 && h->msc_in > 0 && h->msc_out > 0)
+            control(h, 0xA1, 0xFE, 0, (uint16_t)h->msc_if, 1, h->buf, max_lun_done, 100 * PS_PER_US);
+        else
+            h->state = H_IDLE;
+        break;
+    }
+}
+
+/* ---- connection ------------------------------------------------------------------------------------------------- */
+static void tick(emu_t *e, void *arg)
+{
+    usbhost_t *h = arg;
+    (void)e;
+    switch (h->state) {
+    case H_BUS_IDLE:                             /* no traffic during the debounce: the device suspends after 3 ms */
+        usbotg_bus_idle(h->s);
+        h->state = H_DEBOUNCE;
+        after(h, 97 * PS_PER_MS);
+        break;
+    case H_DEBOUNCE:
+        LOGD(h, "bus reset");
+        usbotg_bus_reset(h->s, true);
+        h->state = H_RESET;
+        after(h, 50 * PS_PER_MS);
+        break;
+    case H_RESET:
+        usbotg_bus_reset(h->s, false);
+        h->state = H_RECOVERY;
+        after(h, 10 * PS_PER_MS);
+        break;
+    case H_RECOVERY:
+        h->state = H_RUN;
+        h->step = 0;
+        h->mps0 = 64;
+        enum_next(h, 0);
+        break;
+    case H_RUN: case H_IDLE:
+        if (!h->busy) {                          /* a pause between transfers ended */
+            if (h->mstep == 21) msc_next(h, 0);
+            break;
+        }
+        if (h->x.stage == 3) { finish(h, R_OK); break; }
+        transact(h);
+        break;
+    default:
+        break;
+    }
+}
+
+static void kick(void *arg, uint64_t when)
+{
+    usbhost_t *h = arg;
+    if (h->state == H_WAIT_PULLUP && usbotg_pullup(h->s)) {
+        LOGD(h, "device pull-up seen");
+        h->state = H_BUS_IDLE;
+        at(h, (emu_time_t)when + 3 * PS_PER_MS);
+        return;
+    }
+    if (h->state >= H_BUS_IDLE && !usbotg_pullup(h->s)) {
+        LOGI(h, "the device disconnected (pull-up off)");
+        event_cancel(h->e, &h->ev);
+        h->busy = h->waiting = false;
+        h->state = H_WAIT_PULLUP;
+        return;
+    }
+    if (h->busy && h->waiting) {
+        emu_time_t t = (emu_time_t)when + 2 * PS_PER_US;
+        if (!event_queued(&h->ev) || h->ev.when > t) at(h, t);
+    }
+}
+
+static void on_vbus(void *ctx, bool on)
+{
+    usbhost_t *h = ctx;
+    if (on && h->state == H_OFF) {
+        h->t_attach = emu_now(h->e);
+        h->enum_tries = 0;
+        h->state = H_WAIT_PULLUP;
+        LOGD(h, "cable in");
+        kick(h, emu_now(h->e));
+    } else if (!on && h->state != H_OFF) {
+        LOGI(h, "cable out");
+        event_cancel(h->e, &h->ev);
+        usbotg_detach(h->s);
+        h->busy = h->waiting = false;
+        h->state = H_OFF;
+    }
+}
+
+usbhost_t *usbhost_new(soc_t *s)
+{
+    usbhost_t *h = calloc(1, sizeof *h);
+    h->s = s;
+    h->e = s->emu;
+    h->msc_if = h->msc_in = h->msc_out = -1;
+    event_init(&h->ev, tick, h);
+    event_host(&h->ev);                          /* the host is outside the machine: not in save states */
+    usbotg_set_host(s, kick, h);
+    board_on_vbus(s->board, on_vbus, h);
+    if (board_vbus(s->board)) on_vbus(h, true);
+    return h;
+}
+
+void usbhost_report(usbhost_t *h)
+{
+    if (h && h->naks) LOGD(h, "%llu NAKs", (unsigned long long)h->naks);
+}
+
+void usbhost_free(usbhost_t *h)
+{
+    if (!h) return;
+    usbotg_set_host(h->s, 0, 0);
+    board_on_vbus(h->s->board, 0, 0);
+    free(h);
+}

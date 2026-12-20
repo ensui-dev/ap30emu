@@ -5,6 +5,7 @@ arm-none-eabi binutils and run on the interpreter alone, plus host-side tool tes
 Run with `make test`. CPU program tests are skipped when binutils are missing."""
 import os
 import re
+import shutil
 import struct
 import sys
 import unittest
@@ -786,6 +787,43 @@ class Profile(unittest.TestCase):
         self.assertGreater(b1, 1000, counts)
         for x, y in ((a1, a2), (b1, b2)):
             self.assertLess(abs(x - y), max(x, y) * 0.01 + 2, counts)
+
+
+def c_body(path):
+    """a C test firmware as the body of a test image: compiled to assembly, entered through main()"""
+    r = subprocess.run(["arm-none-eabi-gcc", "-mcpu=cortex-m3", "-mthumb", "-Os", "-ffreestanding", "-fno-builtin",
+                        "-fno-tree-loop-distribute-patterns", "-Wall", "-Wextra", "-Werror", "-S", "-o", "-", path],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(r.stderr)
+    return "  bl main\n  b .\n" + r.stdout
+
+
+HAVE_GCC = shutil.which("arm-none-eabi-gcc") is not None
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and os.path.exists(EMU), "arm-none-eabi-gcc or build/ap30emu missing")
+class Usb(unittest.TestCase):
+    def test_pc_enumerates_and_reads_a_mass_storage_device(self):
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            p = subprocess.run([EMU, img, "--headless", "--until", "1s", "--vbus", "--usb", "pc"],
+                               capture_output=True, text=True, timeout=120)
+        log = p.stderr
+        self.assertIn("uart1> usbdev up", log)
+        self.assertIn("usb host: device 1209:0001, USB 2.00, class 00, EP0 64 bytes", log)
+        self.assertIn('usb host: manufacturer "ap30emu"', log)
+        self.assertIn('usb host: product "USB test disk"', log)
+        self.assertIn("usb host:   interface 0 alt 0: class 08/06/50 (mass storage, SCSI, bulk-only), 2 endpoint(s)", log)
+        self.assertIn("uart1> configured", log)
+        self.assertIn('usb host: LUN 0: "AP30EMU" "TEST DISK" "0.01", type 0, removable', log)
+        self.assertIn("usb host: LUN 0: 64 blocks of 512 bytes", log)
+        self.assertIn('usb host: LUN 0 block 0: FAT boot sector, volume label "TESTDISK   "', log)
+        self.assertIn("usb host: mass storage probe done", log)
+        self.assertNotIn("hardware warning", log.lower())
 
 
 @unittest.skipUnless(asm.TOOLS and os.path.exists(EMU), "binutils or build/ap30emu missing")

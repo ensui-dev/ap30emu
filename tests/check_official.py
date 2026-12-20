@@ -271,6 +271,17 @@ def main():
             checks += codecs(image, d, allowed)
         else:
             print("skip  FLAC / ALAC / MP3 checks (flac, ffmpeg or lame not found)")
+        # USB: the cable to a PC on the main menu, File Transfer chosen in the USB Mode menu
+        rc4, log4 = run(image, d, "22s", "15s vbus on\n17.5s tap a\n21s dump %s\n21.5s quit\n" % f("usb.png"),
+                        ["--usb", "pc"])
+        checks += [
+            ("USB: a PC enumerates the player as mass storage 071b:3203",
+             "usb host: device 071b:3203" in log4 and "class 08/06/50 (mass storage, SCSI, bulk-only)" in log4),
+            ("USB: LUN 0 is the internal volume (partition table, FAT32 partition)",
+             bool(re.search(r"LUN 0 block 0: partition table, first partition type 0x0[bc]", log4))),
+            ("USB: LUN 1 is the microSD slot (no card: no medium)", "usb host: LUN 1: no medium" in log4),
+            ("USB: no hardware warning", not warnings(log4) - allowed),
+        ]
     for name, good in checks:
         print("%s  %s" % ("PASS" if good else "FAIL", name))
         ok &= good

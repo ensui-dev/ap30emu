@@ -40,7 +40,7 @@ struct emu {
     bool ram_random;                             /* --ram-init random: RAM holds noise at power-on, as on a device */
     uint32_t ram_seed;
     FILE *logf;
-    unsigned trace_mask;                         /* bit per device trace id */
+    uint64_t trace_mask;                         /* --trace-dev: bit per device trace id */
 
     hwwarn_t hwwarn[MAX_HWWARN];
     unsigned nhwwarn;

@@ -44,7 +44,10 @@ static uint32_t stub_read(void *ctx, core_t *c, uint32_t off, int size)
                 st->name, off, c->name, c->insn_pc);
     }
     uint32_t w = off < sizeof st->reg ? st->reg[off >> 2] : 0;
-    return size == 4 ? w : (w >> ((off & 3) * 8)) & (size == 2 ? 0xFFFFu : 0xFFu);
+    uint32_t r = size == 4 ? w : (w >> ((off & 3) * 8)) & (size == 2 ? 0xFFFFu : 0xFFu);
+    if (st->soc->emu->log_level >= LOG_DEBUG)
+        emu_log(st->soc->emu, LOG_DEBUG, "%s: read%d +0x%03x = 0x%x (pc 0x%08x)", st->name, size * 8, off, r, c->insn_pc);
+    return r;
 }
 
 static void stub_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
@@ -55,6 +58,8 @@ static void stub_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         emu_log(st->soc->emu, LOG_WARN, "%s: block not modelled yet (first access: write +0x%x = 0x%x by %s, pc 0x%08x)",
                 st->name, off, v, c->name, c->insn_pc);
     }
+    if (st->soc->emu->log_level >= LOG_DEBUG)
+        emu_log(st->soc->emu, LOG_DEBUG, "%s: write%d +0x%03x = 0x%x (pc 0x%08x)", st->name, size * 8, off, v, c->insn_pc);
     if (off < sizeof st->reg && size == 4)
         st->reg[off >> 2] = v;
 }
@@ -120,6 +125,7 @@ soc_t *soc_new(emu_t *e)
     d = new_dev(s); pwm_init(s, d, 1, 0x40100000u); map_all(s, d);
     d = new_dev(s); vop_init(s, d); map_all(s, d);
     d = new_dev(s); mailbox_init(s, d); map_all(s, d);
+    d = new_dev(s); usbotg_init(s, d); map_all(s, d);
     d = new_dev(s); i2s_init(s, d); map_all(s, d);
     d = new_dev(s); i2s0_init(s, d); map_all(s, d);
     d = new_dev(s); acodec_init(s, d); map_all(s, d);
@@ -138,7 +144,6 @@ soc_t *soc_new(emu_t *e)
         { "spi0", 0x40070000u, 0x10000 },
         { "spi1", 0x40080000u, 0x10000 },
         { "ebc", 0x60040000u, 0x10000 }, { "sfc", 0x60060000u, 0x10000 },
-        { "usb", 0x60080000u, 0x40000 },
     };
     for (unsigned i = 0; i < sizeof stubs / sizeof stubs[0]; i++) {
         d = new_dev(s);
@@ -297,6 +302,7 @@ void soc_reset(soc_t *s, bool power_on)
     pwm_reset(s);
     vop_reset(s);
     mailbox_reset(s);
+    usbotg_reset(s);
     i2s_reset(s);
     i2s0_reset(s);
     acodec_reset(s);

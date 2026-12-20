@@ -62,6 +62,7 @@ void i2s_state(st_t *st);
 void i2s0_state(st_t *st);
 void mshc_state(st_t *st);
 void mailbox_state(st_t *st);
+void usbotg_state(st_t *st);
 void vop_state(st_t *st);
 void board_state(st_t *st, struct board *b);
 struct panel;

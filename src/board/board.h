@@ -52,6 +52,8 @@ unsigned board_battery_mv(const board_t *b);
 /* USB power present (GRF_SOC_USB_STATUS bits 0/1) */
 void board_set_vbus(board_t *b, bool on);
 bool board_vbus(const board_t *b);
+/* called whenever VBUS is set (cable in / out): the USB host model attaches and detaches with it */
+void board_on_vbus(board_t *b, void (*fn)(void *ctx, bool on), void *ctx);
 /* volume wheel: queue n steps (+ = towards the firmware's "volume up" code 0x400) */
 void board_wheel(board_t *b, int steps);
 /* headphone jacks: GPIO0_13 = 3.5 mm detect (1 = plugged, measured, MUNIX M7a); the 4.4 mm plug changes
