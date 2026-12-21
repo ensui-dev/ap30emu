@@ -243,6 +243,12 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   playback profile: LSL.W by register 2.6 M/s, SMLAL 2.0 M/s, SUBS.W / RSB.W / TST.W #imm 2.1 M/s. Host instructions
   now 11.8 G for the 3 s of playback (21.4 G before both rounds) and 32.2 G for the 20 s boot (61.3 G); counts,
   WAV and frame identical as before; diff_unicorn --seq 40 x 4000 with three seeds: 0 mismatches.
+  Third round: an IT block's inline part also takes the 1-cycle 32-bit data processing (one RSB.W in a block sent
+  the whole block, its CMP and BX included, to dc_it_step), and a last POP / LDM (POP.W) runs on the multiple-load
+  fast path under its condition, its slow path through dc_it_step with ITSTATE set. 10.75 G for the 3 s of playback,
+  27.4 G for the 20 s boot (61.3 G at 0.1.1). What is left is mostly per slice: with both cores running the run loop
+  switches every 250 ns (~50 cycles), ~240 host instructions of dispatch per slice (emu_run, cpu_run, exec_run,
+  jit_run, the trampoline); longer slices would change the interleaving, so the results.
   2026-12-20: Windows x86-64 too (the Windows x64 convention for calls into C: arguments in rcx / rdx / r8, 32 bytes
   of shadow space, rdi / rsi saved by the entry; VirtualAlloc). Its volatile registers are a subset of System V's,
   so code that assumed System V clobbers stays right. Under Wine: the same 1159 blocks for 5 s of V1.8.3, the same

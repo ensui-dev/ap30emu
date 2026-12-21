@@ -143,14 +143,19 @@ static void advance(i2s_t *i, emu_time_t now)
     while (i->t_next <= now) {
         if (i->count) {
             if (i->in_underrun) {
+                /* the device keeps frame alignment: after an underrun the FIFO resumes at a left slot, a right slot
+                 * in between stays silent [measured: MUNIX T10, a left-only tone stayed left after gaps of 1-8
+                 * slots, odd and even, and after an empty-FIFO start] */
+                if (i->right && words_per_frame(i) == 2) {
+                    emit(i, 0, true);
+                    i->run_words++;
+                    i->underrun_words++;
+                    i->t_next += i->period;
+                    continue;
+                }
                 i->in_underrun = false;
                 emu_log(i->soc->emu, LOG_DEBUG, "I2S1: underrun ends at %.6f s, %llu silent slots", (double)i->t_next / PS_PER_S,
                         (unsigned long long)i->run_words);
-                if (i->right && words_per_frame(i) == 2)
-                    emu_hwwarn(i->soc->emu, "i2s-underrun-mid-frame", "I2S1: an underrun ended mid-frame (an odd number "
-                               "of silent slots): the next word plays on the right channel, so the emulator swaps left and "
-                               "right from here on; whether the device keeps frame alignment is not known [?]. Filling the "
-                               "FIFO before XFER start, and keeping it from running dry, avoids it");
             }
             uint32_t w = i->fifo[i->head];
             i->head = (i->head + 1) % FIFO;

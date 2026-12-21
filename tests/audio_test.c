@@ -162,6 +162,23 @@ int main(void)
     CHECK(fabs(got.l - g) < 1e-3 && fabs(got.r + g) < 1e-3, "DAC level: half scale at -6 dB, both channels");
     CHECK(got.audible > 800, "no underrun gaps while topped up");
 
+    /* the FIFO runs dry, 2 ms and part of a slot of silence (both parities of silent slots), then a left-only tone:
+     * the device keeps frame alignment, the tone stays left (MUNIX T10) */
+    {
+        bool left = true;
+        for (int k = 0; k < 8 && left; k++) {
+            for (int t = 0; t < 100 && (rd(I2S1 + 0x0C) & 0x3F); t++) run_us(10);
+            run_us(2000 + 6 * (unsigned)k);
+            got.audible = 0;
+            got.l = got.r = 0;
+            for (int i = 0; i < 8; i++) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0); }
+            run_us(300);
+            (void)rd(I2S1 + 0x0C);               /* the FIFO model catches up when read */
+            if (!(got.audible && got.l > 0 && got.r == 0)) { left = false; printf("k %d: l %f r %f\n", k, got.l, got.r); }
+        }
+        CHECK(left, "after an underrun of an odd or even number of slots a left-only tone stays left");
+    }
+
     /* ASP_SPRATE set to 48 kHz for ~5 ms while LRCK runs at 44.1 kHz, then back: one stretch, reported as ended */
     dac_write(0x01000B, 2);
     for (int t = 0; t < 50; t++) {

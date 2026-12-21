@@ -308,6 +308,8 @@ struct slow {                                    /* out-of-line handler call for
     uint8_t *field[8]; unsigned nfield;
     exec_fn fn; uint32_t h1, h2, pc, next, fst;
     uint8_t *back;                               /* where the fast path continues */
+    uint8_t it;                                  /* non-zero: the last instruction of an IT block, run through
+                                                    dc_it_step with this ITSTATE */
 };
 struct inval { uint8_t *field[2]; uint32_t size, next; uint8_t *back; };   /* store hit decoded code */
 
@@ -800,9 +802,17 @@ static uint8_t *emit_bx_fast(uint32_t h1, uint32_t fst, uint8_t **slow2)
  * exec_in_it, a register-only instruction costs 1 cycle (+ fetch wait) taken or skipped, and a skipped one is not
  * counted. eit = the IT instruction at offset o and address pc; returns the bytes covered (IT and block), 0 =
  * nothing emitted (the generic path: dc_it_step for every instruction). */
+static bool it_body_ok(const struct dc_entry *e)   /* inline in an IT block's register-only part */
+{
+    unsigned jop = dc_jop(e->fn);
+    if (e->kind == DC_SIMPLE && jop != JOP_CALL) return true;
+    return jop == JOP_DPSH || jop == JOP_DPIMM || jop == JOP_DPREG;   /* 1 cycle, taken or skipped alike */
+}
+
 static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry *eit, uint32_t o, uint32_t olim,
                                uint32_t fw, uint32_t fsz, uint32_t pc, unsigned *ninsn, struct fix *keep,
-                               unsigned *nkeep)
+                               unsigned *nkeep, struct slow *slow, unsigned *nslow, struct inval *inv,
+                               unsigned *ninv)
 {
     uint32_t h1 = eit->h1, it = h1 & 0xFF, firstcond = it >> 4, mask = it & 0xF;
     unsigned cnt = 4 - (unsigned)__builtin_ctz(mask);
@@ -813,8 +823,7 @@ static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry
         if (o2 >= olim) return 0;
         struct dc_entry *e = base + (o2 >> 1);
         if (!e->fn) dc_fill(c, e, o2);
-        bool simple = e->kind == DC_SIMPLE && dc_jop(e->fn) != JOP_CALL;
-        if (!simple && k + 1 < cnt) return 0;    /* only the last one may need its handler */
+        if (!it_body_ok(e) && k + 1 < cnt) return 0;   /* only the last one may need its handler */
         state[k] = it;
         it = (it & 7) == 0 ? 0 : (it & 0xE0) | ((it << 1) & 0x1F);
         x[k] = e;
@@ -825,7 +834,7 @@ static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry
     uint8_t *start = bp;
     /* the register-only part: IT and the instructions before a last one that needs its handler */
     unsigned nin = cnt;
-    if (!(x[cnt - 1]->kind == DC_SIMPLE && dc_jop(x[cnt - 1]->fn) != JOP_CALL)) nin = cnt - 1;
+    if (!it_body_ok(x[cnt - 1])) nin = cnt - 1;
     uint32_t sum = 1 + (eit->fstall ? fw : 0), last = sum;
     for (unsigned k = 0; k < nin; k++) { last = 1 + (x[k]->fstall ? fw : 0); sum += last; }
     uint8_t *check = 0;
@@ -838,7 +847,10 @@ static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry
         uint8_t *skip = 0, *at = bp;
         unsigned cond = state[k] >> 4;
         if (cond < 14) { emit_cond(cond); skip = jcc(J_E); }
-        if (!emit_simple_it(dc_jop(x[k]->fn), x[k]->h1, x[k]->h2, true)) {
+        unsigned jk = dc_jop(x[k]->fn);
+        bool ok = jk >= JOP_DPSH && jk <= JOP_DPREG ? emit_dp32(jk, x[k]->h1, x[k]->h2) == 1
+                                                    : emit_simple_it(jk, x[k]->h1, x[k]->h2, true);
+        if (!ok) {
             if (k + 1 < cnt) { bp = start; return 0; }
             bp = at;                             /* the last one after all: its handler */
             sum -= 1 + (x[k]->fstall ? fw : 0);
@@ -864,7 +876,27 @@ static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry
         exit_pc(lpc, 0);
         *over = (uint8_t)(bp - (over + 1));
         uint32_t lfst = xl->fstall ? fw : 0;
-        if (is_bx(xl->h1)) {                     /* a last BX: inline under its condition, else as below */
+        unsigned ljop = dc_jop(xl->fn);
+        struct ldst md;
+        if ((ljop == JOP_POP || ljop == JOP_LDM32) && multi_decode(ljop, xl->h1, xl->wide ? xl->h2 : 0, &md) &&
+            md.load) {                           /* a last POP / LDM: the fast path under its condition */
+            unsigned cond = state[cnt - 1] >> 4;
+            uint8_t *skip = 0, *after = 0;
+            if (cond < 14) { emit_cond(cond); skip = jcc(J_E); }
+            struct slow *sl = &slow[(*nslow)++];
+            *sl = (struct slow){ .fn = xl->fn, .h1 = xl->h1, .h2 = xl->wide ? xl->h2 : 0, .pc = lpc,
+                                 .next = lpc + llen, .fst = lfst, .it = (uint8_t)state[cnt - 1] };
+            bool left = emit_multi(&md, lfst, lpc + llen, sl, &inv[*ninv], keep, nkeep);
+            if (inv[*ninv].field[0]) (*ninv)++;
+            if (!left) after = jmp_fwd();
+            if (skip) {                          /* skipped: 1 cycle, not counted (exec_in_it) */
+                patch(skip, bp);
+                add_r12(1 + lfst);
+                cmp_r12_r14();
+                keep[(*nkeep)++] = (struct fix){ jcc(J_AE), lpc + llen, 0 };
+            }
+            if (after) patch(after, bp);
+        } else if (is_bx(xl->h1)) {                     /* a last BX: inline under its condition, else as below */
             unsigned cond = state[cnt - 1] >> 4;
             uint8_t *skip = 0, *slow2;
             if (cond < 14) { emit_cond(cond); skip = jcc(J_E); }
@@ -1057,7 +1089,8 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         }
         bool is_it = (h1 & 0xFF00) == 0xBF00 && (h1 & 0xF);
         if (is_it) {
-            uint32_t covered = emit_it_inline(c, base, e, o, olim, fw, fsz, pc, &ninsn, keep, &nkeep);
+            uint32_t covered = emit_it_inline(c, base, e, o, olim, fw, fsz, pc, &ninsn, keep, &nkeep, slow, &nslow,
+                                              inv, &ninv);
             if (covered) { pc += covered; o += covered; continue; }
         }
         ninsn++;
@@ -1087,7 +1120,12 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
     for (unsigned i = 0; i < nslow; i++) {
         struct slow *sl = &slow[i];
         for (unsigned j = 0; j < sl->nfield; j++) patch(sl->field[j], bp);
-        emit_checked(sl->fn, sl->h1, sl->h2, sl->pc, sl->next, sl->fst, fsz, CK_NORMAL, keep, &nkeep);
+        if (sl->it) {
+            mov_mem8(OFF(itstate), sl->it);
+            emit_checked(dc_it_step, sl->h1, sl->h2, sl->pc, sl->next, sl->fst, fsz, CK_IT_LAST, keep, &nkeep);
+        } else {
+            emit_checked(sl->fn, sl->h1, sl->h2, sl->pc, sl->next, sl->fst, fsz, CK_NORMAL, keep, &nkeep);
+        }
         jmp_to(sl->back);
     }
     /* stores that hit decoded code: ram_code_invalidate(ram, offset, size); leave if a block was dropped */

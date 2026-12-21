@@ -18,9 +18,10 @@
  *    while the FIFO drains;
  *  - a CON write while entries are still waiting in the FIFO corrupts the transfer
  *    (warned, the waiting bytes dropped; M4 R5: bursts still queued). The entry already
- *    on the bus (its first cycle started) is in the output stage and finishes as stored:
- *    a command followed at once by a mode change, as in RAMWR then CON = two-phase, is
- *    sent (assumed; the device evidence only covers whole bursts still waiting); so does a register read straight after a command
+ *    on the bus (its first cycle started) and the one queued right behind it finish as
+ *    stored: RAMWR, one data byte, then CON = two-phase sends both [measured: MUNIX T10
+ *    Q18 at timing 15/63/31]; entries further back are dropped (M4 R5; how deep the
+ *    output stage is beyond one entry is not measured); so does a register read straight after a command
  *    store when the software then stores again before the FIFO is empty (R3).
  *    Polling STATUS until the FIFO is empty is fine (the M4 driver's drain).
  * FIFO depth: 64 entries (assumed: rounded up from the ~44-word drain measured).
@@ -193,10 +194,11 @@ static void vop_write(void *ctx, core_t *c, uint32_t off, uint32_t val, int size
     case 0x00:
         check_suspect(v, now);
         if (pending(v, now) && val != v->con) {
-            /* the head entry may already be on the bus: it finishes as stored */
+            /* the head entry may already be on the bus: it and the entry behind it finish as stored */
             bool on_bus = v->bus_start[v->head] <= now;
-            unsigned waiting = v->count - (on_bus ? 1 : 0);
-            emu_time_t keep = on_bus ? v->done[v->head] : now;
+            unsigned kept = on_bus ? (v->count >= 2 ? 2 : v->count) : 0;
+            unsigned waiting = v->count - kept;
+            emu_time_t keep = kept ? v->done[(v->head + kept - 1) % FIFO_DEPTH] : now;
             if (waiting) {
                 emu_hwwarn(v->soc->emu, "vop-con-write-while-busy",
                            "VOP: CON changed (0x%03x -> 0x%03x) with %u FIFO entries waiting (pc 0x%08x): the "

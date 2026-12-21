@@ -575,6 +575,19 @@ class VopPanel(unittest.TestCase):
         self.assertNotIn("HARDWARE", log)
         self.assertEqual((px(0, 0), px(1, 0)), ((255, 0, 0), (255, 0, 0)))
 
+    def test_mode_change_after_command_and_one_byte(self):
+        # RAMWR on the bus and one data byte (0x00) queued behind it when CON goes two-phase: both go out (MUNIX T10
+        # Q18), so the first pixel is 0x00 then red's first byte (0x00F8: blue); a second queued byte is dropped
+        ramwr = "  movs r1, #0x2C\n  str r1, [r5, #0x28]          @ RAMWR\n"
+        byte = "  movs r1, #0\n  str r1, [r5, #0x2C]\n"
+        pre = SOC_PRE[:-len(ramwr)] + DRAIN + ramwr
+        log, px = run_image(pre + byte + SOC_POST)
+        self.assertNotIn("HARDWARE", log)
+        self.assertEqual(px(0, 0)[0], 0)
+        self.assertGreater(px(0, 0)[2], 150)
+        log, px = run_image(pre + byte + byte + SOC_POST)
+        self.assertIn("vop-con-write-while-busy", log)
+
     def test_command_in_split_mode(self):
         log, px = run_image(SOC_PRE + DRAIN + "  movs r1, #2\n  str r1, [r5]\n" + DRAIN +
                             "  movs r1, #0x2C\n  str r1, [r5, #0x28]\n" + SOC_POST)
