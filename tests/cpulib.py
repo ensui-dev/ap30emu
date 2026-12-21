@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) the ap30emu contributors
-"""ctypes wrapper around build/libcputest.so: one Cortex-M3 core on 128 KiB of RAM at address 0."""
+"""ctypes wrapper around build/libcputest.so ($AP30EMU_CPUTEST for another build): one Cortex-M3 core on 128 KiB of
+RAM at address 0."""
 import ctypes
 import os
 
-_LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "libcputest.so")
+_LIB = os.environ.get("AP30EMU_CPUTEST") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build",
+                                                          "libcputest.so")
 
 
 class Core:

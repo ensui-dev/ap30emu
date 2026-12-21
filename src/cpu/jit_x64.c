@@ -182,51 +182,61 @@ static void flush_all(void)
     jit_epoch++;
 }
 
-/* ---- inline register-only instructions; false: call the handler instead ---- */
-static bool emit_simple(unsigned jop, uint32_t h1, uint32_t h2)
+/* ---- inline register-only instructions; false: call the handler instead (nothing emitted) ----
+ * in_it: inside an IT block, where the 16-bit forms that set flags outside one (MOVS, ADDS, ANDS, LSLS, ...)
+ * leave them alone; CMP, CMN and TST set them either way. */
+static bool emit_simple_it(unsigned jop, uint32_t h1, uint32_t h2, bool in_it)
 {
     unsigned d, n, m, sh;
     uint32_t imm;
+    const bool sf = !in_it;
     switch (jop) {
     case JOP_NOP: return true;
     case JOP_MOVS8:
         d = BITS(h1, 10, 8); imm = h1 & 0xFF;
-        mov_mem_imm(R(d), imm); mov_mem8(OFF(fn), 0); mov_mem8(OFF(fz), imm == 0);
+        mov_mem_imm(R(d), imm);
+        if (sf) { mov_mem8(OFF(fn), 0); mov_mem8(OFF(fz), imm == 0); }
         return true;
     case JOP_CMP8: ld_eax(BITS(h1, 10, 8)); alu_imm(CMP, h1 & 0xFF); flags_sub(); return true;
-    case JOP_ADDS8: d = BITS(h1, 10, 8); ld_eax(d); alu_imm(ADD, h1 & 0xFF); st_eax(d); flags_add(); return true;
-    case JOP_SUBS8: d = BITS(h1, 10, 8); ld_eax(d); alu_imm(SUB, h1 & 0xFF); st_eax(d); flags_sub(); return true;
+    case JOP_ADDS8:
+        d = BITS(h1, 10, 8); ld_eax(d); alu_imm(ADD, h1 & 0xFF); st_eax(d); if (sf) flags_add(); return true;
+    case JOP_SUBS8:
+        d = BITS(h1, 10, 8); ld_eax(d); alu_imm(SUB, h1 & 0xFF); st_eax(d); if (sf) flags_sub(); return true;
     case JOP_ADDSUB3:                            /* ADDS / SUBS Rd, Rn, Rm | #imm3 */
         d = h1 & 7; n = (h1 >> 3) & 7; m = (h1 >> 6) & 7;
         ld_eax(n);
         if (BIT(h1, 10)) alu_imm(BIT(h1, 9) ? SUB : ADD, m);
         else alu_mem(BIT(h1, 9) ? SUB : ADD, m);
         st_eax(d);
-        if (BIT(h1, 9)) flags_sub(); else flags_add();
+        if (sf) { if (BIT(h1, 9)) flags_sub(); else flags_add(); }
         return true;
     case JOP_SHIFT: {                            /* LSLS / LSRS / ASRS #imm5 (MOVS Rd, Rm for LSL #0) */
         unsigned type = (h1 >> 11) & 3, k = BITS(h1, 10, 6);
         d = h1 & 7; m = (h1 >> 3) & 7;
         if (!k && type) return false;            /* shift by 32 */
         ld_eax(m);
-        if (!k) { st_eax(d); test_eax(); flags_nz(); return true; }
+        if (!k) { st_eax(d); if (sf) { test_eax(); flags_nz(); } return true; }
         b1(0xC1); b1(type == 0 ? 0xE0 : type == 1 ? 0xE8 : 0xF8); b1(k);
-        setcc(CC_C, OFF(fc)); flags_nz(); st_eax(d);
+        if (sf) { setcc(CC_C, OFF(fc)); flags_nz(); }
+        st_eax(d);
         return true;
     }
     case JOP_DP16:                               /* data processing, register (low registers) */
         d = h1 & 7; n = (h1 >> 3) & 7;
         switch (BITS(h1, 9, 6)) {
-        case 0x0: ld_eax(d); alu_mem(AND, n); st_eax(d); flags_nz(); return true;
-        case 0x1: ld_eax(d); alu_mem(XOR, n); st_eax(d); flags_nz(); return true;
-        case 0xC: ld_eax(d); alu_mem(OR, n); st_eax(d); flags_nz(); return true;
-        case 0xE: ld_ecx(n); b1(0xF7); b1(0xD1); ld_eax(d); b1(0x21); b1(0xC8); st_eax(d); flags_nz(); return true;
+        case 0x0: ld_eax(d); alu_mem(AND, n); st_eax(d); if (sf) flags_nz(); return true;
+        case 0x1: ld_eax(d); alu_mem(XOR, n); st_eax(d); if (sf) flags_nz(); return true;
+        case 0xC: ld_eax(d); alu_mem(OR, n); st_eax(d); if (sf) flags_nz(); return true;
+        case 0xE:
+            ld_ecx(n); b1(0xF7); b1(0xD1); ld_eax(d); b1(0x21); b1(0xC8); st_eax(d); if (sf) flags_nz(); return true;
         case 0x8: ld_eax(d); alu_mem(AND, n); flags_nz(); return true;                       /* TST */
         case 0xA: ld_eax(d); alu_mem(CMP, n); flags_sub(); return true;                      /* CMP */
         case 0xB: ld_eax(d); alu_mem(ADD, n); flags_add(); return true;                      /* CMN */
-        case 0xF: ld_eax(n); b1(0xF7); b1(0xD0); st_eax(d); test_eax(); flags_nz(); return true;   /* MVN */
-        case 0x9: b1(0x31); b1(0xC0); alu_mem(SUB, n); st_eax(d); flags_sub(); return true;  /* RSB #0 */
-        case 0xD: ld_eax(d); op2(0x0F, 0xAF, 0, R(n)); st_eax(d); test_eax(); flags_nz(); return true;   /* MUL */
+        case 0xF:                                                                             /* MVN */
+            ld_eax(n); b1(0xF7); b1(0xD0); st_eax(d); if (sf) { test_eax(); flags_nz(); } return true;
+        case 0x9: b1(0x31); b1(0xC0); alu_mem(SUB, n); st_eax(d); if (sf) flags_sub(); return true;   /* RSB #0 */
+        case 0xD:                                                                             /* MUL */
+            ld_eax(d); op2(0x0F, 0xAF, 0, R(n)); st_eax(d); if (sf) { test_eax(); flags_nz(); } return true;
         default: return false;                   /* shifts by register, ADC, SBC, ROR */
         }
     case JOP_MOVHI: ld_eax(BITS(h1, 6, 3)); st_eax((h1 & 7) | (BIT(h1, 7) << 3)); return true;
@@ -268,6 +278,8 @@ static bool emit_simple(unsigned jop, uint32_t h1, uint32_t h2)
     }
 }
 
+static bool emit_simple(unsigned jop, uint32_t h1, uint32_t h2) { return emit_simple_it(jop, h1, h2, false); }
+
 /* condition (0..13) into al, then test al, al: jnz = condition passed */
 static void emit_cond(unsigned cond)
 {
@@ -301,6 +313,8 @@ struct inval { uint8_t *field[2]; uint32_t size, next; uint8_t *back; };   /* st
 
 struct ldst {                                   /* mode 0 n+imm, 1 n+m, 2 imm; size = bytes covered */
     bool load, sx; unsigned size, t, n, m; int mode; uint32_t imm;
+    bool neg; unsigned shift; int wbmode;        /* n - imm; n + (m << shift); writeback 1 pre (n = address),
+                                                    2 post (address n, then n = n +/- imm) */
     bool multi, wb, db; uint32_t list; unsigned cnt;   /* LDM / STM / PUSH / POP: words of list, base n */
 };
 
@@ -311,6 +325,31 @@ static bool ldst_decode(unsigned jop, uint32_t h1, uint32_t h2, uint32_t pc, str
         d->size = 1u << BITS(h1, 6, 5); d->load = BIT(h1, 4); d->sx = BIT(h1, 8);
         d->n = h1 & 0xF; d->t = h2 >> 12; d->imm = h2 & 0xFFF;
         return d->size <= 4;
+    }
+    if (jop == JOP_LDST32) {                     /* the forms of ldst_single (exec.c), the same results */
+        unsigned size = BITS(h1, 6, 5);
+        d->load = BIT(h1, 4); d->sx = BIT(h1, 8); d->n = h1 & 0xF; d->t = h2 >> 12; d->size = 1u << size;
+        if (size == 3 || (!d->load && d->sx) || d->t == 15) return false;   /* undefined, PLD, loads / stores of PC */
+        if (d->n == 15) {                        /* literal */
+            if (!d->load) return false;
+            uint32_t base = (pc + 4) & ~3u, imm = h2 & 0xFFF;
+            d->mode = 2; d->imm = BIT(h1, 7) ? base + imm : base - imm;
+            return true;
+        }
+        if (BIT(h1, 7)) { d->imm = h2 & 0xFFF; return true; }      /* imm12 */
+        if (BIT(h2, 11)) {                       /* imm8 with P U W (P U W = 1 1 0, LDRT and friends: handler) */
+            unsigned puw = BITS(h2, 10, 8);
+            if (puw == 6 || !(puw & 5)) return false;
+            d->imm = h2 & 0xFF; d->neg = !BIT(h2, 9);
+            d->wbmode = BIT(h2, 8) ? (BIT(h2, 10) ? 1 : 2) : 0;
+            if (d->wbmode && d->n == d->t && !d->load) return false;   /* unpredictable: the handler decides */
+            return true;
+        }
+        if (BITS(h2, 11, 6) == 0) {              /* register offset */
+            d->mode = 1; d->m = h2 & 0xF; d->shift = BITS(h2, 5, 4);
+            return d->m != 13 && d->m != 15;
+        }
+        return false;
     }
     unsigned rd = h1 & 7, rn = (h1 >> 3) & 7, k = BITS(h1, 10, 6);
     switch (h1 >> 11) {
@@ -472,7 +511,19 @@ static void emit_ldst(const struct ldst *d, uint32_t fst, uint32_t next, struct 
                       struct fix *keep, unsigned *nkeep)
 {
     if (d->mode == 2) { b1(0xB8); b4(d->imm); }
-    else { ld_eax(d->n); if (d->mode == 1) alu_mem(ADD, d->m); else if (d->imm) alu_imm(ADD, d->imm); }
+    else {
+        ld_eax(d->n);
+        if (d->mode == 1) {
+            if (d->shift) { ld_ecx(d->m); b1(0xC1); b1(0xE1); b1(d->shift); b1(0x01); b1(0xC8); }   /* add eax, ecx << s */
+            else alu_mem(ADD, d->m);
+        } else if (d->wbmode == 2) {             /* post-indexed: r11d = n +/- imm, the address is n */
+            b1(0x41); b1(0x89); b1(0xC3);        /* mov r11d, eax */
+            b1(0x41); b1(0x81); b1(d->neg ? 0xEB : 0xC3); b4(d->imm);   /* sub / add r11d, imm */
+        } else {
+            if (d->imm) alu_imm(d->neg ? SUB : ADD, d->imm);
+            if (d->wbmode == 1) { b1(0x41); b1(0x89); b1(0xC3); }   /* mov r11d, eax: pre-indexed */
+        }
+    }
     emit_region(d, sl);
     if (d->load) {
         switch (d->size) {
@@ -481,6 +532,7 @@ static void emit_ldst(const struct ldst *d, uint32_t fst, uint32_t next, struct 
         default: b1(0x0F); b1(d->sx ? 0xBE : 0xB6); break;
         }
         b1(0x04); b1(0x0E);                      /* eax, [rsi + rcx] */
+        if (d->wbmode) { b1(0x44); op1(0x89, 3, R(d->n)); }   /* mov [r n], r11d: before r t (t wins) */
         st_eax(d->t);
         b1(0x49); b1(0x01); b1(0xD4);            /* add r12, rdx: the region's wait */
         add_r12(2 + fst);
@@ -491,6 +543,7 @@ static void emit_ldst(const struct ldst *d, uint32_t fst, uint32_t next, struct 
         if (d->size == 2) b1(0x66);              /* operand size 16 */
         if (d->size == 1) b1(0x40);              /* REX: dil */
         b1(d->size == 1 ? 0x88 : 0x89); b1(0x3C); b1(0x0E);   /* mov [rsi + rcx], edi / di / dil */
+        if (d->wbmode) { b1(0x44); op1(0x89, 3, R(d->n)); }   /* mov [r n], r11d */
         add_r12(2 + fst);
         add_r13(1);
         /* ram_written(): decoded entries on the pages of ro - 2 or ro + size - 1 */
@@ -634,6 +687,90 @@ static void emit_checked(exec_fn fn, uint32_t h1, uint32_t h2, uint32_t pc, uint
     keep[(*nkeep)++] = (struct fix){ jcc(J_NE), 0, 2 };
 }
 
+/* An IT block inline: its register-only instructions each under its condition, the last instruction of any other
+ * kind through dc_it_step with ITSTATE set for it. The register-only part is entered only if the cycle target
+ * cannot fall inside it (as a simple run), so ITSTATE stays 0 there; if the target is reached just before a last
+ * dc_it_step instruction, the block leaves there with ITSTATE set, where the interpreter would stop too. As in
+ * exec_in_it, a register-only instruction costs 1 cycle (+ fetch wait) taken or skipped, and a skipped one is not
+ * counted. eit = the IT instruction at offset o and address pc; returns the bytes covered (IT and block), 0 =
+ * nothing emitted (the generic path: dc_it_step for every instruction). */
+static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry *eit, uint32_t o, uint32_t olim,
+                               uint32_t fw, uint32_t fsz, uint32_t pc, unsigned *ninsn, struct fix *keep,
+                               unsigned *nkeep)
+{
+    uint32_t h1 = eit->h1, it = h1 & 0xFF, firstcond = it >> 4, mask = it & 0xF;
+    unsigned cnt = 4 - (unsigned)__builtin_ctz(mask);
+    if (firstcond == 15 || (firstcond == 14 && __builtin_popcount(mask) != 1)) return 0;   /* UNDEFINED */
+    struct dc_entry *x[4];
+    uint32_t state[4], xo[4], o2 = o + 2;
+    for (unsigned k = 0; k < cnt; k++) {
+        if (o2 >= olim) return 0;
+        struct dc_entry *e = base + (o2 >> 1);
+        if (!e->fn) dc_fill(c, e, o2);
+        bool simple = e->kind == DC_SIMPLE && dc_jop(e->fn) != JOP_CALL;
+        if (!simple && k + 1 < cnt) return 0;    /* only the last one may need its handler */
+        state[k] = it;
+        it = (it & 7) == 0 ? 0 : (it & 0xE0) | ((it << 1) & 0x1F);
+        x[k] = e;
+        xo[k] = o2;
+        o2 += e->wide ? 4 : 2;
+    }
+    if ((state[cnt - 1] >> 4) == 15) return 0;
+    uint8_t *start = bp;
+    /* the register-only part: IT and the instructions before a last one that needs its handler */
+    unsigned nin = cnt;
+    if (!(x[cnt - 1]->kind == DC_SIMPLE && dc_jop(x[cnt - 1]->fn) != JOP_CALL)) nin = cnt - 1;
+    uint32_t sum = 1 + (eit->fstall ? fw : 0), last = sum;
+    for (unsigned k = 0; k < nin; k++) { last = 1 + (x[k]->fstall ? fw : 0); sum += last; }
+    uint8_t *check = 0;
+    if (nin) {                                   /* lea rax, [r12 + sum - last]; cmp rax, r14: ...; patched below */
+        b1(0x49); b1(0x8D); b1(0x84); b1(0x24); b4(sum - last);
+        b1(0x4C); b1(0x39); b1(0xF0);
+        check = jcc(J_AE);
+    }
+    for (unsigned k = 0; k < nin; k++) {
+        uint8_t *skip = 0, *at = bp;
+        unsigned cond = state[k] >> 4;
+        if (cond < 14) { emit_cond(cond); skip = jcc(J_E); }
+        if (!emit_simple_it(dc_jop(x[k]->fn), x[k]->h1, x[k]->h2, true)) {
+            if (k + 1 < cnt) { bp = start; return 0; }
+            bp = at;                             /* the last one after all: its handler */
+            sum -= 1 + (x[k]->fstall ? fw : 0);
+            nin = k;
+            break;
+        }
+        add_r13(1);
+        if (skip) patch(skip, bp);
+    }
+    add_r12(sum);
+    add_r13(1);                                  /* the IT instruction */
+    *ninsn += 1 + nin;
+    if (nin == cnt) {
+        cmp_r12_r14();
+        keep[(*nkeep)++] = (struct fix){ jcc(J_AE), pc + (o2 - o), 0 };   /* reached the target: leave after it */
+    } else {
+        struct dc_entry *xl = x[cnt - 1];
+        uint32_t lpc = pc + (xo[cnt - 1] - o), llen = xl->wide ? 4 : 2;
+        cmp_r12_r14();                           /* the target reached before it: leave there, ITSTATE set */
+        b1(0x72); b1(0);                         /* jb over */
+        uint8_t *over = bp - 1;
+        mov_mem8(OFF(itstate), state[cnt - 1]);
+        exit_pc(lpc, 0);
+        *over = (uint8_t)(bp - (over + 1));
+        mov_mem8(OFF(itstate), state[cnt - 1]);
+        emit_checked(dc_it_step, xl->h1, xl->wide ? xl->h2 : 0, lpc, lpc + llen, xl->fstall ? fw : 0, fsz,
+                     CK_IT_LAST, keep, nkeep);
+        *ninsn += 1;
+    }
+    if (check) {                                 /* the target falls inside the register-only part: interpret */
+        uint8_t *jmpf = jmp_fwd();
+        patch(check, bp);
+        exit_pc(pc, 1);
+        patch(jmpf, bp);
+    }
+    return o2 - o;
+}
+
 static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
 {
     if ((size_t)(bp - buf) + JIT_BLOCK_ROOM > JIT_BUF_SIZE) flush_all();
@@ -757,7 +894,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
             o += len;
             continue;
         }
-        if ((jop == JOP_LDST16 || jop == JOP_LDST12) && ldst_decode(jop, h1, h2, pc, &d)) {
+        if ((jop == JOP_LDST16 || jop == JOP_LDST12 || jop == JOP_LDST32) && ldst_decode(jop, h1, h2, pc, &d)) {
             struct slow *sl = &slow[nslow++];
             *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next, .fst = fst };
             emit_ldst(&d, fst, next, sl, &inv[ninv], keep, &nkeep);
@@ -768,6 +905,10 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
             continue;
         }
         bool is_it = (h1 & 0xFF00) == 0xBF00 && (h1 & 0xF);
+        if (is_it) {
+            uint32_t covered = emit_it_inline(c, base, e, o, olim, fw, fsz, pc, &ninsn, keep, &nkeep);
+            if (covered) { pc += covered; o += covered; continue; }
+        }
         ninsn++;
         emit_checked(e->fn, h1, h2, pc, next, fst, fsz, is_it ? CK_IT : CK_NORMAL, keep, &nkeep);
         pc = next;

@@ -98,15 +98,18 @@ test-c: $(BUILD)/ap30emu$(EXE) $(BUILD)/storage_test$(EXE) $(BUILD)/audio_test$(
 	$(BUILD)/audio_test$(EXE)
 	$(BUILD)/panel_test$(EXE)
 
+# the tests use this build's emulator and library, unless $AP30EMU names another emulator command
+TESTENV := AP30EMU="$${AP30EMU:-$(BUILD)/ap30emu$(EXE)}" AP30EMU_CPUTEST="$(BUILD)/libcputest.so"
+
 test: test-c $(BUILD)/libcputest.so
-	python3 -I tests/run_tests.py
+	$(TESTENV) python3 -I tests/run_tests.py
 
 check: $(BUILD)/ap30emu$(EXE)
-	python3 -I tests/check_munix.py --munix $(MUNIX)
+	$(TESTENV) python3 -I tests/check_munix.py --munix $(MUNIX)
 
 # optional, with your own copy of an official image: make check-official IMAGE=/path/to/HIFIYF18.IMG
 check-official: $(BUILD)/ap30emu$(EXE)
-	python3 -I tests/check_official.py $(IMAGE)
+	$(TESTENV) python3 -I tests/check_official.py $(IMAGE)
 
 -include $(OBJS:.o=.d) $(PICOBJS:.o=.d)
 

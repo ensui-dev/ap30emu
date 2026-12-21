@@ -649,7 +649,8 @@ def m8_check(munix, name):
         pages = []
         for k in (1, 2, 3):
             reads = [screentext.screen_text(q[k, j], munix) for j in range(3) if os.path.exists(q[k, j])]
-            pages.append(max(reads, key=lambda t: len(t.splitlines())) if reads else "")
+            # the fullest reading, the latest of equally full ones: a full log page scrolls without growing
+            pages.append(max(enumerate(reads), key=lambda jt: (len(jt[1].splitlines()), jt[0]))[1] if reads else "")
         files = ["o.wav"] + ["o-%d.wav" % k for k in range(2, 7)]
         got = []
         for f, per in zip(files, (100, 48, 100, 96, 192, 100)):

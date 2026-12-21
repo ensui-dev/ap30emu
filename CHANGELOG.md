@@ -7,6 +7,15 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Faster on x86-64 hosts (Linux, Macs with Intel, Windows): the JIT compiles IT blocks and more load / store forms
+  (register offset, pre- and post-indexed, literal) inline instead of calling the interpreter for them. The
+  official firmware's boot takes 31 % fewer host instructions, 24-bit FLAC playback 26 % fewer; results are
+  unchanged (the same instruction counts, frames and audio as before and as `--no-jit`).
+* `make test`, `make check` and `make check-official` use the emulator and test library of the `BUILD` they are
+  given (they used `build/`'s whatever `BUILD` was); `$AP30EMU` still picks another emulator command, and
+  `$AP30EMU_CPUTEST` another test library.
+* `make check`: of equally full readings of a MUNIX screen, the latest counts (a full log page scrolls without
+  growing, so the earliest could miss the newest line: a false M8A failure with MUNIX builds from 2026-12-21).
 * Windows: the x86-64 JIT runs there too (calls into C follow the Windows x64 convention; code memory from
   VirtualAlloc). The same blocks as on Linux, the same instruction counts and frames as `--no-jit`; about 1.6 times
   the interpreter's speed, as on Linux (measured under Wine).

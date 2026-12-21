@@ -217,6 +217,23 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   official-firmware checks pass. Most of the remaining cost is per instruction in the handlers and the
   flush/check of the complex path; the next step is a JIT built on these classes.
 * 2026-11-27, JIT (x86-64; src/cpu/jit_x64.c, own code; --no-jit for the interpreter, other hosts interpret).
+  2026-12-21, x86-64: IT blocks and more single loads / stores inline. A callgrind profile of 24-bit 96 kHz FLAC
+  playback (official V1.8.3, from a save state) showed handler calls from blocks at ~100 host instructions each:
+  every IT instruction and each instruction in its block (dc_it_step), and ldst_single's forms (register offset
+  4.7 M/s, imm8 pre-indexed with writeback 2.2 M/s, post-indexed 0.9 M/s, literal 0.5 M/s, negative offset
+  0.4 M/s). Now an IT block's register-only instructions are inline, each under its condition (16-bit forms that
+  set flags outside IT leave them alone inside; CMP / CMN / TST still set them); a last instruction of another
+  kind (BX LR, POP {pc}, a load) goes through dc_it_step with ITSTATE set for it, and if the cycle target is
+  reached just before it the block leaves there with ITSTATE set, where the interpreter stops too. The
+  register-only part is entered only if the target cannot fall inside it, as a simple run, and a skipped
+  instruction costs 1 cycle and is not counted, as in exec_in_it. JOP_LDST32 covers ldst_single's forms except
+  LDRT and friends, loads / stores of PC and PLD (handler): the address from n +/- imm, n + (m << s) or the literal,
+  writeback from r11d after the access (a load's own register written last, as the handler does). Host
+  instructions (tools/icount): 3 s of that playback 21.37 G -> 15.86 G (-26 %), 20 s of V1.8.3's boot 61.3 G ->
+  42.2 G (-31 %); instruction counts on both cores, the WAV and the frame identical to the old build and to
+  --no-jit; run_tests (with libcputest from these sources), diff_unicorn --seq 30 x 4000 and 60 x 3000 with the
+  JIT compiling at the first arrival: 0 mismatches. The ARM64 JIT keeps the generic path for both (it tests the
+  load / store classes by name).
   2026-12-20: Windows x86-64 too (the Windows x64 convention for calls into C: arguments in rcx / rdx / r8, 32 bytes
   of shadow space, rdi / rsi saved by the entry; VirtualAlloc). Its volatile registers are a subset of System V's,
   so code that assumed System V clobbers stays right. Under Wine: the same 1159 blocks for 5 s of V1.8.3, the same
@@ -230,8 +247,8 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   Blocks start at branch targets reached 8 times and run straight through the decoded entries (up to 48
   instructions): DC_SIMPLE instructions become inline x86 on the guest registers and flag bytes in core_t (ADD /
   SUB / CMP set the bytes with SETcc; ARM C after a subtraction is NOT borrow); B, BL, B.W, B<c> and CBZ / CBNZ
-  are inline (a not-taken conditional branch falls through); IT blocks run inside the block through the
-  generic handlers; everything else calls its handler with the interpreter's flush and checks (fault, Thumb
+  are inline (a not-taken conditional branch falls through); IT blocks run inside the block (inline since
+  2026-12-21, below); everything else calls its handler with the interpreter's flush and checks (fault, Thumb
   bit, arbitration, core state, fetch region, ITSTATE, code written, cycle target, PC moved). Time stays exact:
   a straight run of register-only instructions is entered only if the cycle target cannot fall inside it,
   otherwise the interpreter runs it. Blocks jump to each other directly through the block table when the
