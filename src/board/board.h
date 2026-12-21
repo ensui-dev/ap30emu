@@ -58,6 +58,8 @@ bool board_vbus(const board_t *b);
 void board_on_vbus(board_t *b, void (*fn)(void *ctx, bool on), void *ctx);
 /* volume wheel: queue n steps (+ = towards the firmware's "volume up" code 0x400) */
 void board_wheel(board_t *b, int steps);
+/* the same, each detent taking per_detent (0: the default 20 ms) from now on */
+void board_wheel_timed(board_t *b, int steps, emu_time_t per_detent);
 /* headphone jacks: GPIO0_13 = 3.5 mm detect (1 = plugged, measured, MUNIX M7a); the 4.4 mm plug changes
  * no input (GPIO2_8 stays 1), so jack 1 is stored but drives no pin (how the AP30 sees it is open) */
 void board_set_headphone(board_t *b, unsigned jack, bool plugged);

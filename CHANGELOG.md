@@ -7,10 +7,15 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Input scripts: `wheel N TIME` turns the volume wheel at TIME per detent (a slow turn); without TIME, 20 ms as
+  before. The wheel has 12 detents per turn (measured with MUNIX T12; 15 was a count by feel).
 * Faster on x86-64 hosts (Linux, Macs with Intel, Windows): the JIT compiles IT blocks and more load / store forms
   (register offset, pre- and post-indexed, literal) inline instead of calling the interpreter for them. The
   official firmware's boot takes 31 % fewer host instructions, 24-bit FLAC playback 26 % fewer; results are
   unchanged (the same instruction counts, frames and audio as before and as `--no-jit`).
+* Faster again on x86-64: BX, 32-bit data processing (shifted register, modified immediate, shifts by register) and
+  the long multiplies (SMULL, UMULL, SMLAL, UMLAL) are compiled inline too. Against 0.1.1 the official firmware's
+  boot now takes 47 % fewer host instructions and 24-bit FLAC playback 45 % fewer, with unchanged results.
 * `make test`, `make check` and `make check-official` use the emulator and test library of the `BUILD` they are
   given (they used `build/`'s whatever `BUILD` was); `$AP30EMU` still picks another emulator command, and
   `$AP30EMU_CPUTEST` another test library.

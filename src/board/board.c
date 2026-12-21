@@ -15,8 +15,10 @@
  *  - Volume wheel (ALPS encoder): phase A = GPIO2_0, B = GPIO2_9, external pull-ups.
  *    The firmware counts every A edge; after it, A == B means "volume up" (0x400).
  *    One emulated step = one detent: each phase changes once, half a detent apart (up: B then A; down: A then
- *    B; detents rest at A == B); 20 ms per detent, a quick flick (about 3 turns/s at 15 detents per turn). Firmware may debounce A over a few ms
- *    (Aerogel: 2 ms), so faster steps would be lost, as they would on the device.
+ *    B; detents rest at A == B); 20 ms per detent by default, a quick flick (about 4 turns/s at 12 detents per turn
+ *    [measured, MUNIX T12]); a script can turn slower (`wheel N TIME`). No contact bounce is modelled (on the
+ *    device a slow turn can bounce and space the two phases more than 50 ms apart). Firmware may debounce A over a
+ *    few ms (Aerogel: 2 ms), so faster steps would be lost, as they would on the device.
  *  - Headphone detect: GPIO0_13 = 3.5 mm, 1 = plugged; GPIO2_8 stays 1 and the
  *    4.4 mm plug reaches neither it nor the CS43198's HP_DETECT pin [measured,
  *    MUNIX M5, M7a R3]: the 4.4 mm plug changes no input here. dac_hp_detect wires
@@ -65,6 +67,7 @@ struct board {
     bool vbus;
     bool wheel_a, wheel_b;
     int wheel_pending;                           /* queued steps, sign = direction */
+    emu_time_t wheel_half;                       /* half a detent's time (0: WHEEL_HALF_DETENT) */
     bool wheel_phase;                            /* true: a detent is half turned (one phase changed) */
     bool wheel_up;                               /* the direction of the detent in progress */
     event_t wheel_ev;
@@ -183,6 +186,7 @@ void board_reset(board_t *b)
     gpio_set_input(b->soc, 2, 3, false);          /* charger not reporting "full" */
     gpio_set_input(b->soc, 0, 12, true);          /* output source switch: pull-up (M7a) */
     b->wheel_pending = 0;
+    b->wheel_half = 0;
     b->wheel_phase = false;
     event_cancel(b->soc->emu, &b->wheel_ev);
     apply_inputs(b);
@@ -284,11 +288,14 @@ static void wheel_tick(emu_t *e, void *arg)
     }
     apply_inputs(b);
     if (b->wheel_pending || b->wheel_phase)
-        event_schedule(e, &b->wheel_ev, b->wheel_ev.when + WHEEL_HALF_DETENT);
+        event_schedule(e, &b->wheel_ev, b->wheel_ev.when + (b->wheel_half ? b->wheel_half : WHEEL_HALF_DETENT));
 }
 
-void board_wheel(board_t *b, int steps)
+void board_wheel(board_t *b, int steps) { board_wheel_timed(b, steps, 0); }
+
+void board_wheel_timed(board_t *b, int steps, emu_time_t per_detent)
 {
+    b->wheel_half = per_detent / 2;
     if ((b->wheel_pending > 0 && steps < 0) || (b->wheel_pending < 0 && steps > 0))
         b->wheel_pending = 0;                    /* direction change: drop the backlog */
     b->wheel_pending += steps;

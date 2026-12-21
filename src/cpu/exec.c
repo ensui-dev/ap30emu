@@ -1476,6 +1476,7 @@ unsigned dc_jop(exec_fn fn)
         { op16_12, JOP_LDST16 }, { op16_13, JOP_LDST16 },
         { f_push, JOP_PUSH }, { f_pop, JOP_POP }, { op16_18, JOP_STM16 }, { op16_19, JOP_LDM16 },
         { ldst_multiple, JOP_LDM32 }, { ldst_single, JOP_LDST32 },
+        { dp_shifted, JOP_DPSH }, { dp_modimm, JOP_DPIMM }, { dp_register, JOP_DPREG }, { long_mul_div, JOP_LMUL },
         { f_ldr12, JOP_LDST12 }, { f_ldrh12, JOP_LDST12 }, { f_ldrb12, JOP_LDST12 }, { f_ldrsh12, JOP_LDST12 },
         { f_ldrsb12, JOP_LDST12 }, { f_str12, JOP_LDST12 }, { f_strh12, JOP_LDST12 }, { f_strb12, JOP_LDST12 },
     };

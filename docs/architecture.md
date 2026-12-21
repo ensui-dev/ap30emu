@@ -234,6 +234,15 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   --no-jit; run_tests (with libcputest from these sources), diff_unicorn --seq 30 x 4000 and 60 x 3000 with the
   JIT compiling at the first arrival: 0 mismatches. The ARM64 JIT keeps the generic path for both (it tests the
   load / store classes by name).
+  2026-12-21, second round (the next profile): BX Rm inline, alone and as an IT block's last instruction (Thumb bit
+  set and no EXC_RETURN pattern: PC set, 3 cycles, the indirect exit; otherwise the handler); 32-bit data
+  processing inline for dp_shifted / dp_modimm (AND / BIC / ORR / ORN / EOR / ADD / SUB / RSB, MOV / MVN and the
+  test forms, with or without S; logical S takes C from the shifter or the immediate's rotation and keeps V),
+  dp_register's shifts by register without S (counts of 32 and more as ARM: 0, or all sign for ASR) and the long
+  multiplies SMULL / UMULL / SMLAL / UMLAL (4 / 5 cycles, RdLo written before RdHi as the handler). Hot in the
+  playback profile: LSL.W by register 2.6 M/s, SMLAL 2.0 M/s, SUBS.W / RSB.W / TST.W #imm 2.1 M/s. Host instructions
+  now 11.8 G for the 3 s of playback (21.4 G before both rounds) and 32.2 G for the 20 s boot (61.3 G); counts,
+  WAV and frame identical as before; diff_unicorn --seq 40 x 4000 with three seeds: 0 mismatches.
   2026-12-20: Windows x86-64 too (the Windows x64 convention for calls into C: arguments in rcx / rdx / r8, 32 bytes
   of shadow space, rdi / rsi saved by the entry; VirtualAlloc). Its volatile registers are a subset of System V's,
   so code that assumed System V clobbers stays right. Under Wine: the same 1159 blocks for 5 s of V1.8.3, the same

@@ -6,7 +6,7 @@
  *   1.5s press A          press a key (right up left down function play b a power)
  *   1.6s release A
  *   2s   tap play         press, release 100 ms later (or "tap play 300ms")
- *   3s   wheel +5         volume wheel steps (+ up, - down)
+ *   3s   wheel +5         volume wheel steps (+ up, - down); `wheel +5 200ms`: 200 ms per detent (default 20)
  *   4s   vbus on          also: headphone_35 / headphone_44 / microsd on|off
  *   5s   battery 3600     battery voltage in mV, from now on
  *   6s   battery 3300 60s linear change from the voltage at 6 s to 3300 mV over 60 s (10 ms steps)
@@ -241,6 +241,7 @@ script_t *script_load(const char *path, char *err, int errlen)
             char *e;
             it.arg = (int)strtol(a1, &e, 10);
             if (e == a1 || *e) goto bad;
+            if (nf >= 4 && (!parse_time(a2, &it.dur) || !it.dur)) goto bad;   /* time per detent */
             it.kind = S_WHEEL;
             add(sc, it);
         } else if (!strcmp(cmd, "vbus") || !strcmp(cmd, "headphone_35") || !strcmp(cmd, "headphone_44") ||
@@ -298,7 +299,7 @@ static void run_item(script_t *sc, const sitem_t *it)
     switch (it->kind) {
     case S_PRESS: board_key(b, (ap30_key_t)it->action, true); break;
     case S_RELEASE: board_key(b, (ap30_key_t)it->action, false); break;
-    case S_WHEEL: board_wheel(b, it->arg); break;
+    case S_WHEEL: board_wheel_timed(b, it->arg, it->dur); break;
     case S_SET:
         if (it->action == A_VBUS) board_set_vbus(b, it->arg);
         else if (it->action == A_HP35) board_set_headphone(b, 0, it->arg);

@@ -77,14 +77,14 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 1.5s press a          # keys: right up left down function play b a power
 1.9s release a
 2s   tap play 300ms   # press + release (default 100 ms)
-3s   wheel +5         # volume wheel steps, + = the firmware's "volume up"
+3s   wheel +5         # volume wheel steps, + = the firmware's "volume up" (`wheel +5 200ms`: 200 ms per detent)
 4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off
 5s   battery 3300 60s # battery voltage in mV: now, or a linear change over a time
 9s   dump out.png     # panel picture
 10s  quit
 ```
 
-Model notes: a wheel step is one detent (each phase changes once, as measured; up B then A, down A then B), 20 ms per detent like a quick flick; the 3.5 mm plug sets
+Model notes: a wheel step is one detent (each phase changes once, as measured; up B then A, down A then B), 20 ms per detent like a quick flick (12 detents per turn on the device), or slower from a script; no contact bounce; the 3.5 mm plug sets
 GPIO0_13 to 1 and the 4.4 mm plug changes no input (as measured on a device; how the AP30 detects it is open); the peripheral bit-band alias
 is modelled as wired, which is not yet tested on the device.
 

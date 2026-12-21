@@ -1284,6 +1284,15 @@ class Inputs(unittest.TestCase):
         self.assertEqual("".join(steps), "UUUDD")
         self.assertEqual(rc, 0)
 
+    def test_wheel_time_per_detent(self):
+        # `wheel N TIME`: TIME per detent; a later plain `wheel` is back to 20 ms per detent
+        rc, log = run_script(WHEEL_DECODER, "0.5s wheel +2 200ms\n1.2s wheel -2\n1.5s quit\n")
+        t = [float(x) for x in re.findall(r"^\[ *([0-9.]+)\] info  uart1> [UD]$", log, re.M)]
+        self.assertEqual(re.findall(r"uart1> ([UD])$", log, re.M), ["U", "U", "D", "D"], log)
+        self.assertAlmostEqual(t[1] - t[0], 0.2, delta=0.002)
+        self.assertAlmostEqual(t[3] - t[2], 0.02, delta=0.002)
+        self.assertEqual(rc, 0)
+
     def test_battery_step_and_ramp(self):
         # SAR-ADC channel 0 printed in hex whenever it changes: 3950 mV at start (code 808), a step to 3000 mV
         # (614), then a 100 ms ramp to 4000 mV (819) in 10 ms steps

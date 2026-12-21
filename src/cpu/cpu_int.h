@@ -30,7 +30,8 @@ enum {
     JOP_BCC, JOP_CBZ, JOP_B16, JOP_BL,
     JOP_LDST16, JOP_LDST12,
     JOP_PUSH, JOP_POP, JOP_STM16, JOP_LDM16, JOP_LDM32,
-    JOP_LDST32,                                  /* other 32-bit single loads / stores (x86-64: indexed, literal) */  /* multiple loads / stores, same fast path */                      /* single loads / stores: inline RAM fast path, handler otherwise */
+    JOP_LDST32,                                  /* other 32-bit single loads / stores (x86-64: indexed, literal) */
+    JOP_DPSH, JOP_DPIMM, JOP_DPREG, JOP_LMUL,    /* 32-bit data processing / long multiplies (x86-64: common forms) */  /* multiple loads / stores, same fast path */                      /* single loads / stores: inline RAM fast path, handler otherwise */
 };
 unsigned dc_jop(exec_fn fn);
 uint32_t dc_expand_imm(uint32_t h1, uint32_t h2);
