@@ -7,6 +7,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-22
+
+Timing fitted to measurements on a device, USB (also to a real computer over USB/IP), exFAT cards, the JIT on ARM64
+hosts and a faster one on x86-64.
+
 * Timing recalibrated against MUNIX T10, the per-access cost table measured on a device at 48 and 200 MHz. Every
   emulated time changes slightly; the official firmware's checks and MUNIX's all pass as before.
   * Fetch: sequential instruction fetch is hidden by the prefetch, so 16-bit code runs one instruction per cycle at
@@ -86,9 +91,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   such as 32K or 128K, default by card size; files and folders contiguous with NoFatChain, as a desktop system writes
   them). Checked with fsck.exfat and an independent reader in the tests; the stock firmware plays from it and Aerogel
   boots, writes and leaves it clean.
-* `--sd-read-latency m6a|US`: the microSD's read access time before a command's first block. `m6a` is fitted to the
-  card MUNIX M6a measured (single-block reads 11.19 ms / 905 us / 730 us at 400 kHz / 24 MHz / 48 MHz; emulated
-  11.19 ms / 899 us / 732 us); the default stays 100 us, which is what the internal flash measures.
+* `--sd-read-latency US`: the microSD's read access time before a command's first block, in microseconds. The default
+  is fitted to the card MUNIX M6a measured (single-block reads 11.19 ms / 905 us / 730 us at 400 kHz / 24 MHz / 48 MHz;
+  emulated 11.19 ms / 899 us / 732 us); `m6a` names it.
 * USB enumerates at the speed the firmware asks for (DCFG.DevSpd): Aerogel's full-speed USB storage mode now works
   with `--usb pc` and `--usbip` (one drive: the microSD).
 * `--trace-dev NAME[,NAME]` logs every register access to the named devices.
