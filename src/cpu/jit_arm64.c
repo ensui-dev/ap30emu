@@ -748,9 +748,49 @@ static void emit_checked(exec_fn fn, uint32_t h1, uint32_t h2, uint32_t pc, uint
 
 /* 32-bit data processing (shifted register, modified immediate, shifts by register) and SMULL / UMULL / SMLAL /
  * UMLAL inline, the same results as the handlers (exec.c); returns the cycles, 0 = not handled (the handler) */
+/* dp_plainimm's register-only forms, as jit_x64.c's emit_plain: ADDW / SUBW (not ADR), MOVW, MOVT, SBFX, UBFX, BFI,
+ * BFC; 1 cycle; 0 = the handler */
+static unsigned emit_plain(uint32_t h1, uint32_t h2)
+{
+    unsigned op = BITS(h1, 8, 4), n = h1 & 0xF, d = BITS(h2, 11, 8);
+    uint32_t imm12 = (BIT(h1, 10) << 11) | (BITS(h2, 14, 12) << 8) | (h2 & 0xFF), imm16 = (n << 12) | imm12;
+    unsigned lsb = (BITS(h2, 14, 12) << 2) | BITS(h2, 7, 6), w5 = h2 & 0x1F;
+    if (d == 15) return 0;
+    switch (op) {
+    case 0x00: case 0x0A:                        /* ADDW / SUBW */
+        if (n == 15) return 0;
+        ld(X0, n);
+        if (op) sub_imm(false, false, X0, X0, imm12); else add_imm(false, false, X0, X0, imm12);
+        st(X0, d);
+        return 1;
+    case 0x04: movw(X0, imm16); st(X0, d); return 1;                                 /* MOVW */
+    case 0x0C: ld(X0, d); ins(0x72A00000u | (imm16 << 5) | X0); st(X0, d); return 1;   /* MOVT: MOVK W0, #imm16, LSL #16 */
+    case 0x14: case 0x1C: {                      /* SBFX / UBFX */
+        unsigned width = w5 + 1;
+        if (lsb + width > 32 || n == 15) return 0;
+        ld(X0, n);
+        if (op == 0x1C) ubfm(X0, X0, lsb, lsb + width - 1); else sbfm(X0, X0, lsb, lsb + width - 1);
+        st(X0, d);
+        return 1;
+    }
+    case 0x16: {                                 /* BFI / BFC (n = 15: from WZR) */
+        unsigned msb = w5;
+        if (msb < lsb) return 0;
+        ld(X0, d);
+        unsigned src = ZR;
+        if (n != 15) { ld(X1, n); src = X1; }
+        ins(0x33000000u | (((32 - lsb) & 31) << 16) | ((msb - lsb) << 10) | (src << 5) | X0);   /* BFI W0, Wsrc, #lsb, #w */
+        st(X0, d);
+        return 1;
+    }
+    default: return 0;
+    }
+}
+
 static unsigned emit_dp32(unsigned jop, uint32_t h1, uint32_t h2)
 {
     unsigned n = h1 & 0xF, d = BITS(h2, 11, 8);
+    if (jop == JOP_DPPLAIN) return emit_plain(h1, h2);
     if (jop == JOP_LMUL) {
         unsigned op = (BITS(h1, 6, 4) << 4) | BITS(h2, 7, 4), lo = BITS(h2, 15, 12), m = h2 & 0xF;
         if ((op != 0x00 && op != 0x20 && op != 0x40 && op != 0x60) || n == 15 || m == 15 || lo == 15 || d == 15)
@@ -922,7 +962,7 @@ static bool it_body_ok(const struct dc_entry *e)
 {
     unsigned jop = dc_jop(e->fn);
     if (e->kind == DC_SIMPLE && jop != JOP_CALL) return true;
-    return jop == JOP_DPSH || jop == JOP_DPIMM || jop == JOP_DPREG;
+    return jop == JOP_DPSH || jop == JOP_DPIMM || jop == JOP_DPREG || jop == JOP_DPPLAIN;
 }
 
 static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry *eit, uint32_t o, uint32_t olim,
@@ -962,7 +1002,7 @@ static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry
         unsigned cond = state[k] >> 4;
         if (cond < 14) skip = emit_cond_skip(cond);
         unsigned jk = dc_jop(x[k]->fn);
-        bool ok = jk >= JOP_DPSH && jk <= JOP_DPREG ? emit_dp32(jk, x[k]->h1, x[k]->h2) == 1
+        bool ok = (jk >= JOP_DPSH && jk <= JOP_DPREG) || jk == JOP_DPPLAIN ? emit_dp32(jk, x[k]->h1, x[k]->h2) == 1
                                                     : emit_simple_it(jk, x[k]->h1, x[k]->h2, true);
         if (!ok) {
             if (k + 1 < cnt) { bp = start; return 0; }
@@ -1183,7 +1223,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
             o += len;
             continue;
         }
-        if (jop >= JOP_DPSH && jop <= JOP_LMUL) {  /* 32-bit data processing, long multiplies */
+        if (jop >= JOP_DPSH && jop <= JOP_DPPLAIN) {   /* 32-bit data processing, long multiplies */
             unsigned cyc = emit_dp32(jop, h1, h2);
             if (cyc) {
                 add_cyc(wmin(cyc, true));

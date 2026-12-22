@@ -132,6 +132,7 @@ typedef struct soc {
     board_t *board;
     struct sdcard *card[2];                      /* 0 = microSD on SDMMC, 1 = internal SD-NAND on EMMC */
     bool card_present[2];
+    bool usb_off_at_reset;                        /* SYSRESETREQ with the USB clocks gated or held in reset */
     bool noted_coreb_cycle;
 
     /* boot */

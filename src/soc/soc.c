@@ -333,7 +333,16 @@ void soc_reset(soc_t *s, bool power_on)
             ram_code_invalidate(s->pmusram, 0, s->pmusram->size);
         }
     }
-    /* RAM keeps its contents across a system reset; the loader reloads the image */
+    /* RAM keeps its contents across a system reset; the loader reloads the image. A SYSRESETREQ leaves the CRU as
+     * it was [inferred: the stock reboot puts CRU_CLKGATE0-9 / CRU_SOFTRST0-3 and the GRF iomux back to their reset
+     * values itself before it, and MUNIX M13a R2's reboot without that found no USB in the loader]; modelled only as
+     * the warning in soc_boot for a reboot to the loader with the USB off (TRM: clock gates 0x07 usbphy, 0x6A
+     * hclk_usbc; soft resets 0x00-0x02 OTG, PHY, global). */
+    {
+        const cru_t *r = &s->cru;
+        s->usb_off_at_reset = !power_on && strstr(e->reset_why, "SYSRESETREQ") &&
+                              (gated(r, 0x07) || gated(r, 0x6A) || held(r, 0x00) || held(r, 0x01) || held(r, 0x02));
+    }
     cru_reset(s);
     soc_highram_access(s);
     grf_reset(s);
@@ -374,11 +383,14 @@ bool soc_boot(soc_t *s)
         e->exit_code = 2;
         return false;
     }
-    /* loader marker in PMU_SYS_REG3 (low half): 0x18AF = stay in loader USB mode. On the device the
-     * loader then attaches to USB only after a VBUS off -> on edge (cable re-plugged), not by itself
-     * after the reset; the panel keeps its last picture unless the backlight was switched off first
-     * [measured: MUNIX M13a]. A loader USB model must wait for that edge. */
+    /* loader marker in PMU_SYS_REG3 (low half): 0x18AF = stay in loader USB mode: the loader serves USB while VBUS
+     * is present and powers down when the cable is pulled; the panel keeps its last picture unless the backlight
+     * was switched off first [measured: MUNIX M13a]. */
     uint32_t mark = s->pmu.reg[0x4C / 4] & 0xFFFF;
+    if (mark == 0x18AF && s->usb_off_at_reset)
+        emu_hwwarn(e, "loader-usb-off", "reboot to the loader with the USB clocks gated or held in reset: a SYSRESETREQ "
+                   "does not reset the CRU, so the loader would find its USB dead (put CRU_CLKGATE / CRU_SOFTRST back "
+                   "to their reset values first, as the stock reboot does) [inferred]");
     if (mark == 0x18AF || mark == 0x18BF) {
         emu_log(e, LOG_INFO, "loader: reboot-to-%s requested (PMU_SYS_REG3 0x%04x): stopping (USB modes not emulated)",
                 mark == 0x18AF ? "loader" : "MaskROM", mark);

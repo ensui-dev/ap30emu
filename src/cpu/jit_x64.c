@@ -741,9 +741,58 @@ static void emit_checked(exec_fn fn, uint32_t h1, uint32_t h2, uint32_t pc, uint
  * emitted): ADC / SBC, LSR / ASR #32 and RRX, a destination of PC, operands of PC outside MOV / MVN. */
 static void op_eax_ecx(unsigned op) { b1(op); b1(0xC1); }   /* op eax, ecx */
 
+/* dp_plainimm's register-only forms (exec.c): ADDW / SUBW (not ADR), MOVW, MOVT, SBFX, UBFX, BFI, BFC; 1 cycle.
+ * Returns 0 for the rest (ADR, SSAT / USAT, a destination of PC, an UNDEFINED field): the handler. */
+static unsigned emit_plain(uint32_t h1, uint32_t h2)
+{
+    unsigned op = BITS(h1, 8, 4), n = h1 & 0xF, d = BITS(h2, 11, 8);
+    uint32_t imm12 = (BIT(h1, 10) << 11) | (BITS(h2, 14, 12) << 8) | (h2 & 0xFF), imm16 = (n << 12) | imm12;
+    unsigned lsb = (BITS(h2, 14, 12) << 2) | BITS(h2, 7, 6), w5 = h2 & 0x1F;
+    if (d == 15) return 0;
+    switch (op) {
+    case 0x00: case 0x0A:                        /* ADDW / SUBW */
+        if (n == 15) return 0;
+        ld_eax(n); alu_imm(op ? SUB : ADD, imm12); st_eax(d);
+        return 1;
+    case 0x04: mov_mem_imm(R(d), imm16); return 1;                                   /* MOVW */
+    case 0x0C: b1(0x66); op1(0xC7, 0, R(d) + 2); b1(imm16 & 0xFF); b1(imm16 >> 8); return 1;   /* MOVT */
+    case 0x14: case 0x1C: {                      /* SBFX / UBFX */
+        unsigned width = w5 + 1;
+        if (lsb + width > 32 || n == 15) return 0;
+        ld_eax(n);
+        if (op == 0x1C) {
+            if (lsb) { b1(0xC1); b1(0xE8); b1(lsb); }                                /* shr eax, lsb */
+            if (width < 32) alu_imm(AND, (1u << width) - 1);
+        } else {
+            if (32 - lsb - width) { b1(0xC1); b1(0xE0); b1(32 - lsb - width); }      /* shl eax, k */
+            if (32 - width) { b1(0xC1); b1(0xF8); b1(32 - width); }                  /* sar eax, k */
+        }
+        st_eax(d);
+        return 1;
+    }
+    case 0x16: {                                 /* BFI / BFC (n = 15) */
+        unsigned msb = w5;
+        if (msb < lsb) return 0;
+        uint32_t mask = (msb - lsb == 31 ? 0xFFFFFFFFu : ((1u << (msb - lsb + 1)) - 1)) << lsb;
+        if (n != 15) {
+            ld_ecx(n);
+            if (lsb) { b1(0xC1); b1(0xE1); b1(lsb); }                                /* shl ecx, lsb */
+            b1(0x81); b1(0xE1); b4(mask);                                            /* and ecx, mask */
+        }
+        ld_eax(d);
+        alu_imm(AND, ~mask);
+        if (n != 15) { b1(0x09); b1(0xC8); }                                         /* or eax, ecx */
+        st_eax(d);
+        return 1;
+    }
+    default: return 0;
+    }
+}
+
 static unsigned emit_dp32(unsigned jop, uint32_t h1, uint32_t h2)
 {
     unsigned n = h1 & 0xF, d = BITS(h2, 11, 8);
+    if (jop == JOP_DPPLAIN) return emit_plain(h1, h2);
     if (jop == JOP_LMUL) {
         unsigned op = (BITS(h1, 6, 4) << 4) | BITS(h2, 7, 4), lo = BITS(h2, 15, 12), m = h2 & 0xF;
         if ((op != 0x00 && op != 0x20 && op != 0x40 && op != 0x60) || n == 15 || m == 15 || lo == 15 || d == 15)
@@ -913,7 +962,7 @@ static bool it_body_ok(const struct dc_entry *e)   /* inline in an IT block's re
 {
     unsigned jop = dc_jop(e->fn);
     if (e->kind == DC_SIMPLE && jop != JOP_CALL) return true;
-    return jop == JOP_DPSH || jop == JOP_DPIMM || jop == JOP_DPREG;   /* 1 cycle, taken or skipped alike */
+    return jop == JOP_DPSH || jop == JOP_DPIMM || jop == JOP_DPREG || jop == JOP_DPPLAIN;   /* 1 cycle, taken or skipped alike */
 }
 
 static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry *eit, uint32_t o, uint32_t olim,
@@ -955,7 +1004,7 @@ static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry
         unsigned cond = state[k] >> 4;
         if (cond < 14) { emit_cond(cond); skip = jcc(J_E); }
         unsigned jk = dc_jop(x[k]->fn);
-        bool ok = jk >= JOP_DPSH && jk <= JOP_DPREG ? emit_dp32(jk, x[k]->h1, x[k]->h2) == 1
+        bool ok = (jk >= JOP_DPSH && jk <= JOP_DPREG) || jk == JOP_DPPLAIN ? emit_dp32(jk, x[k]->h1, x[k]->h2) == 1
                                                     : emit_simple_it(jk, x[k]->h1, x[k]->h2, true);
         if (!ok) {
             if (k + 1 < cnt) { bp = start; return 0; }
@@ -1170,7 +1219,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
             o += len;
             continue;
         }
-        if (jop >= JOP_DPSH && jop <= JOP_LMUL) {  /* 32-bit data processing, long multiplies */
+        if (jop >= JOP_DPSH && jop <= JOP_DPPLAIN) {   /* 32-bit data processing, long multiplies */
             unsigned cyc = emit_dp32(jop, h1, h2);
             if (cyc) {
                 add_r12(wmin(cyc, true));

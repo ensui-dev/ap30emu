@@ -7,6 +7,13 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* New hardware warning `loader-usb-off`: a reboot to the boot loader's USB mode (PMU_SYS_REG3 0x18AF, then
+  SYSRESETREQ) with the USB clocks gated or held in reset. A software reset leaves the clock unit as it is, so the
+  loader would find its USB dead; the stock reboot puts the clock gates and resets back first [inferred: MUNIX M13a
+  R2's reboot without that found no USB on the device].
+* JITs (x86-64, ARM64): MOVW, MOVT, ADDW, SUBW, UBFX, SBFX, BFI and BFC compile to host code, also inside IT
+  blocks, instead of calling the interpreter. 3 s of 24-bit 96 kHz FLAC playback: -2.3 % host instructions; results
+  unchanged.
 * Core B starts at the moment core A releases it from reset. With only core A running, its clock may be up to 1 ms
   ahead of the held core's, and core B started from the held core's time, so part of its start-up ran before its
   release (MUNIX T10: core B's first timer read came before core A's release stamp). MUNIX M3's start-up times as
