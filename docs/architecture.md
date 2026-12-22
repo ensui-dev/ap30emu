@@ -289,6 +289,15 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   FLAC / MP3 playback WAVs byte-identical to the interpreter's (the interpreter run natively on x86-64: it gives the
   same results on every host). Speed, measured only under qemu-user (a proxy; no ARM64 hardware here): the 12 s
   boot in 125 s instead of 243 s of wall time, the same 1381 blocks.
+  2026-12-22, the countdown loop in the JITs: a profile of V1.8.3's first 4 s (callgrind) had op16_03 at 9 % of the
+  host instructions, 6.2 M handler calls from JIT code: the countdown SUBS ("subs rX, rX, #1", excluded from DC_SIMPLE
+  so that its handler can skip passes) went through emit_checked on every pass, and with both cores running a 250 ns
+  slice holds only a few passes. Now, when the next instruction is "bne / bhi <the subs>" (known when compiling;
+  the code-write epoch covers a change), the block computes the skip inline (budget = (run_target - (cycles + 1)) /
+  (3 + fetch wait), k = min(r - 1, budget), unless arb), with the handler's flags, cycles, counts and
+  loops_skipped; any other SUBS of that form is a plain SUBS. Both keep the handler path's arb and cycle checks
+  after it. Host instructions: 4 s 5.23 G -> 4.66 G, 20 s 34.76 G -> 34.19 G; counts, frame and loops skipped
+  identical with --no-jit and --jit-hot 1; diff_unicorn 0 mismatches.
   Blocks start at branch targets reached 8 times and run straight through the decoded entries (up to 48
   instructions): DC_SIMPLE instructions become inline x86 on the guest registers and flag bytes in core_t (ADD /
   SUB / CMP set the bytes with SETcc; ARM C after a subtraction is NOT borrow); B, BL, B.W, B<c> and CBZ / CBNZ

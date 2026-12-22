@@ -834,6 +834,60 @@ static unsigned emit_dp32(unsigned jop, uint32_t h1, uint32_t h2)
     return 1;
 }
 
+/* The countdown loop "subs rX, rX, #1; bne / bhi <the subs>" inline, with op16_03's skipping of whole passes, as in
+ * jit_x64.c's emit_countdown (the same registers, flags, cycles and counts as the handler). */
+static bool is_countdown(core_t *c, struct dc_entry *base, uint32_t o, uint32_t fsz, uint32_t h1)
+{
+    if ((h1 & 0xFE00) != 0x1E00 || BITS(h1, 8, 6) != 1 || (h1 & 7) != BITS(h1, 5, 3) || o + 2 >= fsz - 1) return false;
+    struct dc_entry *nx = base + ((o + 2) >> 1);
+    if (!nx->fn) dc_fill(c, nx, o + 2);
+    unsigned cond = (nx->h1 >> 8) & 15;
+    return (nx->h1 & 0xF0FF) == 0xD0FD && (cond == 1 || cond == 8);
+}
+
+static void emit_countdown(uint32_t h1, uint32_t next, struct fix *keep, unsigned *nkeep)
+{
+    unsigned rd = h1 & 7, pass = 3 + cx.fw;
+    uint8_t *done[4];
+    ld(X0, rd);
+    sub_imm(false, true, X0, X0, 1);
+    st(X0, rd);
+    flags_arith();
+    sub_imm(false, true, ZR, X0, 1);
+    done[0] = bcond(LS);                         /* r <= 1: nothing to skip */
+    ldb(X1, OFF(arb));
+    done[1] = cbz(true, false, X1);
+    ldst(3, true, false, X2, XC, OFF(run_target));
+    add_imm(true, false, X3, XCYC, 1);           /* now */
+    rrr_x(OP_SUBS, ZR, X2, X3);
+    done[2] = bcond(LS);                         /* no budget */
+    rrr_x(OP_SUB, X2, X2, X3);
+    movw(X4, pass);
+    ins(0x9AC00800u | (X4 << 16) | (X2 << 5) | X2);   /* UDIV X2, X2, X4: budget */
+    sub_imm(false, false, X5, X0, 1);            /* r - 1 */
+    rrr_x(OP_SUBS, ZR, X2, X5);
+    ins(0x9A800000u | (X2 << 16) | (HI << 12) | (X5 << 5) | X2);   /* CSEL X2, X5, X2, HI: k = min(r - 1, budget) */
+    done[3] = cbz(false, true, X2);
+    rrr(OP_SUB, X0, X0, X2, 0);
+    st(X0, rd);
+    tst_w(X0);
+    cset(X1, MI); stb(X1, OFF(fn));
+    stb(ZR, OFF(fz)); movw(X1, 1); stb(X1, OFF(fc)); stb(ZR, OFF(fv));   /* as after "subs" from r + 1 */
+    ins(0x8B000000u | (X2 << 16) | (1u << 10) | (XINS << 5) | XINS);   /* ADD XINS, XINS, X2, LSL #1 */
+    ldst(3, true, false, X3, XC, OFF(loops_skipped));
+    rrr_x(OP_ADD, X3, X3, X2);
+    ldst(3, false, false, X3, XC, OFF(loops_skipped));
+    ins(0x9B007C00u | (X4 << 16) | (X2 << 5) | X3);   /* MUL X3, X2, X4 */
+    rrr_x(OP_ADD, XCYC, XCYC, X3);
+    for (int i = 0; i < 4; i++) patch(done[i], bp);
+    add_cyc(1);
+    add_ins(1);
+    ldb(X1, OFF(arb));                           /* the handler path's checks after it */
+    keep[(*nkeep)++] = (struct fix){ cbz(true, false, X1), next, 0 };
+    cmp_cyc_tgt();
+    keep[(*nkeep)++] = (struct fix){ bcond(CS), next, 0 };
+}
+
 /* BX Rm (not BLX, not PC) inline: the common case (Thumb bit set, no EXC_RETURN pattern) sets PC and leaves through
  * the indirect exit, 2 cycles + the refill as the handler; anything else branches to the fields (the handler path). */
 static bool is_bx(uint32_t h1) { return (h1 & 0xFF87) == 0x4700 && BITS(h1, 6, 3) != 15; }
@@ -1108,6 +1162,22 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
             *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next };
             emit_ldst(&d, next, sl, &inv[ninv], keep, &nkeep);
             if (inv[ninv].field[0]) ninv++;
+            ninsn++;
+            pc = next;
+            o += len;
+            continue;
+        }
+        if (jop == JOP_ADDSUB3) {                /* SUBS rX, rX, #1: the countdown loop, or else a plain SUBS */
+            if (is_countdown(c, base, o, fsz, h1)) emit_countdown(h1, next, keep, &nkeep);
+            else {
+                emit_simple(jop, h1, h2);
+                add_cyc(1);
+                add_ins(1);
+                ldb(X1, OFF(arb));               /* the handler path's checks after it */
+                keep[nkeep++] = (struct fix){ cbz(true, false, X1), next, 0 };
+                cmp_cyc_tgt();
+                keep[nkeep++] = (struct fix){ bcond(CS), next, 0 };
+            }
             ninsn++;
             pc = next;
             o += len;

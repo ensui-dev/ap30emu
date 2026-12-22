@@ -7,6 +7,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Faster firmware delay loops: the JIT (x86-64 and ARM64) runs the countdown loop `subs rX, rX, #1; bne` itself,
+  skipping whole passes as the interpreter does, instead of calling the interpreter for each pass; another SUBS of
+  that form is compiled as a plain one. Host instructions: the first 4 s of V1.8.3's boot -11 %, the 20 s boot
+  -1.6 %. Results unchanged.
 * Faster on ARM64 hosts (Apple silicon Macs, Linux AArch64): the ARM64 JIT now compiles what the x86-64 one does,
   IT blocks, BX, 32-bit data processing, long multiplies and the 32-bit loads / stores with writeback or a literal,
   instead of calling the interpreter's handlers for them. Results unchanged; under qemu-user (no ARM64 hardware

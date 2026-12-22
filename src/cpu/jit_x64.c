@@ -820,6 +820,66 @@ static unsigned emit_dp32(unsigned jop, uint32_t h1, uint32_t h2)
     return 1;
 }
 
+/* The countdown loop "subs rX, rX, #1; bne / bhi <the subs>" (firmware delay loops) inline, with op16_03's skipping
+ * of whole passes (exec.c): within the cycle budget of the current run (c->run_target), all but one of the remaining
+ * passes are charged at once (3 + the fetch wait each: SUBS, the taken branch, its refill), unless c->arb is set.
+ * Registers, flags, cycles and counts as the handler gives them; then the handler path's arbitration and cycle
+ * checks. A handler call per pass otherwise: with both cores running a slice holds only a few passes. */
+static bool is_countdown(core_t *c, struct dc_entry *base, uint32_t o, uint32_t fsz, uint32_t h1)
+{
+    if ((h1 & 0xFE00) != 0x1E00 || BITS(h1, 8, 6) != 1 || (h1 & 7) != BITS(h1, 5, 3) || o + 2 >= fsz - 1) return false;
+    struct dc_entry *nx = base + ((o + 2) >> 1);
+    if (!nx->fn) dc_fill(c, nx, o + 2);
+    unsigned cond = (nx->h1 >> 8) & 15;
+    return (nx->h1 & 0xF0FF) == 0xD0FD && (cond == 1 || cond == 8);
+}
+
+static void emit_countdown(uint32_t h1, uint32_t next, struct fix *keep, unsigned *nkeep)
+{
+    unsigned rd = h1 & 7, pass = 3 + cx.fw;
+    uint8_t *done[4];
+    ld_eax(rd);
+    alu_imm(SUB, 1);
+    st_eax(rd);
+    flags_sub();
+    b1(0x83); b1(0xF8); b1(1);                   /* cmp eax, 1 */
+    done[0] = jcc(6);                            /* jbe: r <= 1, nothing to skip */
+    op1(0x80, 7, OFF(arb)); b1(0);
+    done[1] = jcc(J_NE);
+    b1(0x48); op1(0x8B, 1, OFF(run_target));     /* mov rcx, [rbx + run_target] */
+    b1(0x49); b1(0x8D); b1(0x54); b1(0x24); b1(1);   /* lea rdx, [r12 + 1]: now */
+    b1(0x48); b1(0x39); b1(0xD1);                /* cmp rcx, rdx */
+    done[2] = jcc(6);                            /* jbe: no budget */
+    b1(0x48); b1(0x29); b1(0xD1);                /* sub rcx, rdx */
+    b1(0x89); b1(0xC6);                          /* mov esi, eax: r */
+    b1(0x48); b1(0x89); b1(0xC8);                /* mov rax, rcx */
+    b1(0x31); b1(0xD2);                          /* xor edx, edx */
+    b1(0xB9); b4(pass);                          /* mov ecx, pass */
+    b1(0x48); b1(0xF7); b1(0xF1);                /* div rcx: rax = budget */
+    b1(0x8D); b1(0x7E); b1(0xFF);                /* lea edi, [rsi - 1] */
+    b1(0x48); b1(0x39); b1(0xF8);                /* cmp rax, rdi */
+    b1(0x48); b1(0x0F); b1(0x47); b1(0xC7);      /* cmova rax, rdi: k = min(r - 1, budget) */
+    b1(0x48); b1(0x85); b1(0xC0);                /* test rax, rax */
+    done[3] = jcc(J_E);
+    b1(0x29); b1(0xC6);                          /* sub esi, eax */
+    op1(0x89, 6, R(rd));                         /* mov [r rd], esi */
+    b1(0x85); b1(0xF6);                          /* test esi, esi */
+    setcc(CC_S, OFF(fn));
+    mov_mem8(OFF(fz), 0); mov_mem8(OFF(fc), 1); mov_mem8(OFF(fv), 0);   /* as after "subs" from r + 1 */
+    b1(0x48); b1(0x8D); b1(0x0C); b1(0x00);      /* lea rcx, [rax + rax] */
+    b1(0x49); b1(0x01); b1(0xCD);                /* add r13, rcx: 2 instructions a pass */
+    b1(0x48); op1(0x01, 0, OFF(loops_skipped));  /* add [rbx + loops_skipped], rax */
+    b1(0x48); b1(0x6B); b1(0xC0); b1(pass);      /* imul rax, rax, pass */
+    b1(0x49); b1(0x01); b1(0xC4);                /* add r12, rax */
+    for (int i = 0; i < 4; i++) patch(done[i], bp);
+    add_r12(1);
+    add_r13(1);
+    op1(0x80, 7, OFF(arb)); b1(0);               /* the handler path's checks after it */
+    keep[(*nkeep)++] = (struct fix){ jcc(J_NE), next, 0 };
+    cmp_r12_r14();
+    keep[(*nkeep)++] = (struct fix){ jcc(J_AE), next, 0 };
+}
+
 /* BX Rm (not BLX, not PC) inline: the common case (Thumb bit set, no EXC_RETURN pattern) sets PC and leaves through
  * the indirect exit, 2 cycles + the refill as the handler; anything else jumps to the field returned (the caller's handler path). */
 static bool is_bx(uint32_t h1) { return (h1 & 0xFF87) == 0x4700 && BITS(h1, 6, 3) != 15; }
@@ -1122,6 +1182,22 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
                 o += len;
                 continue;
             }
+        }
+        if (jop == JOP_ADDSUB3) {                /* SUBS rX, rX, #1: the countdown loop, or else a plain SUBS */
+            if (is_countdown(c, base, o, fsz, h1)) emit_countdown(h1, next, keep, &nkeep);
+            else {
+                emit_simple(jop, h1, h2);
+                add_r12(1);
+                add_r13(1);
+                op1(0x80, 7, OFF(arb)); b1(0);   /* the handler path's checks after it */
+                keep[nkeep++] = (struct fix){ jcc(J_NE), next, 0 };
+                cmp_r12_r14();
+                keep[nkeep++] = (struct fix){ jcc(J_AE), next, 0 };
+            }
+            ninsn++;
+            pc = next;
+            o += len;
+            continue;
         }
         if (is_bx(h1)) {                         /* BX Rm: inline, the handler for EXC_RETURN or a clear Thumb bit */
             uint8_t *slow2, *slow1 = emit_bx_fast(h1, &slow2);
