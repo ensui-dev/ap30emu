@@ -298,6 +298,14 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   loops_skipped; any other SUBS of that form is a plain SUBS. Both keep the handler path's arb and cycle checks
   after it. Host instructions: 4 s 5.23 G -> 4.66 G, 20 s 34.76 G -> 34.19 G; counts, frame and loops skipped
   identical with --no-jit and --jit-hot 1; diff_unicorn 0 mismatches.
+  2026-12-22, core B's release time: soc_coreb_reset started core B with its clock where a held core's stands, at
+  the step start, while core A, alone in a step of up to 1 ms, could be far past it at the releasing CRU write.
+  Core B then ran part of its start-up before its release: MUNIX T10's start-up split read core B's first timer
+  stamp up to 0.6 ms before core A's release stamp. The release now goes through emu_core_woken (core B's time
+  base = the releaser's time, the step shrunk to it + the quantum), as a wake-up does. M3 (device image): READY
+  15.7 -> 32.8 us (device 36.2), restart 263 -> 278 us (295.2), echo unchanged. T10's split at core B 48 / 100 /
+  200 MHz: release -> first instruction 0.3 / 0.2 / 0.1 us, -> READY 36.1 / 17.3 / 11.0, -> core A sees it 14.5 /
+  6.6 / 5.0.
   Blocks start at branch targets reached 8 times and run straight through the decoded entries (up to 48
   instructions): DC_SIMPLE instructions become inline x86 on the guest registers and flag bytes in core_t (ADD /
   SUB / CMP set the bytes with SETcc; ARM C after a subtraction is NOT borrow); B, BL, B.W, B<c> and CBZ / CBNZ

@@ -306,9 +306,11 @@ void soc_coreb_reset(soc_t *s, bool hold)
     if (b->state != CORE_HELD) return;
     emu_log(s->emu, LOG_INFO, "coreB: released from reset");
     cpu_reset(b, 0);
-    /* two cores run from now on: interleave at the quantum from this point, not at the end of a long
-     * single-core step */
-    emu_shrink_step(s->emu, core_now(&s->emu->core[0]) + s->emu->quantum);
+    /* core B starts at the time of the write that released it: a held core's clock stands at the step start,
+     * and core A may be up to a step (1 ms with one core running) ahead of it, so core B would otherwise run
+     * part of its start-up before its release (MUNIX T10: its timer read before core A's release stamp). Two
+     * cores run from now on: interleave at the quantum from this point. */
+    emu_core_woken(s->emu, b);
 }
 
 /* ---- reset and boot -------------------------------------------------------------------------------------- */

@@ -7,6 +7,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Core B starts at the moment core A releases it from reset. With only core A running, its clock may be up to 1 ms
+  ahead of the held core's, and core B started from the held core's time, so part of its start-up ran before its
+  release (MUNIX T10: core B's first timer read came before core A's release stamp). MUNIX M3's start-up times as
+  measured on a device / emulated, before -> now: READY 36.2 / 15.7 -> 32.8 us, restart 295 / 263 -> 278 us.
+  Every run that starts core B changes slightly.
 * Faster firmware delay loops: the JIT (x86-64 and ARM64) runs the countdown loop `subs rX, rX, #1; bne` itself,
   skipping whole passes as the interpreter does, instead of calling the interpreter for each pass; another SUBS of
   that form is compiled as a plain one. Host instructions: the first 4 s of V1.8.3's boot -11 %, the 20 s boot
