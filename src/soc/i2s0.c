@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) the ap30emu contributors */
 /*
- * I2S0 (0x40020000) receive path from the ACODEC's ADC (RKNanoD TRM ch. 13, ch. 9.3):
- * what the AP30 has on it is open (a suspected microphone; MUNIX M7c probes it).
+ * I2S0 (0x40020000) receive path from the ACODEC's ADC (RKNanoD TRM ch. 13, ch. 9.3). The path works on the
+ * device, but no working microphone is on the ADC's inputs [measured: MUNIX M7d].
  * Registers: TXCR / RXCR / CKR / DMACR stored; FIFOLR RFL 29:24; INTCR RFT 24:20,
  * RXOIC 18 (write 1 clears RXOI), RXOIE 17, RXFIE 16; INTSR RXOI 17, RXFI 16
  * (RFL >= RFT + 1); XFER bit 1 RXS; CLR bit 1 empties the receive side; RXDR at
@@ -13,7 +13,7 @@
  * 13.5). clk_i2s0 = CRU_CLKSEL4 source (bit 15: ACODEC PLL / SoC PLL; bits 9:8: 0
  * PLL, 2 12 MHz) / (div 6:0 + 1); SCK = clk_i2s0 / (I2SCKM.MCK_DIV 7:4 + 1); LRCK
  * = SCK / 64 (I2STXCR0.SCKD = 0) [TRM register pages; the TRM's worked example
- * divides by 5 more: taken as an error, not measured].
+ * divides by 5 more, an error: MUNIX M7c / M7d measured 48000-48005 / 47985-48009 Hz where this gives 48000].
  * Data: each word is one channel sample, 24 bits right-justified (upper bits
  * zero). With the ADC powered (ADCCFG0 bits 7:6 = 0), unmuted (ADCCFG1 bits 7:6 =
  * 0), its clocks on (CLKE bits 5:4) and enabled (DIGEN bit 5): a small DC per
