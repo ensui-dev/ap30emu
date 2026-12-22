@@ -7,6 +7,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Faster on ARM64 hosts (Apple silicon Macs, Linux AArch64): the ARM64 JIT now compiles what the x86-64 one does,
+  IT blocks, BX, 32-bit data processing, long multiplies and the 32-bit loads / stores with writeback or a literal,
+  instead of calling the interpreter's handlers for them. Results unchanged; under qemu-user (no ARM64 hardware
+  was at hand) a boot runs in half the time.
+
 ## [0.1.2] - 2026-12-22
 
 Timing fitted to measurements on a device, USB (also to a real computer over USB/IP), exFAT cards, the JIT on ARM64

@@ -278,6 +278,17 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   MSR NZCV + B.cond on the same code. Verified under qemu-user (no ARM64 hardware here): the unit tests with every
   emulator run on the AArch64 build, tests/jit_smoke.py, official boots and the MUNIX checks with --jit-hot 1;
   instruction counts, frames and WAVs identical to --no-jit. CI runs the tests on an ARM64 runner.
+  2026-12-22: the ARM64 JIT catches up with the three x86-64 rounds above: ldst_single's 32-bit forms (imm8 with
+  pre / post-indexed writeback through w14, register offset with LSL, literal), BX Rm inline, 32-bit data processing
+  (dp_shifted / dp_modimm with the flags as on x86-64: logical S takes C from the shifter or the immediate's
+  rotation; dp_register's shifts by register through LSLV / LSRV / ASRV / RORV with CSEL for counts of 32 and more),
+  SMULL / UMULL / SMLAL / UMLAL through SMADDL / UMADDL, and IT blocks inline (emit_simple_it: a 16-bit instruction
+  inside IT sets no flags; each one under its condition through MSR NZCV + B.cond on the inverse; a last POP / LDM
+  or BX on its fast path under its condition, anything else through dc_it_step with ITSTATE set). Verified under
+  qemu-user: the 12 s boot's instruction counts and frame identical to --no-jit and --jit-hot 1, jit_smoke, and the
+  FLAC / MP3 playback WAVs byte-identical to the interpreter's (the interpreter run natively on x86-64: it gives the
+  same results on every host). Speed, measured only under qemu-user (a proxy; no ARM64 hardware here): the 12 s
+  boot in 125 s instead of 243 s of wall time, the same 1381 blocks.
   Blocks start at branch targets reached 8 times and run straight through the decoded entries (up to 48
   instructions): DC_SIMPLE instructions become inline x86 on the guest registers and flag bytes in core_t (ADD /
   SUB / CMP set the bytes with SETcc; ARM C after a subtraction is NOT borrow); B, BL, B.W, B<c> and CBZ / CBNZ
