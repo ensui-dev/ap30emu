@@ -15,9 +15,6 @@
 #define GRSTCTL R(0x010)
 #define GINTSTS R(0x014)
 #define GRXSTSP R(0x020)
-#define GRXFSIZ R(0x024)
-#define GNPTXFSIZ R(0x028)
-#define DIEPTXF1 R(0x104)
 #define DCFG R(0x800)
 #define DCTL R(0x804)
 #define DIEPCTL(n) R(0x900 + 0x20 * (n))
@@ -131,7 +128,7 @@ static void handle_setup(void)
         return;
     }
     if (type == 0x00 && req == 9) {              /* SET_CONFIGURATION */
-        DIEPCTL(EP_IN) = 512 | ACTIVE | (2u << 18) | ((unsigned)EP_IN << 22) | SETD0 | SNAK;
+        DIEPCTL(EP_IN) = 512 | ACTIVE | (2u << 18) | SETD0 | SNAK;   /* TxFNum 0: the shared non-periodic FIFO */
         DOEPCTL(EP_OUT) = 512 | ACTIVE | (2u << 18) | SETD0;
         bulk_arm_out();
         ep0_in(0, 0);
@@ -242,9 +239,7 @@ int main(void)
     while (GRSTCTL & 1) {}
     GAHBCFG = 0;                                 /* polled */
     DCFG = 0x08200000;                           /* high speed */
-    GRXFSIZ = 140;                               /* a 512-byte packet + its status entries */
-    GNPTXFSIZ = (16u << 16) | 140;
-    DIEPTXF1 = (128u << 16) | 156;
+    /* FIFO sizes are fixed (receive 147 words, non-periodic transmit 128 words = one 512-byte packet) */
     DCTL &= ~2u;
     puts1("usbdev up\n");
 

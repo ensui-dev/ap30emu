@@ -300,7 +300,7 @@ static void start_data(mshc_t *m, int dir, emu_time_t now)
     m->dto_wait = false;
     if (dir == DATA_READ) {
         m->tbbcnt = 0;
-        sdcard_t *c = card(m);                   /* read access time of the first block (sdcard.h; 100 us default) */
+        sdcard_t *c = card(m);                   /* read access time of the first block (set in main.c) */
         emu_time_t acc = c ? (emu_time_t)c->access_ps[c->hs] + cycles_ps(m, c->access_clk) : 100 * PS_PER_US;
         data_schedule(m, now + acc);
     } else {

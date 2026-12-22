@@ -335,7 +335,7 @@ static void load_nzcv(void)
 struct fix { uint8_t *field; uint32_t pc; uint32_t cost; };
 static void exit_indirect(void);
 
-struct slow { uint8_t *field[8]; unsigned nfield; exec_fn fn; uint32_t h1, h2, pc, next, fst; uint8_t *back; };
+struct slow { uint8_t *field[8]; unsigned nfield; exec_fn fn; uint32_t h1, h2, pc, next; uint8_t *back; };
 struct inval { uint8_t *field[2]; uint32_t size, next; uint8_t *back; };
 struct ldst { bool load, sx; unsigned size, t, n, m; int mode; uint32_t imm; bool multi, wb, db; uint32_t list; unsigned cnt; };
 
@@ -452,7 +452,8 @@ static void emit_code_check(struct inval *iv, uint32_t size, uint32_t next)
     iv->size = size; iv->next = next;
 }
 
-static bool emit_multi(const struct ldst *d, uint32_t fst, uint32_t next, struct slow *sl, struct inval *iv,
+static void emit_refill_w2(void);
+static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, struct inval *iv,
                        struct fix *keep, unsigned *nkeep)
 {
     ld(X0, d->n);
@@ -492,13 +493,14 @@ static bool emit_multi(const struct ldst *d, uint32_t fst, uint32_t next, struct
     if (pc) {
         ins(0x121F7800u | (X10 << 5) | X2);      /* AND W2, W10, #~1 */
         st(X2, 15);
-        add_cyc(4 + d->cnt + fst);
+        add_cyc(3 + d->cnt);
+        emit_refill_w2();
         add_ins(1);
         sl->back = bp;
         exit_indirect();
         return true;
     }
-    add_cyc(1 + d->cnt + fst);
+    add_cyc(1 + d->cnt);
     add_ins(1);
     if (!d->load) emit_code_check(iv, d->size, next);
     iv->back = bp;
@@ -508,7 +510,7 @@ static bool emit_multi(const struct ldst *d, uint32_t fst, uint32_t next, struct
     return false;
 }
 
-static void emit_ldst(const struct ldst *d, uint32_t fst, uint32_t next, struct slow *sl, struct inval *iv,
+static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, struct inval *iv,
                       struct fix *keep, unsigned *nkeep)
 {
     if (d->mode == 2) movw(X0, d->imm);
@@ -523,13 +525,13 @@ static void emit_ldst(const struct ldst *d, uint32_t fst, uint32_t next, struct 
         ldst_reg(sz, true, d->sx, X2, X5, X1);
         st(X2, d->t);
         rrr_x(OP_ADD, XCYC, XCYC, X6);           /* the region's wait */
-        add_cyc(2 + fst);
+        add_cyc(2);
         add_ins(1);
         iv->field[0] = 0;
     } else {
         ld(X2, d->t);
         ldst_reg(sz, false, false, X2, X5, X1);
-        add_cyc(2 + fst);
+        add_cyc(2);
         add_ins(1);
         emit_code_check(iv, d->size, next);
     }
@@ -545,6 +547,41 @@ static struct {
     ram_t *r; struct dc_entry *base; uint32_t fbase, olim, fsz, fw;
     uint8_t *ind[64]; unsigned nind;
 } cx;
+
+/* a taken branch's refill (cpu_refill in cpu_int.h): the wait states of the target's word, and 1 + them again when
+ * the target is a 32-bit instruction at an odd halfword of the fetch region (read at run time, as the interpreter
+ * does). X4 = the target's offset in the region. Clobbers X3, X4. */
+static void refill_wide_x4(void)
+{
+    ldst(3, true, false, X3, XC, OFF(fetch_ptr));
+    rrr_x(OP_ADD, X4, X3, X4);
+    ldst(1, true, false, X4, X4, 0);             /* LDRH W4, [X4] */
+    movw(X3, 0xE800);
+    rrr(OP_SUBS, ZR, X4, X3, 0);
+    uint8_t *f = bcond(CC);
+    add_cyc(1 + cx.fw);
+    patch(f, bp);
+}
+static void emit_refill_static(uint32_t target)
+{
+    uint32_t o = target - cx.fbase;
+    add_cyc(cx.fw);
+    if ((target & 2) && o < cx.fsz - 1) { movw(X4, o); refill_wide_x4(); }
+}
+static void emit_refill_w2(void)                 /* W2 = the target (bit 0 clear) */
+{
+    add_cyc(cx.fw);
+    ins(0x721F005Fu);                            /* TST W2, #2 */
+    uint8_t *f0 = bcond(EQ);
+    movw(X3, cx.fbase);
+    rrr(OP_SUB, X4, X2, X3, 0);                  /* W4 = target - fbase */
+    movw(X3, cx.fsz - 1);
+    rrr(OP_SUBS, ZR, X4, X3, 0);
+    uint8_t *f1 = bcond(CS);
+    refill_wide_x4();
+    patch(f0, bp); patch(f1, bp);
+}
+static unsigned wmin(unsigned cyc, bool wide) { return wide && cyc < 1 + cx.fw ? 1 + cx.fw : cyc; }   /* cpu_fetch_min */
 
 static void exit_indirect(void)
 {
@@ -609,7 +646,7 @@ static void exit_chain(uint32_t target)
     exit_pc(target, 0);
 }
 
-static void emit_checked(exec_fn fn, uint32_t h1, uint32_t h2, uint32_t pc, uint32_t next, uint32_t fst,
+static void emit_checked(exec_fn fn, uint32_t h1, uint32_t h2, uint32_t pc, uint32_t next,
                          uint32_t fsz, int mode, struct fix *keep, unsigned *nkeep)
 {
     ldst(3, false, false, XCYC, XC, OFF(cycles));
@@ -620,14 +657,19 @@ static void emit_checked(exec_fn fn, uint32_t h1, uint32_t h2, uint32_t pc, uint
     movx(XINS, 0);
     movw(X0, pc); ldst(2, false, false, X0, XC, OFF(insn_pc));
     movw(X0, next); st(X0, 15);
-    movw(X0, fst); ldst(2, false, false, X0, XC, OFF(stall));
+    movw(X0, 0); ldst(2, false, false, X0, XC, OFF(stall));
     call_handler(fn, h1, h2);
     mov_w(X9, X0);                               /* faulted when 0 */
     sub_imm(false, true, ZR, X0, 0);             /* CMP W0, #0 */
     ins(0x1A9F1400u);                            /* CSINC W0, W0, WZR, NE: max(w0, 1) */
+    ldst(2, true, false, X1, XC, OFF(stall));
+    rrr(OP_ADD, X0, X0, X1, 0);                  /* + the stall */
+    if ((h1 >> 11) >= 0x1D && cx.fw) {          /* a 32-bit instruction: at least 1 + the wait states (wmin) */
+        movw(X1, 1 + cx.fw);
+        rrr(OP_SUBS, ZR, X0, X1, 0);
+        ins(0x1A802000u | (X1 << 16) | (X0 << 5) | X0);   /* CSEL W0, W0, W1, CS */
+    }
     ldst(3, true, false, XCYC, XC, OFF(cycles));
-    rrr_x(OP_ADD, XCYC, XCYC, X0);
-    ldst(2, true, false, X0, XC, OFF(stall));
     rrr_x(OP_ADD, XCYC, XCYC, X0);
     ldst(3, false, false, XCYC, XC, OFF(cycles));
     keep[(*nkeep)++] = (struct fix){ cbz(false, false, X9), 0, 1 };
@@ -687,14 +729,14 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
     while (!ended && ninsn < JIT_MAX_INSNS && o < olim) {
         struct dc_entry *e = base + (o >> 1);
         if (!e->fn) dc_fill(c, e, o);
-        unsigned len = e->wide ? 4 : 2, fst = e->fstall ? fw : 0;
+        unsigned len = e->wide ? 4 : 2;
         if (e->kind == DC_SIMPLE) {
             uint32_t o2 = o, sum = 0, last = 0, k = 0;
             while (k < JIT_MAX_INSNS - ninsn && o2 < olim) {
                 struct dc_entry *x = base + (o2 >> 1);
                 if (!x->fn) dc_fill(c, x, o2);
                 if (x->kind != DC_SIMPLE) break;
-                last = 1 + (x->fstall ? fw : 0);
+                last = wmin(1, x->wide);
                 sum += last;
                 k++;
                 o2 += x->wide ? 4 : 2;
@@ -735,7 +777,8 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
                     target = pc + 4 + (uint32_t)(((int32_t)(v << 7)) >> 7);
                     if (BIT(h2, 14)) { movw(X0, (pc + 4) | 1u); st(X0, 14); }
                 }
-                add_cyc(3 + fst);
+                add_cyc(2);
+                emit_refill_static(target & ~1u);
                 add_ins(1);
                 exit_chain(target & ~1u);
                 o += len;
@@ -746,13 +789,13 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
             if (jop == JOP_CBZ) {
                 target = pc + 4 + ((BIT(h1, 9) << 6) | (BITS(h1, 7, 3) << 1));
                 ld(X0, h1 & 7);
-                taken[ntaken++] = (struct fix){ cbz(BIT(h1, 11), false, X0), target & ~1u, 3 + fst };
+                taken[ntaken++] = (struct fix){ cbz(BIT(h1, 11), false, X0), target & ~1u, 2 };
             } else {
                 target = pc + 4 + (uint32_t)(((int32_t)((h1 & 0xFF) << 24)) >> 23);
                 load_nzcv();
-                taken[ntaken++] = (struct fix){ bcond(BITS(h1, 11, 8)), target & ~1u, 3 + fst };
+                taken[ntaken++] = (struct fix){ bcond(BITS(h1, 11, 8)), target & ~1u, 2 };
             }
-            add_cyc(1 + fst);
+            add_cyc(1);
             add_ins(1);
             cmp_cyc_tgt();
             keep[nkeep++] = (struct fix){ bcond(CS), next, 0 };
@@ -764,8 +807,8 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         struct ldst d;
         if (jop >= JOP_PUSH && jop <= JOP_LDM32 && multi_decode(jop, h1, h2, &d)) {
             struct slow *sl = &slow[nslow++];
-            *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next, .fst = fst };
-            ended = emit_multi(&d, fst, next, sl, &inv[ninv], keep, &nkeep);
+            *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next };
+            ended = emit_multi(&d, next, sl, &inv[ninv], keep, &nkeep);
             if (inv[ninv].field[0]) ninv++;
             ninsn++;
             pc = next;
@@ -774,8 +817,8 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         }
         if ((jop == JOP_LDST16 || jop == JOP_LDST12) && ldst_decode(jop, h1, h2, pc, &d)) {
             struct slow *sl = &slow[nslow++];
-            *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next, .fst = fst };
-            emit_ldst(&d, fst, next, sl, &inv[ninv], keep, &nkeep);
+            *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next };
+            emit_ldst(&d, next, sl, &inv[ninv], keep, &nkeep);
             if (inv[ninv].field[0]) ninv++;
             ninsn++;
             pc = next;
@@ -784,7 +827,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         }
         bool is_it = (h1 & 0xFF00) == 0xBF00 && (h1 & 0xF);
         ninsn++;
-        emit_checked(e->fn, h1, h2, pc, next, fst, fsz, is_it ? CK_IT : CK_NORMAL, keep, &nkeep);
+        emit_checked(e->fn, h1, h2, pc, next, fsz, is_it ? CK_IT : CK_NORMAL, keep, &nkeep);
         pc = next;
         o += len;
         if (is_it) {
@@ -794,7 +837,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
                 struct dc_entry *x = base + (o >> 1);
                 if (!x->fn) dc_fill(c, x, o);
                 unsigned xl = x->wide ? 4 : 2;
-                emit_checked(dc_it_step, x->h1, x->wide ? x->h2 : 0, pc, pc + xl, x->fstall ? fw : 0, fsz,
+                emit_checked(dc_it_step, x->h1, x->wide ? x->h2 : 0, pc, pc + xl, fsz,
                              k + 1 == cnt ? CK_IT_LAST : CK_IT_STEP, keep, &nkeep);
                 pc += xl;
                 o += xl;
@@ -809,7 +852,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
     for (unsigned i = 0; i < nslow; i++) {
         struct slow *sl = &slow[i];
         for (unsigned j = 0; j < sl->nfield; j++) patch(sl->field[j], bp);
-        emit_checked(sl->fn, sl->h1, sl->h2, sl->pc, sl->next, sl->fst, fsz, CK_NORMAL, keep, &nkeep);
+        emit_checked(sl->fn, sl->h1, sl->h2, sl->pc, sl->next, fsz, CK_NORMAL, keep, &nkeep);
         b_to(sl->back);
     }
     for (unsigned i = 0; i < ninv; i++) {         /* stores that hit decoded code: ram_code_invalidate(ram, off, size) */
@@ -839,6 +882,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
     for (unsigned i = 0; i < ntaken; i++) {
         patch(taken[i].field, bp);
         add_cyc(taken[i].cost);
+        emit_refill_static(taken[i].pc);
         add_ins(1);
         exit_chain(taken[i].pc);
     }

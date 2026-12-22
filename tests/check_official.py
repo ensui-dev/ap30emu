@@ -187,8 +187,11 @@ def run(image, d, until, script, extra=()):
     return p.returncode, p.stderr
 
 
+# Up to 41 s: with the microSD's measured read time some firmware versions start a track 5 s late now and then (core
+# B sends two mailbox messages back to back on one channel; when an interrupt delays core A, the first is lost and the
+# player waits out its 5 s timeout) [inferred from emulation]. The checks look at the sound, not when it starts.
 PLAY = ("14.5s tap down\n15.5s tap a\n18s tap down\n18.6s tap a\n21s tap left\n22s tap a 400ms\n26.5s tap a 400ms\n"
-        "34s quit\n")
+        "41s quit\n")
 
 
 def flac_pair(mix, m):
@@ -231,7 +234,7 @@ def codecs(image, d, allowed=frozenset()):
         mk(music)
         with open(os.path.join(k, "in.txt"), "w") as fh:
             fh.write(PLAY)
-        procs[kind] = subprocess.Popen([*EMU, image, "--headless", "--until", "36s", "--input", os.path.join(k, "in.txt"),
+        procs[kind] = subprocess.Popen([*EMU, image, "--headless", "--until", "42s", "--input", os.path.join(k, "in.txt"),
                                         "--persist", k, "--sd-dir", music, "--wav", os.path.join(k, "out.wav")],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
     warn, gaps = {}, {}
@@ -305,7 +308,7 @@ def main():
         music = f("music")
         os.mkdir(music)
         write_tone(os.path.join(music, "tone.wav"))
-        rc3, log3 = run(image, d, "36s", PLAY, ["--sd-dir", music, "--wav", f("out.wav")])
+        rc3, log3 = run(image, d, "42s", PLAY, ["--sd-dir", music, "--wav", f("out.wav")])
         rate, left, right = analyse(f("out-2.wav")) if os.path.exists(f("out-2.wav")) else (0, (0, 0), (0, 0))
         checks += [
             ("playback from microSD at 44.1 kHz", rate == 44100),

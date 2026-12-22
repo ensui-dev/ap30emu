@@ -68,6 +68,8 @@ struct core {
     /* SysTick */
     uint32_t syst_csr, syst_rvr, syst_cvr;
     emu_time_t syst_base_time;                   /* time when the counter was syst_cvr */
+    uint64_t syst_frac;                          /* the tick in progress at syst_base_time, in ps x Hz (< 1 s x Hz
+                                                  * / Hz = PS_PER_S): re-basing keeps it, so reads lose nothing */
     event_t syst_event;
 
     /* exclusive monitor (local only: the SoC has no global monitor) */

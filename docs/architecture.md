@@ -51,10 +51,23 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
 * Each core runs in quanta up to the next event (at most 250 ns while both cores run, `--quantum`; larger quanta
   lose the stock firmware's back-to-back mailbox messages); core clocks come from the CRU model, so a PLL change
   speeds the cores up. WFI skips to the next event.
-* Per-instruction cycle estimates plus SRAM wait states when the response-cycle bits are set. A read from an APB
-  peripheral costs 1 + 2 x (core clock / pclk) cycles (AMBA APB: setup and access phases, one pclk each); stores
-  are buffered. Exception entry 12 cycles, tail-chaining 6 (ARM DDI 0337 ch5), a plain exception return 10 (8-word
-  pop + refill; the TRM gives no figure [?]).
+* Per-instruction cycle costs, fitted to MUNIX T10 (the device's per-access costs at 48 and 200 MHz, core B at 48
+  and 100 MHz; tests/results/2026-12-21-t10-ap30.toml in MUNIX):
+  * loads 2 cycles + the SRAM's response cycle when its bit is set; stores 2 (write buffer). A read from an APB
+    peripheral costs 1 + 2 x (core clock / pclk) cycles more (AMBA APB: setup and access phases, one pclk each).
+  * fetch: sequential fetches are hidden by the prefetch; a 32-bit instruction lasts at least 1 + the code RAM's
+    response cycle (one word per instruction); a taken branch costs 2 + the target's refill (cpu_refill: the
+    target word's response cycle, and a second word for a 32-bit target across a word boundary, read from the
+    target at run time).
+  * exceptions: entry 12 + 2 x the code's response cycle (vector read, handler refill), tail-chaining 7 + 2 x, a
+    return 11 + 1 x; SVC and faults pay the entry like interrupts.
+  * across the bridge between the system domain and core B's (core A to HIGHRAM; core B to the system RAMs and
+    every peripheral but its SCS): a + b x (the core's clock / the other side's clock) cycles per access, fitted
+    per row (soc_cross_costs); those regions stay off the inline load / store paths.
+  Not modelled (no measurement yet to fit): load / store pipelining (the TRM's 1-cycle STR with an immediate
+  offset and LDR after LDR), barrier costs (T10's STR + DSB + ISB baseline is 2 / 4 cycles longer on the device),
+  code / data contention in one SRAM bank (T10 B3: about one fetch per code word extra), and whatever else makes
+  MUNIX M2's IPC round trip 12 % and T13's direct drawing ~25 % slower on the device than here.
 * Later, optional `--parallel`: core B on its own host thread with larger quanta (faster, not bit-reproducible).
 * Throttle: real time (GUI default) or as fast as possible (headless default).
 
@@ -128,8 +141,14 @@ built layout; the Bluetooth module protocol on UART1.
 USB (2026-12-20): src/soc/usbotg.c models the OTG controller in device / slave mode (register layout from the public
 RK312X TRM ch26, the same controller family; features from TRM ch14); src/usb/host.c is the PC at the other end
 (`--usb pc`): bus idle 3 ms (the device suspends; the stock attach detection waits for that), reset, enumeration,
-a mass-storage probe of every LUN. FIFO sizes at reset are an assumption (the stock firmware never programs them and
-needs 128 words in FIFO 0). Test: tests/usbdev.c, a small mass-storage device built with arm-none-eabi-gcc.
+a mass-storage probe of every LUN. Test: tests/usbdev.c, a small mass-storage device built with arm-none-eabi-gcc.
+2026-12-21: shared FIFO operation, as the device's registers say (MUNIX M13a read SNPSID 4F54291A, GHWCFG1-4
+0x40 / 0x0820CC42 / 0x01340480 / 0x09E04061 and the FIFO size registers after reset): no dedicated transmit FIFOs,
+fixed sizes (GRXFSIZ 147, GNPTXFSIZ 128 at 147, DIEPTXF1 16 at 275; the TRM says reads return the power-on
+value without dynamic FIFO sizing), a non-periodic request queue of 2. The non-periodic FIFO keeps the endpoint of
+each word; an IN token needs its endpoint's data on top (INTknEPMis otherwise) except for a zero-length packet,
+which fetches nothing (assumption: a CSW queued on the bulk endpoint before EP0's status ZLP, as MUNIX does after
+CLEAR_FEATURE, would otherwise deadlock). Unit test: tests/usb_test.c.
 src/usb/usbip.c exports the device over USB/IP (protocol 1.1.1): the host addresses it and reads its descriptors,
 then relays the client's URBs one at a time through the same transfer engine; the socket is polled every emulated
 millisecond (a host event), and headless runs pace to wall time. Test: a Python USB/IP client in run_tests.py.
@@ -432,6 +451,19 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   time to a fit of MUNIX M6a R1's PIO CMD17 means (805 us + 198 clocks, High Speed 650 us + 198 clocks): emulated
   11189 / 899 / 732 us at 400 kHz / 24 MHz / 48 MHz against 11190 / 905 / 730 measured. Off by default (100 us,
   which the internal flash matches) so existing timings stay comparable; one card measured, other cards differ.
+  2026-12-22: the default since MUNIX T11 (read rate by command size on the same card), with the pause between
+  blocks refitted from 4.1 to 0.55 us: T11 measured / emulated KiB/s 4007 / 4001, 11173 / 10668, 17262 / 17459,
+  19722 / 19531 at 8 / 32 / 128 / 256 sectors per command, 19940 / 19971 spinning; the internal flash 8000 / 8000,
+  16000 / 16004, 18287 / 18581, 19350 / 19526, 19696 / 19692 unchanged. M6b's one DMA pass on the card measured
+  18929 against 19954 now (the 4.1 us had been fitted to it; T11 takes the best of three). PIO reads on the card
+  measured 8523 (M6b) against 10934: the card is slower when the host stops its clock with a full FIFO, which is not
+  modelled [open].
+  With it, HIFIYF05 / 18 (WAV, FLAC, ALAC, APE) and HIFIYF26 (FLAC) started playback 5 s late in check_official:
+  core B's handshake (0x66) and next read request (0x6b) go out back to back on mailbox channel 2; core A reads the
+  card inside its mailbox interrupt with SysTick held off, so a tick due during the 0.7 ms read is taken right after
+  the reply, the handshake is overwritten and the player waits out its 5 s timeout (a 100 us read made a pending tick
+  about 7x rarer; the test's fixed taps happened to miss it). check_official's playback runs now last 42 s instead of
+  36 s. MUNIX M8a: one 44 ms main-loop stall at the 192 kHz track's open (GAPS 1; reported to MUNIX).
 * 2026-11-30, JIT indirect exits: after a handler that moved the PC (BX, POP / LDM with PC through the handler,
   LDR PC, exception entry) once every exit check has passed, and after the inline POP / LDM with PC, the block
   looks the new PC up in the block table at run time (same mapping, fetch-wait and cycle-target checks as a
@@ -552,3 +584,15 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   peripheral) with DMAC flow control are now modelled; a non-requesting peripheral makes the channel wait.
   Note for scripts: on the file list, the first long press on a file reads its tags (core B starts briefly);
   playback starts with the next press.
+* 2026-12-21, timing recalibration against MUNIX T10 (section 3). Before / after / device, cycles per operation at
+  48 / 200 MHz: NOP-loop pass 12 / 17 -> 11 / 12 (device 11 / 12); taken B.N 3 / 3.5 -> 2 / 3 (2 / 4: the device
+  adds a cycle for back-to-back branches at one wait state); SVC in and out 14 / 24 -> 26 / 30 (26 / 29); two
+  tail-chained interrupts 34 / 51 -> 34 / 39 (30 / 37); core A to HIGHRAM0 load 2 / 2 -> 8 / 13 (8.4 / 12.5); core
+  B to SYSRAM0 load 2 / 3 -> 9 / 7 (9.4 / 7.3). Images the device ran, rebuilt bit for bit from MUNIX: M3 echo
+  39.2 -> 39.9 us (device 42.2), restart 171 -> 263 us (295); M4D busy loop 307 -> 312 (300), CPU frames
+  unchanged (bus-bound, equal to the device); M2 IPC round trip 686 -> 641 ticks (726); T13 FREE (200 MHz)
+  service 14.3 -> 18.0 M rounds/s (16.4), direct drawing 8.7 -> 12.6 (9.3). The old per-word fetch charge had
+  made 16-bit code at one wait state ~40 % slow and so hid part of what is still missing. Found on the way: an
+  SVC or fault never paid its entry; SysTick lost the part of a tick in progress on every read of its control
+  register (MUNIX T0 measured 47 MHz); exactness kept (the same instruction counts and frames with the JIT on
+  x86-64 and ARM64 as without). Tests: run_tests test_systick_reads_lose_no_ticks.

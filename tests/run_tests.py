@@ -482,9 +482,9 @@ SOC_PRE = """
   str r1, [r5]                 @ byte mode
   movs r1, #0x11
   str r1, [r5, #0x28]          @ SLPOUT
-  ldr r0, =1600000
+  ldr r0, =2000000
 1: subs r0, #1
-  bne 1b                       @ ~130 ms
+  bne 1b                       @ ~125 ms (3 cycles a pass at 48 MHz)
   movs r1, #0x29
   str r1, [r5, #0x28]          @ DISPON
   movs r1, #0x36
@@ -1317,6 +1317,55 @@ class Inputs(unittest.TestCase):
         self.assertGreaterEqual(len(ramp), 8, codes)
         self.assertEqual(ramp, sorted(ramp), codes)
         self.assertIn("input: battery 3000 -> 4000 mV over 0.100 s", log)
+
+    def test_systick_reads_lose_no_ticks(self):
+        # SysTick on the core clock across 20000 passes that read SYST_CSR (each read brings the counter up to date)
+        # and across 20000 identical passes that read SYST_RVR instead: both count the same ticks. A read used to
+        # drop the part of a tick in progress (MUNIX T0 measured 47 MHz once a pass took 51 cycles).
+        body = """
+  ldr r5, =0x400B0000          @ UART1
+  ldr r3, =0xE000E010          @ SYST_CSR
+  ldr r1, =0x00FFFFFF
+  str r1, [r3, #4]
+  movs r1, #0
+  str r1, [r3, #8]
+  movs r1, #5
+  str r1, [r3]                 @ enabled, core clock
+  movs r6, #0                  @ 0: CSR reads, 4: RVR reads
+3:
+  ldr r4, [r3, #8]
+  ldr r0, =20000
+1:
+  ldr r2, [r3, r6]
+PAD  subs r0, #1
+  bne 1b
+  ldr r1, [r3, #8]
+  subs r1, r4, r1
+  movs r2, #8
+4:
+  lsr r7, r1, #28
+  cmp r7, #10
+  ite lt
+  addlt r7, r7, #'0'
+  addge r7, r7, #('A' - 10)
+  str r7, [r5]
+  lsl r1, r1, #4
+  subs r2, #1
+  bne 4b
+  movs r7, #10
+  str r7, [r5]
+  adds r6, #4
+  cmp r6, #8
+  bne 3b
+2:
+  b 2b
+"""
+        for pad in ("", "  nop\n"):              # passes of two lengths: at least one is not a whole number of ps
+            rc, log = run_script(body.replace("PAD", pad), "0.1s quit\n")
+            n = [int(x, 16) for x in re.findall(r"uart1> ([0-9A-F]{8})$", log, re.M)]
+            self.assertEqual(len(n), 2, log)
+            self.assertGreater(n[1], 40000)
+            self.assertLessEqual(abs(n[0] - n[1]), 1, (pad, n))
 
     def test_ram_init(self):
         # a word of SYSRAM0 the program never writes: 0 by default, noise with --ram-init random, the same per seed

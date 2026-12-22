@@ -7,6 +7,35 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Timing recalibrated against MUNIX T10, the per-access cost table measured on a device at 48 and 200 MHz. Every
+  emulated time changes slightly; the official firmware's checks and MUNIX's all pass as before.
+  * Fetch: sequential instruction fetch is hidden by the prefetch, so 16-bit code runs one instruction per cycle at
+    one SRAM wait state too (a NOP loop took 17 cycles per pass at 200 MHz against the device's 12; now 12); a
+    32-bit instruction lasts at least one word fetch (2 cycles at one wait state). A taken branch costs 2 cycles
+    plus the target's refill (its word's wait state, a second word for a 32-bit target across a word boundary):
+    3 + the wait before.
+  * Exceptions: an SVC or a fault paid no entry cost (13 cycles for SVC in and out, against the device's 26); entry
+    12 cycles, return 11 and tail-chaining 7, each with the refills' wait states. The pops on return no longer add
+    wait states of their own.
+  * Between the two cores' clock domains: core A's loads and stores to HIGHRAM and core B's to the system RAMs and
+    peripherals cost what the device measured (8-15 cycles instead of 2, depending on both clocks).
+* microSD read timing now defaults to the card MUNIX measured (M6a, T11): 650 us + 198 clocks before a command's
+  first block in High Speed mode (805 us in default speed) instead of 100 us, and 0.55 us between blocks instead of
+  4.1 us. MUNIX T11's read rates at 48 MHz, measured / emulated in KiB/s: 8 sectors per command 4007 / 4001, 32
+  sectors 11173 / 10668, 128 sectors 17262 / 17459, 256 sectors 19722 / 19531 (before: 8000, 16000, 17605, 18286).
+  `--sd-read-latency US` still replaces the first-block time; `m6a` now names the default.
+  Some official builds now start a track 5 s late now and then, as they would on such a card (a race between the
+  two cores' mailbox messages; see the docs' findings): check_official's playback runs last 42 s instead of 36 s.
+* SysTick no longer loses the part of a tick in progress when its control register is read: a loop polling it
+  could lose a tick per pass (MUNIX T0 measured the core clock as 47 MHz instead of 48).
+* USB: the OTG controller now runs as the AP30's does, read on a device with MUNIX M13a: shared transmit FIFO
+  (GHWCFG4 reports no dedicated FIFOs), fixed FIFO sizes (receive 147 words, non-periodic transmit 128, periodic 16;
+  writes to the size registers are ignored) and the device's identification and configuration registers. EP0 and
+  bulk IN endpoints share the one non-periodic FIFO: an IN token finds another endpoint's data on top
+  (DIEPINT.INTknEPMis), complete packets take the request queue's two places (GNPTXSTS), GINTSTS.NPTxFEmp /
+  PTxFEmp follow GAHBCFG's empty levels, and DIEPINT.TxFEmp no longer exists. New hardware warnings: a packet
+  written with the request queue full, a non-periodic endpoint with a TxFIFO number. `tests/usb_test.c` checks it
+  all; the official firmware, Aerogel and MUNIX M13a's USB storage work as before.
 * VOP: a CON write right after a store lets the entry on the bus and the one queued behind it finish (RAMWR and one
   data byte, as measured with MUNIX T10); only entries further back are dropped, with the hardware warning. The
   byte behind used to be dropped too.

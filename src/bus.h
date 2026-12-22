@@ -33,6 +33,8 @@ typedef struct region {
     device_t *dev;                               /* REG_DEV */
     uint32_t bb_target;                          /* REG_BITBAND: base of the aliased 1 MiB */
     bool exec;                                   /* instruction fetch allowed (XN otherwise) */
+    uint8_t xload, xstore;                       /* extra cycles per load / store for this map's core: across the
+                                                  * bridge between the two cores' clock domains (soc_cross_costs) */
 } region_t;
 
 #define BUS_PAGES   65536u                       /* 64 KiB pages over 4 GiB */

@@ -203,7 +203,7 @@ static __attribute__((noinline)) unsigned pop16(core_t *c, uint32_t hw)
             c->r[i] = v[i];
     if (list & 0x8000) {
         cpu_bx_write_pc(c, v[15]);
-        return 4 + cnt;
+        return 3 + cnt;
     }
     return 1 + cnt;
 }
@@ -270,7 +270,7 @@ static unsigned op16_03(core_t *c, uint32_t hw, uint32_t h2)
         if (c->fetch_size && o < c->fetch_size - 1) { uint16_t h; memcpy(&h, c->fetch_ptr + o, 2); nx = h; }
         unsigned cond = (nx >> 8) & 15;
         if ((nx & 0xF0FF) == 0xD0FD && (cond == 1 || cond == 8)) {
-            uint64_t pass = 4 + c->fetch_wait;   /* taken Bcc (3) + SUBS (1) + one word fetch */
+            uint64_t pass = 3 + c->fetch_wait;   /* SUBS (1) + taken Bcc (2) + its refill (a 16-bit target) */
             uint64_t now = c->cycles + 1 + c->stall;
             uint64_t budget = c->run_target > now ? (c->run_target - now) / pass : 0;
             uint64_t k = r - 1 < budget ? r - 1 : budget;
@@ -367,9 +367,9 @@ static unsigned op16_08(core_t *c, uint32_t hw, uint32_t h2)
         unsigned op = BITS(hw, 9, 8);
         unsigned d = rd | (BIT(hw, 7) << 3), m = BITS(hw, 6, 3);
         switch (op) {
-        case 0: r = RD(c, d) + RD(c, m); if (d == 15) cpu_branch(c, r); else c->r[d] = r; return d == 15 ? 3 : 1;
+        case 0: r = RD(c, d) + RD(c, m); if (d == 15) cpu_branch(c, r); else c->r[d] = r; return d == 15 ? 2 : 1;
         case 1: r = add_c(RD(c, d), ~RD(c, m), 1, &cy, &ov); set_nzcv(c, r, cy, ov); return 1;
-        case 2: r = RD(c, m); if (d == 15) cpu_branch(c, r); else c->r[d] = r; return d == 15 ? 3 : 1;
+        case 2: r = RD(c, m); if (d == 15) cpu_branch(c, r); else c->r[d] = r; return d == 15 ? 2 : 1;
         default:
             if (BIT(hw, 7)) {                /* BLX reg */
                 uint32_t t = RD(c, m);
@@ -378,7 +378,7 @@ static unsigned op16_08(core_t *c, uint32_t hw, uint32_t h2)
             } else {
                 cpu_bx_write_pc(c, RD(c, m));
             }
-            return 3;
+            return 2;
         }
     }
 }
@@ -548,7 +548,7 @@ static unsigned op16_16(core_t *c, uint32_t hw, uint32_t h2)
         if (in_it(c)) return undef(c);
         uint32_t off = (BIT(hw, 9) << 6) | (BITS(hw, 7, 3) << 1);
         bool nz = BIT(hw, 11);
-        if ((c->r[rd] != 0) == nz) { cpu_branch(c, c->insn_pc + 4 + off); return 3; }
+        if ((c->r[rd] != 0) == nz) { cpu_branch(c, c->insn_pc + 4 + off); return 2; }
         return 1;
     }
     if ((op & 0x7E) == 0x10) { c->r[rd] = sext(c->r[rn] & 0xFFFF, 16); return 1; }       /* SXTH */
@@ -657,7 +657,7 @@ static unsigned op16_1A(core_t *c, uint32_t hw, uint32_t h2)
     if (cond == 14) return undef(c);
     if (cond == 15) { cpu_svc(c); return 0; }
     if (in_it(c)) return undef(c);
-    if (cond_pass(c, cond)) { cpu_branch(c, c->insn_pc + 4 + sext((hw & 0xFF) << 1, 9)); return 3; }
+    if (cond_pass(c, cond)) { cpu_branch(c, c->insn_pc + 4 + sext((hw & 0xFF) << 1, 9)); return 2; }
     return 1;
     }
 }
@@ -673,7 +673,7 @@ static unsigned op16_1C(core_t *c, uint32_t hw, uint32_t h2)
     /* B */
     if (in_it(c) && !last_in_it(c)) return undef(c);
     cpu_branch(c, c->insn_pc + 4 + sext((hw & 0x7FF) << 1, 12));
-    return 3;
+    return 2;
 }
 
 static unsigned op16_undef(core_t *c, uint32_t hw, uint32_t h2)
@@ -747,7 +747,7 @@ static __attribute__((noinline)) unsigned ldst_multiple(core_t *c, uint32_t h1, 
                 c->r[i] = v[i];
         if (list & 0x8000) {
             cpu_bx_write_pc(c, v[15]);
-            return 4 + cnt;
+            return 3 + cnt;
         }
     } else {
         if (list & 0x8000) return undef(c);
@@ -827,7 +827,7 @@ static __attribute__((noinline)) unsigned ldst_dual_excl(core_t *c, uint32_t h1,
                 if (!mem_read(c, base + (c->r[m] << 1), 2, &v)) return 0;
             }
             cpu_branch(c, c->insn_pc + 4 + 2 * v);
-            return 4;
+            return 3;
         }
         if (op3 == 4 || op3 == 5) {              /* LDREXB / LDREXH */
             if (!mem_read(c, c->r[n], op3 == 4 ? 1 : 2, &v)) return 0;
@@ -861,7 +861,7 @@ static __attribute__((noinline)) unsigned dp_shifted(core_t *c, uint32_t h1, uin
         if (arith) set_nzcv(c, res, cy, ov);
         else set_nzc(c, res, cy);
     }
-    return d == 15 && !test ? 3 : 1;
+    return d == 15 && !test ? 2 : 1;
 }
 
 static __attribute__((noinline)) unsigned dp_modimm(core_t *c, uint32_t h1, uint32_t h2)
@@ -962,7 +962,7 @@ static __attribute__((noinline)) unsigned branch_misc(core_t *c, uint32_t h1, ui
             if (in_it(c)) return undef(c);
             uint32_t off = (BIT(h1, 10) << 20) | (BIT(h2, 11) << 19) | (BIT(h2, 13) << 18) |
                            (BITS(h1, 5, 0) << 12) | ((h2 & 0x7FF) << 1);
-            if (cond_pass(c, BITS(h1, 9, 6))) { cpu_branch(c, c->insn_pc + 4 + sext(off, 21)); return 3; }
+            if (cond_pass(c, BITS(h1, 9, 6))) { cpu_branch(c, c->insn_pc + 4 + sext(off, 21)); return 2; }
             return 1;
         }
         if ((op & 0x7E) == 0x38) {               /* MSR */
@@ -1000,7 +1000,7 @@ static __attribute__((noinline)) unsigned branch_misc(core_t *c, uint32_t h1, ui
         if (op1 & 4)                             /* BL */
             c->r[14] = (c->insn_pc + 4) | 1u;
         cpu_branch(c, c->insn_pc + 4 + off);
-        return 3;
+        return 2;
     }
     return undef(c);
 }
@@ -1038,7 +1038,7 @@ static __attribute__((noinline)) unsigned ldst_single(core_t *c, uint32_t h1, ui
         if (s) v = sext(v, 8u * (unsigned)bytes);
         if (wb) c->r[n] = wbaddr;
         wr_load(c, t, v);
-        return t == 15 ? 5 : 2;
+        return t == 15 ? 4 : 2;
     }
     if (t == 15) return undef(c);
     if (!mem_write(c, addr, bytes, c->r[t])) return 0;
@@ -1181,7 +1181,7 @@ static unsigned f_subs_imm8(core_t *c, uint32_t hw, uint32_t h2)
 
 #define BCC16(name, test) \
 static unsigned name(core_t *c, uint32_t hw, uint32_t h2) \
-{ if (test) { cpu_branch(c, c->insn_pc + 4 + sext((hw & 0xFF) << 1, 9)); return 3; } return 1; }
+{ if (test) { cpu_branch(c, c->insn_pc + 4 + sext((hw & 0xFF) << 1, 9)); return 2; } return 1; }
 BCC16(f_beq, c->fz) BCC16(f_bne, !c->fz) BCC16(f_bcs, c->fc) BCC16(f_bcc, !c->fc)
 BCC16(f_bmi, c->fn) BCC16(f_bpl, !c->fn) BCC16(f_bvs, c->fv) BCC16(f_bvc, !c->fv)
 BCC16(f_bhi, c->fc && !c->fz) BCC16(f_bls, !(c->fc && !c->fz)) BCC16(f_bge, c->fn == c->fv)
@@ -1189,14 +1189,14 @@ BCC16(f_blt, c->fn != c->fv) BCC16(f_bgt, !c->fz && c->fn == c->fv) BCC16(f_ble,
 static exec_fn const bcc16[14] = { f_beq, f_bne, f_bcs, f_bcc, f_bmi, f_bpl, f_bvs, f_bvc, f_bhi, f_bls, f_bge,
                                    f_blt, f_bgt, f_ble };
 static unsigned f_b16(core_t *c, uint32_t hw, uint32_t h2)
-{ cpu_branch(c, c->insn_pc + 4 + sext((hw & 0x7FF) << 1, 12)); return 3; }
+{ cpu_branch(c, c->insn_pc + 4 + sext((hw & 0x7FF) << 1, 12)); return 2; }
 
 static unsigned f_add_sp(core_t *c, uint32_t hw, uint32_t h2) { c->r[13] += (hw & 0x7F) * 4u; return 1; }
 static unsigned f_sub_sp(core_t *c, uint32_t hw, uint32_t h2) { c->r[13] -= (hw & 0x7F) * 4u; return 1; }
 static unsigned f_cbz(core_t *c, uint32_t hw, uint32_t h2)
 {
     uint32_t off = (BIT(hw, 9) << 6) | (BITS(hw, 7, 3) << 1);
-    if ((c->r[hw & 7] != 0) == BIT(hw, 11)) { cpu_branch(c, c->insn_pc + 4 + off); return 3; }
+    if ((c->r[hw & 7] != 0) == BIT(hw, 11)) { cpu_branch(c, c->insn_pc + 4 + off); return 2; }
     return 1;
 }
 static unsigned f_sxth(core_t *c, uint32_t hw, uint32_t h2) { c->r[hw & 7] = sext(c->r[(hw >> 3) & 7] & 0xFFFF, 16); return 1; }
@@ -1283,7 +1283,7 @@ static unsigned f_bl(core_t *c, uint32_t h1, uint32_t h2)
     uint32_t off = sext((s << 24) | (i1 << 23) | (i2 << 22) | (BITS(h1, 9, 0) << 12) | ((h2 & 0x7FF) << 1), 25);
     if (BIT(h2, 14)) c->r[14] = (c->insn_pc + 4) | 1u;
     cpu_branch(c, c->insn_pc + 4 + off);
-    return 3;
+    return 2;
 }
 
 /* the specialised handler for an encoding, or the generic one; used only outside IT blocks */
@@ -1503,8 +1503,6 @@ __attribute__((noinline)) void dc_fill(core_t *c, struct dc_entry *e, uint32_t o
     e->fn = resolve_fast(e->h1, e->h2, e->wide);
     ram_t *r = c->fetch_ram;
     uint32_t ro = (uint32_t)(e - r->dc) * 2;
-    /* the core fetches 32-bit words: one wait per word touched (region bases are word aligned) */
-    e->fstall = (ro & 2) ? e->wide : 1;
     e->kind = (uint8_t)dc_kind(e->fn, e->h1);
     e->hits = 0;
     /* ram_written looks at the pages of off - 2 and off + len - 1: mark the pages of ro and ro + 2 */
@@ -1555,7 +1553,6 @@ static inline __attribute__((always_inline)) unsigned exec_body(core_t *c)
             dc_fill(c, e, o);
         fn = e->fn; h1 = e->h1; h2 = e->h2; wide = e->wide;
         /* the core fetches 32-bit words: one wait per word touched */
-        c->stall += e->fstall ? c->fetch_wait : 0;
     } else {
         int32_t f1 = mem_fetch16(c, pc);
         if (f1 < 0)
@@ -1572,11 +1569,16 @@ static inline __attribute__((always_inline)) unsigned exec_body(core_t *c)
     }
     c->r[15] = pc + (wide ? 4 : 2);
 
-    if (__builtin_expect(c->itstate & 0xF, 0))
+    unsigned cyc;
+    if (__builtin_expect(c->itstate & 0xF, 0)) {
         /* generic handlers only: the specialised ones assume no IT block; counts the instruction itself */
-        return exec_in_it(c, resolve(h1, h2, wide), h1, h2);
-    unsigned cyc = fn(c, h1, h2);
-    c->insn_count++;
+        cyc = exec_in_it(c, resolve(h1, h2, wide), h1, h2);
+    } else {
+        cyc = fn(c, h1, h2);
+        c->insn_count++;
+    }
+    if (cyc && wide && cyc + c->stall < 1u + c->fetch_wait)   /* cpu_fetch_min over the handler's cycles + stall */
+        cyc = 1u + c->fetch_wait - c->stall;
     return cyc;
 }
 
@@ -1603,7 +1605,7 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
             dc_fill(c, e, (uint32_t)(e - base) * 2);
         uint32_t next = pc + (e->wide ? 4 : 2);
         if (e->kind == DC_SIMPLE) {
-            const unsigned step = e->wide ? 2 : 1, cost = 1 + (e->fstall ? fw : 0);
+            const unsigned step = e->wide ? 2 : 1, cost = e->wide ? 1 + fw : 1;   /* cpu_fetch_min(1, ...) */
             e->fn(c, e->h1, e->h2);              /* fields read before the call are not reloaded after it */
             now += cost;
             count++;
@@ -1616,7 +1618,8 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
         if (e->kind == DC_BRANCH) {
             c->insn_pc = pc;
             c->r[15] = next;
-            now += e->fn(c, e->h1, e->h2) + (e->fstall ? fw : 0);
+            c->stall = 0;
+            now += cpu_fetch_min(e->fn(c, e->h1, e->h2), e->wide, fw) + c->stall;   /* + a taken branch's refill */
             count++;
             pc = c->r[15];
             if (pc == next) {
@@ -1637,9 +1640,9 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
         count = 0;
         c->insn_pc = pc;
         c->r[15] = next;
-        c->stall = e->fstall ? fw : 0;
+        c->stall = 0;
         unsigned n = e->fn(c, e->h1, e->h2);
-        now = c->cycles + (n ? n : 1) + c->stall;
+        now = c->cycles + cpu_fetch_min((n ? n : 1) + c->stall, e->wide, fw);
         c->cycles = now;
         if (__builtin_expect((n == 0) | !c->tbit | (now >= target) | c->arb | (c->state != CORE_RUN) |
                              (c->fetch_size != fsz), 0))
@@ -1661,9 +1664,9 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
             next = pc + (e->wide ? 4 : 2);
             c->insn_pc = pc;
             c->r[15] = next;
-            c->stall = e->fstall ? fw : 0;
+            c->stall = 0;
             n = exec_in_it(c, resolve(e->h1, e->h2, e->wide), e->h1, e->h2);   /* counts the instruction */
-            now = c->cycles + (n ? n : 1) + c->stall;
+            now = c->cycles + cpu_fetch_min((n ? n : 1) + c->stall, e->wide, fw);
             c->cycles = now;
             if (__builtin_expect((n == 0) | !c->tbit | (now >= target) | c->arb | (c->state != CORE_RUN) |
                                  (c->fetch_size != fsz), 0))

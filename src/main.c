@@ -58,8 +58,9 @@ static const char USAGE[] =
         "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (up to 32; debugging)\n"
         "  --watch A[,A..]     log every store that changes one of these words, or write to this register (up to 16; slow)\n"
         "  --sd-dir DIR        microSD card built from a host directory (FAT32, long names; implies --microsd)\n"
-        "  --sd-read-latency L microSD read access time before a command's first block: m6a (fitted to the card MUNIX M6a\n"
-        "                      measured: ~0.9 / 0.73 ms per single-block read at 24 / 48 MHz) or microseconds (default 100)\n"
+        "  --sd-read-latency US  microSD read access time before a command's first block, in microseconds (default:\n"
+        "                      fitted to a card MUNIX M6a and T11 measured, ~0.9 / 0.73 ms per single-block read at 24 /\n"
+        "                      48 MHz; 'm6a' names the default)\n"
         "  --sd-fs FS          file system of the built card (--sd-dir, --microsd): fat32 (default) or exfat[:CLUSTER]\n"
         "                      (cluster size such as 32K or 128K; default by card size; files contiguous, NoFatChain)\n"
         "  --export-sd FILE / --export-emmc FILE   at exit, write the card / internal flash as seen by the\n"
@@ -191,7 +192,7 @@ int main(int argc, char **argv)
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
     double speed = 0;
-    bool sd_exfat = false, sd_access_m6a = false;
+    bool sd_exfat = false;
     unsigned sd_access_us = 0;
     unsigned sd_cluster = 0;
     const char *usb_end = "charger", *trace_devs = 0, *usbip_addr = 0;
@@ -238,7 +239,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--sd-dir") && v) { sd_dir = v; microsd = true; i++; }
         else if (!strcmp(a, "--sd-read-latency") && v) {
             char *end;
-            if (!strcmp(v, "m6a")) sd_access_m6a = true;
+            if (!strcmp(v, "m6a")) sd_access_us = 0;     /* the default since T11; kept for old command lines */
             else if ((sd_access_us = (unsigned)strtoul(v, &end, 10)) == 0 || *end || sd_access_us > 1000000)
                 return fail("--sd-read-latency: m6a or microseconds (1 to 1000000), not \"%s\"", v);
             i++;
@@ -475,21 +476,27 @@ bad:
         }
         sdcard_init(&cards[k], k ? "internal" : "microsd", disks[k]);
         if (k) sdcard_set_ap30_internal(&cards[k]);
-        /* pause between the blocks of a multi-block read: fitted to MUNIX M6b R1's DMA rates (2 MiB as 16 x 256
-         * sectors, 4-bit 48 MHz HS: internal 19.8 MB/s, the one measured microSD 18.9 MB/s) [measured fit] */
-        cards[k].block_gap_ps = k ? 3000 * 1000ull : 4100 * 1000ull;   /* ps */
-        /* read access time of a command's first block: 100 us [?]; the internal flash measures so (MUNIX M6a R1:
-         * CMD17 185 / 160 us at 24 / 48 MHz, emulated 183 / 175). --sd-read-latency sets the microSD's. */
-        cards[k].access_ps[0] = cards[k].access_ps[1] = 100 * PS_PER_US;
-        if (!k && sd_access_m6a) {
-            /* fitted to the microSD MUNIX M6a R1 measured (CMD17 11190 / 905 / 730 us at 400 kHz, 24 MHz and 48 MHz
-             * High Speed, PIO): 805 us + 198 card clocks in default speed mode, 650 us + 198 clocks in High Speed;
-             * M6A emulated with it: 11189 / 899 / 732 us. The internal flash keeps 100 us (measured as above). */
+        /* Read timing. The internal flash: 100 us before a command's first block (MUNIX M6a R1: CMD17 185 / 160 us at
+         * 24 / 48 MHz, emulated 183 / 175) and 3 us between blocks (M6b R1's DMA rate, 19.8 MB/s for 16 x 256
+         * sectors; T11 at 256 sectors spinning: 19696 KiB/s measured, 19692 emulated). The microSD (the 512 GB card
+         * M6a, M6b and T11 measured): 805 / 650 us + 198 card clocks before the first block in default / High Speed
+         * mode (M6a's CMD17 11190 / 905 / 730 us at 400 kHz / 24 / 48 MHz, emulated 11189 / 899 / 732) and 0.55 us
+         * between blocks, fitted to T11 (DMA, 48 MHz, KiB/s measured / emulated: 8 sectors per command 4007 / 4001,
+         * 32: 11173 / 10668, 128: 17262 / 17459, 256: 19722 / 19531, 256 spinning 19940 / 19971). M6b's single pass
+         * measured 18929 against 19954 [card variance between runs: inferred]. --sd-read-latency US replaces the
+         * microSD's first-block time. [measured fit] */
+        if (k) {
+            cards[k].access_ps[0] = cards[k].access_ps[1] = 100 * PS_PER_US;
+            cards[k].block_gap_ps = 3000 * 1000ull;
+        } else if (sd_access_us) {
+            cards[k].access_ps[0] = cards[k].access_ps[1] = (uint64_t)sd_access_us * PS_PER_US;
+            cards[k].block_gap_ps = 550 * 1000ull;
+        } else {
             cards[k].access_ps[0] = 805 * PS_PER_US;
             cards[k].access_ps[1] = 650 * PS_PER_US;
             cards[k].access_clk = 198;
-        } else if (!k && sd_access_us)
-            cards[k].access_ps[0] = cards[k].access_ps[1] = (uint64_t)sd_access_us * PS_PER_US;
+            cards[k].block_gap_ps = 550 * 1000ull;
+        }
         s->card[k] = &cards[k];
     }
     s->card_present[1] = true;

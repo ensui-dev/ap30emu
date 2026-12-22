@@ -4,15 +4,22 @@
  * USB OTG 2.0 controller (0x60080000, IRQ 5), device mode in slave mode (the CPU moves every word through the
  * FIFOs; no DMA). Sources: RKNanoD TRM V1.0 ch14 (features: EP0 + 3 device endpoints, one periodic IN endpoint,
  * 308 x 35-bit data FIFO, AHB slave only) and, for the register layout and behaviour, the public register chapter
- * of the same controller family in Rockchip's RK312X TRM (ch26 USB OTG 2.0: dedicated transmit FIFO per IN endpoint,
- * one shared receive FIFO with a status word per packet).
+ * of the same controller family in Rockchip's RK312X TRM (ch26 USB OTG 2.0). The configuration registers as read on
+ * an AP30 after reset [measured: MUNIX M13a]: SNPSID 4F54291A, GHWCFG1-4 0x40 / 0x0820CC42 / 0x01340480 / 0x09E04061:
+ * shared transmit FIFO (GHWCFG4.DedFifoMode 0), fixed FIFO sizes (GHWCFG2.DynFifoSizing 0: "reads return the
+ * power-on value"), a non-periodic request queue of 2 (GHWCFG2.NPTxQDepth 0), one periodic IN endpoint.
  *
  * What is modelled:
  *  - global, device and endpoint registers; interrupts on IRQ 5 (GAHBCFG.GlblIntrMsk, GINTSTS & GINTMSK);
  *  - the receive FIFO: per OUT / SETUP packet a status entry (GRXSTSR / GRXSTSP) followed by its data words, a
  *    "transfer completed" / "SETUP done" entry that raises DOEPINT.XferCompl / SetUp when the firmware pops it;
- *  - one transmit FIFO per IN endpoint (sizes from GNPTXFSIZ / DIEPTXFn); an IN token takes min(MPS, bytes left)
- *    from it, or NAKs while a whole packet is not there yet (DIEPINT.INTknTXFEmp);
+ *  - shared FIFO operation: every non-periodic IN endpoint (EP0 and bulk) writes the one non-periodic transmit
+ *    FIFO (128 words); each word remembers the endpoint window it was written through, and an IN token takes
+ *    min(MPS, bytes left) from the top of it when the top belongs to that endpoint (DIEPINT.INTknEPMis otherwise)
+ *    and a whole packet is there (DIEPINT.INTknTXFEmp otherwise). Complete packets take the request queue's two
+ *    places (GNPTXSTS.NPTxQSpcAvail). GINTSTS.NPTxFEmp is the level "half / completely empty (GAHBCFG.NPTxFEmpLvl)
+ *    and a request queue place free"; periodic IN endpoints use periodic FIFO 1 (16 words, GINTSTS.PTxFEmp);
+ *    DIEPINT.TxFEmp and DTXFSTS do not exist in this mode;
  *  - NAK / STALL / endpoint enable / disable, SETUP sets NAK on both directions of EP0 and clears STALL;
  *  - bus reset (USBRst) and enumeration (EnumDone) at the speed DCFG.DevSpd asks for (DSTS.EnumSpd), the DSTS frame
  *    number from time;
@@ -29,12 +36,20 @@
 #include "../board/board.h"
 
 #define NEP 4                                    /* EP0 + 3 [TRM ch14.1.1] */
-#define DFIFO_WORDS 308                          /* [TRM ch14.1.1] */
+#define DFIFO_WORDS 308                          /* [TRM ch14.1.1]; GHWCFG3 0x134 on the device */
+/* fixed FIFO layout (power-on values, read on the device): receive 147 words, non-periodic transmit 128 words at
+ * 147, periodic FIFO 1 16 words at 275; DIEPTXF2 / 3 read 0x03000000 (not configured) */
+#define GRXFSIZ_V   0x00000093u
+#define GNPTXFSIZ_V 0x00800093u
+#define NTXF 2
+#define NPTXQ_DEPTH 2                            /* GHWCFG2.NPTxQDepth 0 = 2 entries [RK312X TRM ch26 GHWCFG2] */
+static const uint32_t dieptxf_v[NEP] = { 0, 0x00100113u, 0x03000000u, 0x03000000u };
 #define USB_IRQ 5
 
 /* GINTSTS bits */
 #define GI_OTGINT    (1u << 2)
 #define GI_RXFLVL    (1u << 4)
+#define GI_NPTXFEMP  (1u << 5)
 #define GI_GINNAKEFF (1u << 6)
 #define GI_GOUTNAKEFF (1u << 7)
 #define GI_ERLYSUSP  (1u << 10)
@@ -44,9 +59,11 @@
 #define GI_IEPINT    (1u << 18)
 #define GI_OEPINT    (1u << 19)
 #define GI_DISCONN   (1u << 29)
+#define GI_PTXFEMP   (1u << 26)
 #define GI_SESSREQ   (1u << 30)
 #define GI_WKUP      (1u << 31)
-#define GI_LATCHED   (0xFFFFFFFFu & ~(GI_OTGINT | GI_RXFLVL | GI_GINNAKEFF | GI_GOUTNAKEFF | GI_IEPINT | GI_OEPINT | 1u))
+#define GI_LATCHED   (0xFFFFFFFFu & ~(GI_OTGINT | GI_RXFLVL | GI_NPTXFEMP | GI_GINNAKEFF | GI_GOUTNAKEFF | GI_IEPINT | \
+                                    GI_OEPINT | GI_PTXFEMP | 1u))
 
 /* DxEPCTL bits */
 #define EP_ENA    (1u << 31)
@@ -65,8 +82,8 @@
 #define EI_EPDISBLD  (1u << 1)
 #define EI_SETUP     (1u << 3)                   /* OUT */
 #define EI_INTKNTXFEMP (1u << 4)                 /* IN */
+#define EI_INTKNEPMIS (1u << 5)                  /* IN, shared FIFO: the top of the FIFO is another endpoint's */
 #define EI_B2BSETUP  (1u << 6)                   /* OUT */
-#define EI_TXFEMP    (1u << 7)                   /* IN, read-only level */
 
 /* receive status: PktSts */
 enum { PS_GOUTNAK = 1, PS_OUT_DATA = 2, PS_OUT_DONE = 3, PS_SETUP_DONE = 4, PS_SETUP_DATA = 6 };
@@ -78,9 +95,10 @@ typedef struct usbotg {
     void (*kick)(void *arg, uint64_t when);
     void *kick_arg;
 
-    uint32_t gotgctl, gotgint, gahbcfg, gusbcfg, gintsts, gintmsk, grxfsiz, gnptxfsiz, dieptxf[NEP], gpvndctl, guid;
+    uint32_t gotgctl, gotgint, gahbcfg, gusbcfg, gintsts, gintmsk, gpvndctl, guid;
     uint32_t gi2cctl, gpwrdn, pcgcctl;
     uint32_t dcfg, dctl, diepmsk, doepmsk, daintmsk, diepempmsk, dthrctl, dvbusdis, dvbuspulse;
+    bool noted_fifo_size, noted_dtxfsts;
     uint32_t host_regs[0x100];                   /* 0x400..0x7FC: kept, not modelled */
     usb_ep_t in[NEP], out[NEP];
     bool out_done[NEP];                          /* an OUT transfer completed; NAK until the firmware re-arms */
@@ -90,9 +108,10 @@ typedef struct usbotg {
     unsigned rx_head, rx_n;                      /* words held */
     unsigned rx_entries;                         /* status entries not yet popped */
     unsigned rx_left;                            /* data words of the popped entry not yet read */
-    uint32_t tx[NEP][DFIFO_WORDS];              /* transmit FIFOs by number (0 = non-periodic; IN endpoints pick
-                                                  * theirs with DIEPCTL.TxFNum, EP0 always 0) */
-    unsigned tx_head[NEP], tx_n[NEP];
+    uint32_t tx[NTXF][DFIFO_WORDS];             /* transmit FIFOs: 0 non-periodic, 1 periodic */
+    uint8_t tx_ep[DFIFO_WORDS];                  /* FIFO 0: the endpoint each word was written for */
+    unsigned tx_head[NTXF], tx_n[NTXF];
+    unsigned np_words[NEP];                      /* FIFO 0 words held per endpoint */
 
     bool irq_level;
     bool touched;                                /* the firmware has accessed the controller since reset */
@@ -125,45 +144,59 @@ static uint32_t tsiz_set(unsigned ep, bool in, uint32_t t, unsigned xfer, unsign
     return (t & ~(0x7Fu | pmask)) | (xfer & 0x7F) | ((pkts << 19) & pmask);
 }
 
-static unsigned rx_depth(const usbotg_t *u)
-{
-    unsigned d = u->grxfsiz & 0xFFFF;
-    return d && d <= DFIFO_WORDS ? d : DFIFO_WORDS;
-}
+static unsigned rx_depth(const usbotg_t *u) { (void)u; return GRXFSIZ_V & 0xFFFF; }
 
-/* the transmit FIFO an IN endpoint uses: DIEPCTL.TxFNum (EP0: FIFO 0, the non-periodic one) */
+/* shared FIFO operation: the transmit FIFO an IN endpoint uses. Non-periodic endpoints (EP0, bulk, and interrupt
+ * endpoints with TxFNum 0) use the non-periodic FIFO, periodic ones (isochronous, interrupt) the periodic FIFO
+ * DIEPCTL.TxFNum names; there is one [RK312X TRM ch26 DIEPCTLn.TxFNum; GHWCFG4.NumDevPerioEps 1] */
 static unsigned ep_fifo(const usbotg_t *u, unsigned ep)
 {
-    unsigned f = ep ? (u->in[ep].ctl >> 22) & 0xF : 0;
-    return f < NEP ? f : 0;
+    if (!ep) return 0;
+    unsigned type = (u->in[ep].ctl >> 18) & 3, f = (u->in[ep].ctl >> 22) & 0xF;
+    return (type == 1 || type == 3) && f == 1 ? 1 : 0;
 }
 
-static unsigned fifo_depth(const usbotg_t *u, unsigned f)
-{
-    uint32_t r = f == 0 ? u->gnptxfsiz : u->dieptxf[f];
-    unsigned d = r >> 16;
-    return d && d <= DFIFO_WORDS ? d : 16;
-}
+static unsigned fifo_depth(unsigned f) { return (f ? dieptxf_v[1] : GNPTXFSIZ_V) >> 16; }
 
 static unsigned fifo_free(const usbotg_t *u, unsigned f)
 {
-    unsigned d = fifo_depth(u, f);
+    unsigned d = fifo_depth(f);
     return d > u->tx_n[f] ? d - u->tx_n[f] : 0;
 }
 
-static bool tx_empty_level(const usbotg_t *u, unsigned ep)
+/* complete packets of the endpoint in the non-periodic FIFO, by its transfer size and MPS */
+static unsigned np_packets_of(const usbotg_t *u, unsigned ep)
 {
-    unsigned f = ep_fifo(u, ep), depth = fifo_depth(u, f), free = fifo_free(u, f);
-    return (u->gahbcfg & (1u << 7)) ? free == depth : free * 2 >= depth;
+    unsigned w = u->np_words[ep], n = 0, mps = ep_mps(u, ep, true);
+    unsigned rem = ep ? u->in[ep].tsiz & 0x7FFFF : u->in[ep].tsiz & 0x7F;
+    while (rem && mps) {
+        unsigned p = rem < mps ? rem : mps, pw = (p + 3) / 4;
+        if (w < pw) break;
+        w -= pw; rem -= p; n++;
+    }
+    return n;
+}
+
+static unsigned np_queue_free(const usbotg_t *u)
+{
+    unsigned n = 0;
+    for (unsigned ep = 0; ep < NEP; ep++) n += np_packets_of(u, ep);
+    return n < NPTXQ_DEPTH ? NPTXQ_DEPTH - n : 0;
+}
+
+/* GINTSTS.NPTxFEmp / PTxFEmp: half or completely empty (GAHBCFG bit 7 / 8) [RK312X TRM ch26 GINTSTS, GAHBCFG] */
+static bool tx_empty_level(const usbotg_t *u, unsigned f)
+{
+    unsigned depth = fifo_depth(f), free = fifo_free(u, f);
+    bool full_lvl = (u->gahbcfg >> (f ? 8 : 7)) & 1;
+    return (full_lvl ? free == depth : free * 2 >= depth) && (f || np_queue_free(u));
 }
 
 static uint32_t daint(const usbotg_t *u)
 {
     uint32_t r = 0;
     for (unsigned ep = 0; ep < NEP; ep++) {
-        uint32_t ie = u->in[ep].intr | (tx_empty_level(u, ep) ? EI_TXFEMP : 0);
-        uint32_t im = u->diepmsk | ((u->diepempmsk >> ep) & 1 ? EI_TXFEMP : 0);
-        if (ie & im) r |= 1u << ep;
+        if (u->in[ep].intr & u->diepmsk) r |= 1u << ep;
         if (u->out[ep].intr & u->doepmsk) r |= 1u << (16 + ep);
     }
     return r;
@@ -174,6 +207,8 @@ static uint32_t gintsts(const usbotg_t *u)
     uint32_t r = u->gintsts & GI_LATCHED;
     if (u->gotgint) r |= GI_OTGINT;
     if (u->rx_entries) r |= GI_RXFLVL;
+    if (tx_empty_level(u, 0)) r |= GI_NPTXFEMP;
+    if (tx_empty_level(u, 1)) r |= GI_PTXFEMP;
     if (u->ginnak) r |= GI_GINNAKEFF;
     if (u->goutnak) r |= GI_GOUTNAKEFF;
     uint32_t d = daint(u) & u->daintmsk;
@@ -256,8 +291,9 @@ static uint32_t rx_pop_status(usbotg_t *u, core_t *c)
 /* ---- transmit FIFOs -------------------------------------------------------------------------------------------- */
 static void tx_flush(usbotg_t *u, unsigned f)  /* f = FIFO number, 0x10 = all */
 {
-    for (unsigned k = 0; k < NEP; k++)
+    for (unsigned k = 0; k < NTXF; k++)
         if (f == 0x10 || f == k) u->tx_n[k] = u->tx_head[k] = 0;
+    if (f == 0x10 || f == 0) memset(u->np_words, 0, sizeof u->np_words);
 }
 
 static void tx_write(usbotg_t *u, core_t *c, unsigned ep, uint32_t v)
@@ -270,11 +306,25 @@ static void tx_write(usbotg_t *u, core_t *c, unsigned ep, uint32_t v)
     unsigned f = ep_fifo(u, ep);
     if (!fifo_free(u, f)) {
         emu_hwwarn(u->soc->emu, "usb-tx-overrun", "usb: transmit FIFO %u (IN endpoint %u) full at %u words: the word "
-                   "is lost (pc 0x%08x)", f, ep, fifo_depth(u, f), c->insn_pc);
+                   "is lost (pc 0x%08x)", f, ep, fifo_depth(f), c->insn_pc);
         return;
     }
-    u->tx[f][(u->tx_head[f] + u->tx_n[f]) % DFIFO_WORDS] = v;
+    if (ep && f == 0 && ((u->in[ep].ctl >> 22) & 0xF) && !(((u->in[ep].ctl >> 18) & 3) & 1))
+        emu_hwwarn(u->soc->emu, "usb-txfnum-nonperiodic", "usb: IN endpoint %u is non-periodic with DIEPCTL.TxFNum %u: "
+                   "in shared FIFO operation non-periodic endpoints must set it to 0 (pc 0x%08x)", ep,
+                   (u->in[ep].ctl >> 22) & 0xF, c->insn_pc);
+    unsigned at = (u->tx_head[f] + u->tx_n[f]) % DFIFO_WORDS;
+    u->tx[f][at] = v;
     u->tx_n[f]++;
+    if (f == 0) {
+        unsigned qfree = np_queue_free(u), had = np_packets_of(u, ep);
+        u->tx_ep[at] = (uint8_t)ep;
+        u->np_words[ep]++;
+        if (!qfree && np_packets_of(u, ep) > had)   /* this word completed a packet with no request queue place */
+            emu_hwwarn(u->soc->emu, "usb-tx-queue-full", "usb: a packet for IN endpoint %u completed in the "
+                       "non-periodic FIFO with its request queue full (%u packets; GNPTXSTS.NPTxQSpcAvail 0) "
+                       "(pc 0x%08x)", ep, NPTXQ_DEPTH, c->insn_pc);
+    }
 }
 
 /* ---- soft reset / bus reset ------------------------------------------------------------------------------------ */
@@ -305,11 +355,17 @@ static uint32_t ep_read(usbotg_t *u, core_t *c, bool in, unsigned ep, unsigned r
     usb_ep_t *e = in ? &u->in[ep] : &u->out[ep];
     switch (r) {
     case 0x00: return e->ctl | (ep == 0 ? EP_ACTIVE : 0);
-    case 0x08: return e->intr | (in && tx_empty_level(u, ep) ? EI_TXFEMP : 0);
+    case 0x08: return e->intr;
     case 0x10: return e->tsiz;
     case 0x14: return e->dma;
-    case 0x18: return in ? fifo_free(u, ep_fifo(u, ep)) : 0;
-    default: (void)c; return 0;
+    case 0x18:
+        if (in && !u->noted_dtxfsts) {
+            u->noted_dtxfsts = true;
+            emu_log(u->soc->emu, LOG_WARN, "usb: DTXFSTS%u read (pc 0x%08x): dedicated-FIFO register, this controller "
+                    "runs shared FIFOs (GHWCFG4.DedFifoMode 0); reads 0 here, use GNPTXSTS", ep, c->insn_pc);
+        }
+        return 0;
+    default: return 0;
     }
 }
 
@@ -366,18 +422,19 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
     case 0x018: r = u->gintmsk; break;
     case 0x01C: r = u->rx_entries && !u->rx_left ? u->rx[u->rx_head] : 0; break;
     case 0x020: r = rx_pop_status(u, c); update(u); break;
-    case 0x024: r = u->grxfsiz; break;
-    case 0x028: r = u->gnptxfsiz; break;
-    case 0x02C: r = (8u << 16) | fifo_free(u, 0); break;
+    case 0x024: r = GRXFSIZ_V; break;
+    case 0x028: r = GNPTXFSIZ_V; break;
+    case 0x02C: r = (np_queue_free(u) << 16) | fifo_free(u, 0); break;
     case 0x030: r = u->gi2cctl; break;
     case 0x034: r = u->gpvndctl; break;
     case 0x03C: r = u->guid; break;
-    case 0x040: r = 0x4F54300Au; break;          /* core id: value for this SoC not known (the firmware never reads it) */
-    case 0x044: r = 0x00000000u; break;          /* GHWCFG1: all endpoints bidirectional */
-    case 0x048: r = (2u << 0) | (0u << 3) | (1u << 6) | (3u << 10) | (3u << 14); break;   /* non-HNP/SRP OTG, slave
-                                                  * only, UTMI+, 3 device endpoints, 4 host channels */
-    case 0x04C: r = (uint32_t)DFIFO_WORDS << 16; break;
-    case 0x050: r = (1u << 25) | 1u; break;      /* dedicated transmit FIFOs, one periodic IN endpoint */
+    /* identification and configuration as read on the device [measured: MUNIX M13a] */
+    case 0x040: r = 0x4F54291Au; break;          /* SNPSID: core 2.91a */
+    case 0x044: r = 0x00000040u; break;          /* GHWCFG1: EP3 IN only, the others bidirectional */
+    case 0x048: r = 0x0820CC42u; break;          /* GHWCFG2: non-HNP/SRP OTG, slave only, UTMI+, 3 device
+                                                  * endpoints, 4 host channels, fixed FIFO sizes, queues of 2 */
+    case 0x04C: r = 0x01340480u; break;          /* GHWCFG3: 308-word data FIFO */
+    case 0x050: r = 0x09E04061u; break;          /* GHWCFG4: shared transmit FIFO, one periodic IN endpoint */
     case 0x058: r = u->gpwrdn; break;
     case 0x800: r = u->dcfg; break;
     case 0x804: r = u->dctl; break;
@@ -397,7 +454,7 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
     case 0x834: r = u->diepempmsk; break;
     case 0xE00: r = u->pcgcctl; break;
     default:
-        if (o >= 0x104 && o < 0x104 + 4 * (NEP - 1)) r = u->dieptxf[1 + (o - 0x104) / 4];
+        if (o >= 0x104 && o < 0x104 + 4 * (NEP - 1)) r = dieptxf_v[1 + (o - 0x104) / 4];
         else if (o >= 0x400 && o < 0x800) r = u->host_regs[(o - 0x400) / 4];
         else if (o >= 0x900 && o < 0x900 + 0x20 * NEP) r = ep_read(u, c, true, (o - 0x900) / 0x20, o & 0x1F);
         else if (o >= 0xB00 && o < 0xB00 + 0x20 * NEP) r = ep_read(u, c, false, (o - 0xB00) / 0x20, o & 0x1F);
@@ -440,8 +497,6 @@ static void usb_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         break;
     case 0x014: u->gintsts &= ~(v & GI_LATCHED); break;
     case 0x018: u->gintmsk = v; break;
-    case 0x024: u->grxfsiz = v; break;
-    case 0x028: u->gnptxfsiz = v; break;
     case 0x030: u->gi2cctl = v; break;
     case 0x034: u->gpvndctl = v; break;
     case 0x03C: u->guid = v; break;
@@ -463,12 +518,12 @@ static void usb_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     case 0x834: u->diepempmsk = v; break;
     case 0xE00: u->pcgcctl = v; break;
     default:
-        if (o >= 0x104 && o < 0x104 + 4 * (NEP - 1)) u->dieptxf[1 + (o - 0x104) / 4] = v;
+        if (o >= 0x104 && o < 0x104 + 4 * (NEP - 1)) {}
         else if (o >= 0x400 && o < 0x800) u->host_regs[(o - 0x400) / 4] = v;
         else if (o >= 0x900 && o < 0x900 + 0x20 * NEP) {
             unsigned ep = (o - 0x900) / 0x20, r = o & 0x1F;
             if (r == 0x00) ep_ctl_write(u, c, true, ep, v);
-            else if (r == 0x08) u->in[ep].intr &= ~(v & ~EI_TXFEMP);
+            else if (r == 0x08) u->in[ep].intr &= ~v;
             else if (r == 0x10) u->in[ep].tsiz = v;
             else if (r == 0x14) u->in[ep].dma = v;
         } else if (o >= 0xB00 && o < 0xB00 + 0x20 * NEP) {
@@ -480,12 +535,14 @@ static void usb_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         }
         break;
     }
-    if (o == 0x024 || o == 0x028 || (o >= 0x104 && o < 0x104 + 4 * (NEP - 1))) {   /* a FIFO past the RAM's end */
-        uint32_t r = o == 0x024 ? v & 0xFFFF : v;
-        unsigned start = o == 0x024 ? 0 : r & 0xFFFF, depth = o == 0x024 ? r : r >> 16;
-        if (start + depth > DFIFO_WORDS)
-            emu_hwwarn(u->soc->emu, "usb-fifo-size", "usb: a FIFO at word %u, %u words deep, ends past the controller's "
-                       "%u words (pc 0x%08x)", start, depth, DFIFO_WORDS, c->insn_pc);
+    if (o == 0x024 || o == 0x028 || (o >= 0x104 && o < 0x104 + 4 * (NEP - 1))) {
+        uint32_t fixed = o == 0x024 ? GRXFSIZ_V : o == 0x028 ? GNPTXFSIZ_V : dieptxf_v[1 + (o - 0x104) / 4];
+        if (v != fixed && !u->noted_fifo_size) {
+            u->noted_fifo_size = true;
+            emu_log(u->soc->emu, LOG_WARN, "usb: write 0x%08x to the FIFO size register +0x%03x ignored: the sizes are "
+                    "fixed on this controller (GHWCFG2.DynFifoSizing 0), it reads 0x%08x (pc 0x%08x)", v, o, fixed,
+                    c->insn_pc);
+        }
     }
     update(u);
     if (pullup0 != usbotg_pullup(u->soc) || o == 0x804) kick(u, core_now(c));
@@ -611,7 +668,14 @@ usb_res_t usbotg_in(soc_t *s, unsigned ep, uint8_t *buf, unsigned max, unsigned 
     unsigned pkts = tsiz_pkts(ep, true, e->tsiz), xfer = tsiz_xfer(ep, e->tsiz), mps = ep_mps(u, ep, true);
     if (!pkts) return USB_NAK;
     unsigned n = xfer < mps ? xfer : mps, words = (n + 3) / 4, f = ep_fifo(u, ep);
-    if (u->tx_n[f] < words) {
+    /* the top of the FIFO is another endpoint's data: INTknEPMis, NAK [RK312X TRM ch26 DIEPINTn]. A zero-length
+     * packet fetches no data, so it is not held up [assumption: the TRM defines the mismatch by FIFO data] */
+    if (f == 0 && words && u->tx_n[0] && u->tx_ep[u->tx_head[0]] != ep) {
+        e->intr |= EI_INTKNEPMIS;
+        update(u);
+        return USB_NAK;
+    }
+    if ((f == 0 ? u->np_words[ep] : u->tx_n[f]) < words) {
         e->intr |= EI_INTKNTXFEMP;
         update(u);
         return USB_NAK;
@@ -624,6 +688,7 @@ usb_res_t usbotg_in(soc_t *s, unsigned ep, uint8_t *buf, unsigned max, unsigned 
         uint32_t w = u->tx[f][u->tx_head[f]];
         u->tx_head[f] = (u->tx_head[f] + 1) % DFIFO_WORDS;
         u->tx_n[f]--;
+        if (f == 0) u->np_words[ep]--;
         for (unsigned k = 0; k < 4; k++)
             if (4 * i + k < n && 4 * i + k < max) buf[4 * i + k] = (uint8_t)(w >> (8 * k));
     }
@@ -662,12 +727,6 @@ static void regs_reset(usbotg_t *u)
     u->dcfg = 0x08200000;
     u->dctl = 0x2000;
     u->in[0].ctl = EP_ACTIVE;
-    /* FIFO sizes at reset: the synthesis defaults are not documented for this SoC [assumption]. The stock firmware
-     * never programs them: it sends 512-byte bulk packets through FIFO 0 (TxFNum left at 0) and polls GNPTXSTS for 128
-     * free words, giving up on the packet after 11 tries, so FIFO 0 holds at least 128 words or File Transfer stalls. Chosen: receive 132, FIFO 0 128, FIFOs 1-3 16 each = the 308 words [TRM ch14]. */
-    u->grxfsiz = 132;
-    u->gnptxfsiz = (128u << 16) | 132;
-    for (unsigned f = 1; f < NEP; f++) u->dieptxf[f] = (16u << 16) | (260 + 16 * (f - 1));
 }
 
 void usbotg_init(soc_t *s, device_t *d)

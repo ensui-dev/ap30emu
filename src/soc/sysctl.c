@@ -46,6 +46,7 @@ static void grf_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         s->sysram0->wait = (nv >> 12) & 1; s->sysram1->wait = (nv >> 13) & 1;
         s->highram0->wait = (nv >> 14) & 1; s->highram1->wait = (nv >> 15) & 1; s->pmusram->wait = (nv >> 6) & 1;
         for (int i = 0; i < 2; i++) s->emu->core[i].fetch_size = s->emu->core[i].data_size = s->emu->core[i].data2_size = 0;
+        soc_cross_costs(s);
     }
     if (off == 0xC4 && ((old ^ nv) & (1u << 8)))
         emu_hwwarn(s->emu, "noc-remap", "GRF_INTER_CON0.noc_remap changed to %u (PMU-SRAM alias at 0 not modelled)",

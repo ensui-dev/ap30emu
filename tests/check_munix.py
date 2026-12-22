@@ -649,8 +649,10 @@ def m8_check(munix, name):
         pages = []
         for k in (1, 2, 3):
             reads = [screentext.screen_text(q[k, j], munix) for j in range(3) if os.path.exists(q[k, j])]
-            # the fullest reading, the latest of equally full ones: a full log page scrolls without growing
-            pages.append(max(enumerate(reads), key=lambda jt: (len(jt[1].splitlines()), jt[0]))[1] if reads else "")
+            # the fullest reading, the latest of equally full ones (a full log page scrolls without growing); lines
+            # without a letter or digit don't count: a dump taken mid-redraw reads leftover pixels as junk lines
+            text_lines = lambda t: sum(1 for l in t.splitlines() if re.search(r"[A-Z0-9]", l))  # noqa: E731
+            pages.append(max(enumerate(reads), key=lambda jt: (text_lines(jt[1]), jt[0]))[1] if reads else "")
         files = ["o.wav"] + ["o-%d.wav" % k for k in range(2, 7)]
         got = []
         for f, per in zip(files, (100, 48, 100, 96, 192, 100)):

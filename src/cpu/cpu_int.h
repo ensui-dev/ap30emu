@@ -14,7 +14,6 @@ struct dc_entry {
     exec_fn fn;                                  /* NULL: not decoded */
     uint16_t h1, h2;
     uint8_t wide;
-    uint8_t fstall;                              /* 1: a fetch wait is due (a word boundary is crossed) */
     uint8_t kind;                                /* DC_COMPLEX, DC_SIMPLE or DC_BRANCH: see dc_kind() */
     uint8_t hits;                                /* run-loop arrivals here without a compiled block (JIT) */
 };
@@ -104,7 +103,6 @@ static inline int32_t mem_fetch16(core_t *c, uint32_t addr)
     if (o < c->fetch_size - 1 && c->fetch_size) {
         uint16_t hw;
         memcpy(&hw, c->fetch_ptr + o, 2);
-        if (!(addr & 2)) c->stall += c->fetch_wait;        /* the core fetches 32-bit words */
         return hw;
     }
     return mem_fetch16_slow(c, addr);
@@ -123,7 +121,30 @@ void cpu_bkpt(core_t *c, unsigned imm);
 
 /* PC writes that may be an exception return or change the Thumb bit */
 void cpu_bx_write_pc(core_t *c, uint32_t v);
-static inline void cpu_branch(core_t *c, uint32_t v) { c->r[15] = v & ~1u; }
+/* fetch cycles a taken branch adds for its target: the target's word with its wait states, and the next word too
+ * when the target is a 32-bit instruction straddling two words; sequential fetches are hidden by the prefetch
+ * [measured: MUNIX T10, taken B.N / B.W to word-aligned and offset targets at 0 and 1 wait states, and the NOP
+ * loop's cycles per pass]. A target outside the fetch region: its word only. */
+static inline unsigned cpu_refill(const core_t *c, uint32_t t)
+{
+    unsigned w = c->fetch_wait;
+    uint32_t o = t - c->fetch_base;
+    if ((t & 2) && c->fetch_size && o < c->fetch_size - 1) {
+        uint16_t hw;
+        memcpy(&hw, c->fetch_ptr + o, 2);
+        if (hw >= 0xE800) return 1 + 2 * w;
+    }
+    return w;
+}
+
+/* a taken branch (2 cycles in the handlers' counts) and its refill */
+static inline void cpu_branch(core_t *c, uint32_t v) { c->r[15] = v & ~1u; c->stall += cpu_refill(c, c->r[15]); }
+
+/* Sequential fetch: one word per 1 + the wait states, ahead of execution. 16-bit code takes a word per two
+ * instructions, so it never waits at the RAMs' 0 or 1 wait state; a 32-bit instruction takes a whole word, so it
+ * lasts at least 1 + the wait states [MUNIX T10: the 16-bit NOP loop runs one instruction per cycle at 0 and 1 wait
+ * state]. The cost of an instruction of `wide` encoding that took `cyc` cycles: */
+static inline unsigned cpu_fetch_min(unsigned cyc, bool wide, unsigned fw) { return wide && cyc < 1 + fw ? 1 + fw : cyc; }
 
 /* special registers */
 uint32_t cpu_mrs(core_t *c, unsigned sysm);

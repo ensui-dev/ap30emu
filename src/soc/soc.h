@@ -147,6 +147,7 @@ void soc_reset(soc_t *s, bool power_on);
 uint64_t soc_stclk_hz(soc_t *s, unsigned core);
 /* recompute clocks after a CRU change and push them to the cores and devices */
 void soc_clocks_changed(soc_t *s);
+void soc_cross_costs(soc_t *s);                /* after a clock or an SRAM response-cycle change */
 /* core B reset line from CRU SOFTRST3 bit 2 */
 void soc_coreb_reset(soc_t *s, bool hold);
 /* the boot loader's job: copy the image's sections, set the handoff state, start core A */

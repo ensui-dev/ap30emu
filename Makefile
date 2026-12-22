@@ -89,14 +89,19 @@ $(BUILD)/storage_test$(EXE): tests/storage_test.c $(filter-out $(BUILD)/src/main
 $(BUILD)/audio_test$(EXE): tests/audio_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+$(BUILD)/usb_test$(EXE): tests/usb_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
 $(BUILD)/panel_test$(EXE): tests/panel_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 # the C unit tests alone (no Python or binutils needed; what the macOS and Windows release builds run)
-test-c: $(BUILD)/ap30emu$(EXE) $(BUILD)/storage_test$(EXE) $(BUILD)/audio_test$(EXE) $(BUILD)/panel_test$(EXE)
+test-c: $(BUILD)/ap30emu$(EXE) $(BUILD)/storage_test$(EXE) $(BUILD)/audio_test$(EXE) $(BUILD)/panel_test$(EXE) \
+        $(BUILD)/usb_test$(EXE)
 	$(BUILD)/storage_test$(EXE)
 	$(BUILD)/audio_test$(EXE)
 	$(BUILD)/panel_test$(EXE)
+	$(BUILD)/usb_test$(EXE)
 
 # the tests use this build's emulator and library, unless $AP30EMU names another emulator command
 TESTENV := AP30EMU="$${AP30EMU:-$(BUILD)/ap30emu$(EXE)}" AP30EMU_CPUTEST="$(BUILD)/libcputest.so"

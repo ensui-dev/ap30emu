@@ -229,7 +229,48 @@ void soc_clocks_changed(soc_t *s)
         uint64_t ratio = hz && pclk ? (hz + pclk - 1) / pclk : 1, extra = 2 * ratio - 1;
         s->emu->core[k].apb_rd_extra = (uint8_t)(extra > 255 ? 255 : extra);
     }
+    soc_cross_costs(s);
     wdt_clock_changed(s);
+}
+
+/* ---- crossing between the clock domains ------------------------------------------------------------- */
+/* Cycles of the accessing core per access across the bridge between the system domain (core A, the system RAMs,
+ * the peripherals) and core B's (HIGHRAM), back to back, as MUNIX T10 measured on the device at two clock settings
+ * (rows F: core A to HIGHRAM0 / 1; G: core B to SYSRAM0, its APB loads and stores fit the same within ~2 cycles),
+ * fitted as a + b x (the core's clock / the other side's clock), in hundredths of a cycle. What the access already
+ * costs locally (2, + the RAM's response cycle for a load) is taken off. Such regions stay off the cores' inline
+ * paths (bus_access). */
+struct xfit { uint32_t a, b; };
+static uint8_t xcost(struct xfit f, uint64_t self, uint64_t other, unsigned local)
+{
+    if (!self || !other) return 0;
+    uint64_t c = (f.a + f.b * self / other + 50) / 100;
+    if (c <= local) return 0;
+    return (uint8_t)(c - local > 255 ? 255 : c - local);
+}
+
+void soc_cross_costs(soc_t *s)
+{
+    static const struct xfit hr0_ld = { 424, 413 }, hr0_st = { 377, 399 }, hr1_ld = { 424, 513 }, hr1_st = { 374, 501 },
+                             sys_ld = { 511, 430 }, sys_st = { 287, 578 };
+    uint64_t a = s->cru.sys_hz, b = s->cru.coreb_hz;
+    for (int k = 0; k < 2; k++) {
+        bus_map_t *m = s->emu->map[k];
+        for (unsigned i = 0; i < m->nregions; i++) {
+            region_t *r = &m->regions[i];
+            bool hr = r->kind == REG_RAM && (r->ram == s->highram0 || r->ram == s->highram1);
+            r->xload = r->xstore = 0;
+            if (k == 0 && hr) {
+                bool h0 = r->ram == s->highram0;
+                r->xload = xcost(h0 ? hr0_ld : hr1_ld, a, b, 2 + r->ram->wait);
+                r->xstore = xcost(h0 ? hr0_st : hr1_st, a, b, 2);
+            } else if (k == 1 && ((r->kind == REG_RAM && !hr) || (r->kind == REG_DEV && r->dev->base != 0xE000E000u))) {
+                r->xload = xcost(sys_ld, b, a, 2 + (r->kind == REG_RAM ? r->ram->wait : 0));
+                r->xstore = xcost(sys_st, b, a, 2);
+            }
+        }
+        s->emu->core[k].data_size = s->emu->core[k].data2_size = 0;
+    }
 }
 
 /* ---- HIGHRAM reachability ---------------------------------------------------------------------- */
@@ -331,7 +372,10 @@ bool soc_boot(soc_t *s)
         e->exit_code = 2;
         return false;
     }
-    /* loader marker in PMU_SYS_REG3 (low half): 0x18AF = stay in loader USB mode */
+    /* loader marker in PMU_SYS_REG3 (low half): 0x18AF = stay in loader USB mode. On the device the
+     * loader then attaches to USB only after a VBUS off -> on edge (cable re-plugged), not by itself
+     * after the reset; the panel keeps its last picture unless the backlight was switched off first
+     * [measured: MUNIX M13a]. A loader USB model must wait for that edge. */
     uint32_t mark = s->pmu.reg[0x4C / 4] & 0xFFFF;
     if (mark == 0x18AF || mark == 0x18BF) {
         emu_log(e, LOG_INFO, "loader: reboot-to-%s requested (PMU_SYS_REG3 0x%04x): stopping (USB modes not emulated)",
@@ -395,4 +439,5 @@ void soc_state(st_t *st, soc_t *s)
     st_bytes(st, "card present", s->card_present, sizeof s->card_present);
     st_bytes(st, "coreb noted", &s->noted_coreb_cycle, sizeof s->noted_coreb_cycle);
     st_bytes(st, "boot slot", &s->boot_slot, sizeof s->boot_slot);
+    if (st->load) soc_cross_costs(s);            /* the regions' costs follow the restored clocks and wait states */
 }

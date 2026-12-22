@@ -110,8 +110,11 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
             return false;
         }
         if (!write)                              /* stores go through the write buffer without waiting */
-            c->stall += r->ram->wait;
+            c->stall += r->ram->wait + r->xload;
+        else
+            c->stall += r->xstore;               /* across the bridge: the store waits for it */
         if (r->ram->gated_banks || c->nwatch) c->data_size = c->data2_size = 0;  /* bank gating / watchpoints */
+        else if (r->xload | r->xstore) {}        /* across the bridge: never on the inline paths */
         else {
         if (c->data_base != r->base || !c->data_size) {   /* keep the previous region as the second entry */
             c->data2_ptr = c->data_ptr; c->data2_base = c->data_base; c->data2_size = c->data_size;
@@ -157,6 +160,7 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
     case REG_DEV: {
         device_t *d = r->dev;
         c->bus_err = false;
+        c->stall += write ? r->xstore : r->xload;
         uint32_t off = addr - d->base;
         if (write) {
             if (d->write) d->write(d->ctx, c, off, *v, size);
@@ -190,12 +194,13 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
     }
 }
 
-/* Exception timing (ARM DDI 0337 ch5): entry 12 cycles from the interrupt to the handler's first instruction; a
- * tail-chained handler starts 6 cycles after the previous one ends (no pop, no push). The TRM gives no figure for
- * a plain return; it pops eight words, so 8 bus cycles plus a 2-cycle pipeline refill are charged [?]. */
-#define EXC_ENTRY_CYCLES     12
-#define EXC_TAILCHAIN_CYCLES 6
-#define EXC_EXIT_CYCLES      10
+/* Exception timing, fitted to MUNIX T10 on the device (an SVC with a BX LR handler: 26 cycles in all at 0 wait
+ * states, 29 at 1; a tail-chained second interrupt 9 / 11 more): entry 12 cycles (ARM DDI 0337 ch5) + the vector
+ * read and the handler's refill, a wait each; return 11 + the refill of the code returned to; a tail-chain 7 + the
+ * vector and the refill. Synchronous entries (SVC, faults) cost the same as interrupts. */
+static unsigned exc_entry_cycles(const core_t *c) { return 12 + 2 * c->fetch_wait; }
+static unsigned exc_tailchain_cycles(const core_t *c) { return 7 + 2 * c->fetch_wait; }
+static unsigned exc_exit_cycles(const core_t *c) { return 11 + c->fetch_wait; }
 
 /* APB peripherals (memory_map.md: 0x40000000-0x4018FFFF on pclk_logic; GRF / PMU / GPIO2 at 0x5001-0x5003) */
 static inline bool is_apb(uint32_t addr)
@@ -396,12 +401,14 @@ static void exc_return(core_t *c, uint32_t excret)
     bool to_psp = low == 0xD;
     uint32_t frame = to_psp ? c->psp : c->msp;
     uint32_t v[8];
+    unsigned stall0 = c->stall;                  /* the pops' wait states are in exc_exit_cycles (T10) */
     for (int i = 0; i < 8; i++)
         if (!bus_access(c, frame + 4u * (unsigned)i, 4, &v[i], false)) {
             if (c->state == CORE_STALL) return;
             lockup(c, "fault while unstacking");
             return;
         }
+    c->stall = stall0;
     frame += 0x20 + (((v[7] >> 9) & 1) && (c->ccr & CCR_STKALIGN) ? 4u : 0u);
     if (to_psp) c->psp = frame; else c->msp = frame;
     c->r[0] = v[0]; c->r[1] = v[1]; c->r[2] = v[2]; c->r[3] = v[3];
@@ -419,7 +426,7 @@ static void exc_return(core_t *c, uint32_t excret)
     }
     sp_in(c);
     c->excl_valid = false;
-    c->exit_pending = EXC_EXIT_CYCLES;           /* charged before the next instruction, or tail-chaining instead */
+    c->exit_pending = (uint8_t)exc_exit_cycles(c);   /* charged before the next instruction, or tail-chaining instead */
     /* level-sensitive lines still asserted pend again */
     for (unsigned i = 0; i < IRQ_LINES; i++)
         if (c->irq_level[i] && !c->active[EXC_IRQ0 + i])
@@ -435,6 +442,7 @@ void cpu_bx_write_pc(core_t *c, uint32_t v)
     }
     c->tbit = v & 1;
     c->r[15] = v & ~1u;
+    c->stall += cpu_refill(c, c->r[15]);
 }
 
 /* configurable faults escalate to HardFault when disabled or masked */
@@ -456,6 +464,7 @@ void cpu_fault(core_t *c, unsigned exc, uint32_t bits)
     }
     emu_log(c->emu, LOG_DEBUG, "%s: fault -> exception %u at pc 0x%08x (CFSR 0x%08x)", c->name, exc,
             c->insn_pc, c->cfsr);
+    c->stall += exc_entry_cycles(c);
     exc_entry(c, exc, c->insn_pc);
 }
 
@@ -465,12 +474,14 @@ void cpu_svc(core_t *c)
     if (exc_group(c, EXC_SVCALL) >= ep) {        /* SVC while masked: HardFault */
         c->hfsr |= HFSR_FORCED;
         if (ep <= -1) { lockup(c, "SVC at priority -1"); return; }
+        c->stall += exc_entry_cycles(c);
         exc_entry(c, EXC_HARDFAULT, c->insn_pc);
         return;
     }
     /* SVC returns to the next instruction: the stacked ITSTATE is the one for that instruction */
     if (c->itstate & 0xF)
         c->itstate = (c->itstate & 7) ? (uint8_t)((c->itstate & 0xE0) | ((c->itstate << 1) & 0x1F)) : 0;
+    c->stall += exc_entry_cycles(c);
     exc_entry(c, EXC_SVCALL, c->r[15]);
     c->it_written = true;
 }
@@ -635,13 +646,14 @@ static uint64_t systick_hz(core_t *c)
     return (c->syst_csr & 4) ? c->hz : emu_systick_ext_hz(c->emu, c);
 }
 
-/* ticks of the SysTick clock elapsed since syst_base_time */
-static uint64_t systick_ticks(core_t *c, emu_time_t now)
+/* ticks of the SysTick clock elapsed since syst_base_time (with the part of a tick already run then) */
+static unsigned __int128 systick_pos(core_t *c, emu_time_t now)
 {
     uint64_t hz = systick_hz(c);
-    if (!hz || now <= c->syst_base_time) return 0;
-    return (uint64_t)((unsigned __int128)(now - c->syst_base_time) * hz / PS_PER_S);
+    if (!hz) return 0;
+    return (unsigned __int128)(now > c->syst_base_time ? now - c->syst_base_time : 0) * hz + c->syst_frac;
 }
+static uint64_t systick_ticks(core_t *c, emu_time_t now) { return (uint64_t)(systick_pos(c, now) / PS_PER_S); }
 
 static uint32_t systick_value(core_t *c, emu_time_t now, uint64_t *zeros)
 {
@@ -663,6 +675,7 @@ static void systick_rebase(core_t *c, emu_time_t now)
     uint64_t z;
     uint32_t v = systick_value(c, now, &z);
     if (z) c->syst_csr |= 1u << 16;              /* COUNTFLAG */
+    c->syst_frac = (c->syst_csr & 1) ? (uint64_t)(systick_pos(c, now) % PS_PER_S) : 0;
     c->syst_cvr = v;
     c->syst_base_time = now;
 }
@@ -676,7 +689,7 @@ static void systick_resched(core_t *c)
     uint64_t hz = systick_hz(c);
     if (!hz || (c->syst_cvr == 0 && c->syst_rvr == 0)) return;
     uint64_t first = c->syst_cvr ? c->syst_cvr : (uint64_t)c->syst_rvr + 1;
-    emu_time_t dt = (emu_time_t)(((unsigned __int128)first * PS_PER_S + hz - 1) / hz);
+    emu_time_t dt = (emu_time_t)(((unsigned __int128)first * PS_PER_S - c->syst_frac + hz - 1) / hz);
     event_schedule(c->emu, &c->syst_event, now + dt);
 }
 
@@ -690,7 +703,8 @@ static void systick_event(emu_t *e, void *arg)
     /* next zero: one full period later */
     uint64_t hz = systick_hz(c);
     if ((c->syst_csr & 1) && hz && c->syst_rvr) {
-        emu_time_t dt = (emu_time_t)(((unsigned __int128)((uint64_t)c->syst_rvr + 1) * PS_PER_S + hz - 1) / hz);
+        emu_time_t dt = (emu_time_t)(((unsigned __int128)((uint64_t)c->syst_rvr + 1) * PS_PER_S - c->syst_frac + hz
+                                      - 1) / hz);
         event_schedule(c->emu, &c->syst_event, c->syst_event.when + dt);
     }
 }
@@ -822,6 +836,7 @@ static void scs_write32(core_t *c, uint32_t off, uint32_t v)
     case 0x018:
         c->syst_cvr = 0;
         c->syst_base_time = core_now(c);
+        c->syst_frac = 0;
         c->syst_csr &= ~(1u << 16);
         systick_resched(c);
         return;
@@ -935,7 +950,7 @@ void cpu_reset(core_t *c, uint32_t vtor)
     c->vtor = vtor;
     c->aircr_prigroup = 0; c->scr = 0; c->ccr = CCR_STKALIGN; c->shcsr = 0;
     c->cfsr = c->hfsr = c->mmfar = c->bfar = c->actlr = 0;
-    c->syst_csr = 0; c->syst_rvr = 0; c->syst_cvr = 0; c->syst_base_time = now;
+    c->syst_csr = 0; c->syst_rvr = 0; c->syst_cvr = 0; c->syst_base_time = now; c->syst_frac = 0;
     c->excl_valid = false;
     c->event_reg = false;
     c->arb = true;
@@ -962,7 +977,7 @@ void cpu_reset(core_t *c, uint32_t vtor)
 unsigned cpu_step(core_t *c)
 {
     if (c->arb && take_pending(c)) {
-        unsigned k = c->exit_pending ? EXC_TAILCHAIN_CYCLES : EXC_ENTRY_CYCLES;
+        unsigned k = c->exit_pending ? exc_tailchain_cycles(c) : exc_entry_cycles(c);
         c->exit_pending = 0;
         return k;
     }
@@ -1007,7 +1022,7 @@ void cpu_run(core_t *c, emu_time_t until)
         if (c->state != CORE_RUN)
             return;                              /* asleep: the clock follows the step end (or a wake-up) */
         if (c->arb && take_pending(c)) {
-            c->cycles += c->exit_pending ? EXC_TAILCHAIN_CYCLES : EXC_ENTRY_CYCLES;
+            c->cycles += c->exit_pending ? exc_tailchain_cycles(c) : exc_entry_cycles(c);
             c->exit_pending = 0;
             continue;
         }
