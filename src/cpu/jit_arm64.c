@@ -66,7 +66,7 @@ static uint64_t nblocks, nbytes;
 void jit_stats(uint64_t *blocks, uint64_t *bytes) { *blocks = nblocks; *bytes = nbytes; }
 
 /* ---- registers and condition codes ---- */
-enum { X0 = 0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16,
+enum { X0 = 0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16, X17,
        XC = 19, XCYC = 20, XINS = 21, XTGT = 22, XEP = 23, WEP0 = 24, ZR = 31 };
 enum { EQ = 0, NE, CS, CC, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE };
 
@@ -518,8 +518,7 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
             ldst(2, true, false, X2, X9, (int32_t)(4 * k++));
             st(X2, i);
         }
-        if (d->cnt > 1) { movw(X11, d->cnt); ins(0x1B007C00u | (X11 << 16) | (X6 << 5) | X6); }   /* wait per word */
-        rrr_x(OP_ADD, XCYC, XCYC, X6);
+        rrr_x(OP_ADD, XCYC, XCYC, X6);           /* the wait once (burst) */
     } else {
         unsigned k = 0;
         for (unsigned i = 0; i < 15; i++) {
@@ -532,14 +531,14 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
     if (pc) {
         ins(0x121F7800u | (X10 << 5) | X2);      /* AND W2, W10, #~1 */
         st(X2, 15);
-        add_cyc(3 + d->cnt);
+        add_cyc(4 + d->cnt);
         emit_refill_w2();
         add_ins(1);
         sl->back = bp;
         exit_indirect();
         return true;
     }
-    add_cyc(1 + d->cnt);
+    add_cyc((d->load ? 2 : 1) + d->cnt);         /* exec.c pop16 / ldm16 / ldst_multiple */
     add_ins(1);
     if (!d->load) emit_code_check(iv, d->size, next);
     iv->back = bp;
@@ -549,43 +548,6 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
     return false;
 }
 
-static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, struct inval *iv,
-                      struct fix *keep, unsigned *nkeep)
-{
-    if (d->mode == 2) movw(X0, d->imm);
-    else {
-        ld(X0, d->n);
-        if (d->mode == 1) { ld(X2, d->m); rrr(OP_ADD, X0, X0, X2, d->shift); }   /* ADD W0, W0, W2, LSL #s */
-        else if (d->wbmode == 2) {               /* post-indexed: w14 = n +/- imm, the address is n */
-            if (d->neg) sub_imm(false, false, X14, X0, d->imm); else add_imm(false, false, X14, X0, d->imm);
-        } else {
-            if (d->imm) { if (d->neg) sub_imm(false, false, X0, X0, d->imm); else add_imm(false, false, X0, X0, d->imm); }
-            if (d->wbmode == 1) mov_w(X14, X0);  /* pre-indexed */
-        }
-    }
-    emit_region(d, sl);
-    unsigned sz = d->size == 4 ? 2 : d->size == 2 ? 1 : 0;
-    if (d->load) {
-        ldst_reg(sz, true, d->sx, X2, X5, X1);
-        if (d->wbmode) st(X14, d->n);            /* before r t: t wins */
-        st(X2, d->t);
-        rrr_x(OP_ADD, XCYC, XCYC, X6);           /* the region's wait */
-        add_cyc(2);
-        add_ins(1);
-        iv->field[0] = 0;
-    } else {
-        ld(X2, d->t);
-        ldst_reg(sz, false, false, X2, X5, X1);
-        if (d->wbmode) st(X14, d->n);
-        add_cyc(2);
-        add_ins(1);
-        emit_code_check(iv, d->size, next);
-    }
-    iv->back = bp;
-    cmp_cyc_tgt();
-    keep[(*nkeep)++] = (struct fix){ bcond(CS), next, 0 };
-    sl->back = bp;
-}
 
 enum { CK_NORMAL, CK_IT, CK_IT_STEP, CK_IT_LAST };
 
@@ -628,6 +590,80 @@ static void emit_refill_w2(void)                 /* W2 = the target (bit 0 clear
     patch(f0, bp); patch(f1, bp);
 }
 static unsigned wmin(unsigned cyc, bool wide) { return wide && cyc < 1 + cx.fw ? 1 + cx.fw : cyc; }   /* cpu_fetch_min */
+
+/* exec.c ld_cost / st_cost inline, as jit_x64.c: W15 = the stamps' adjustment, X17 the address */
+static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, struct inval *iv,
+                      struct fix *keep, unsigned *nkeep, bool wide, bool use)
+{
+    if (d->mode == 2) movw(X0, d->imm);
+    else {
+        ld(X0, d->n);
+        if (d->mode == 1) { ld(X2, d->m); rrr(OP_ADD, X0, X0, X2, d->shift); }   /* ADD W0, W0, W2, LSL #s */
+        else if (d->wbmode == 2) {               /* post-indexed: w14 = n +/- imm, the address is n */
+            if (d->neg) sub_imm(false, false, X14, X0, d->imm); else add_imm(false, false, X14, X0, d->imm);
+        } else {
+            if (d->imm) { if (d->neg) sub_imm(false, false, X0, X0, d->imm); else add_imm(false, false, X0, X0, d->imm); }
+            if (d->wbmode == 1) mov_w(X14, X0);  /* pre-indexed */
+        }
+    }
+    if (d->load) {                               /* W15: -1 pipelined after a load, +1 after a store to this word */
+        mov_w(X15, ZR);
+        ldst(3, true, false, X17, XC, OFF(ls_end));
+        rrr_x(OP_SUBS, ZR, XCYC, X17);
+        uint8_t *nd[4]; unsigned nnd = 0;
+        nd[nnd++] = bcond(NE);
+        ldb(X17, OFF(ls_load));
+        uint8_t *after_st = cbz(false, false, X17);
+        ldb(X17, OFF(ls_rt));
+        if (d->mode != 2) { sub_imm(false, true, ZR, X17, d->n); nd[nnd++] = bcond(EQ); }
+        if (d->mode == 1) { sub_imm(false, true, ZR, X17, d->m); nd[nnd++] = bcond(EQ); }
+        movw(X15, 0xFFFFFFFFu);
+        nd[nnd++] = b_fwd();
+        patch(after_st, bp);
+        ubfm(X17, X0, 2, 31);                    /* LSR #2 */
+        ldst(2, true, false, X15, XC, OFF(ls_word));
+        rrr(OP_SUBS, ZR, X17, X15, 0);
+        cset(X15, EQ);
+        for (unsigned i = 0; i < nnd; i++) patch(nd[i], bp);
+    } else
+        mov_w(X17, X0);                          /* the stored word, for the stamp */
+    emit_region(d, sl);
+    unsigned sz = d->size == 4 ? 2 : d->size == 2 ? 1 : 0;
+    if (d->load) {
+        ldst_reg(sz, true, d->sx, X2, X5, X1);
+        if (d->wbmode) st(X14, d->n);            /* before r t: t wins */
+        st(X2, d->t);
+        rrr(OP_ADD, X6, X6, X15, 0);             /* the region's wait + the adjustment */
+        add_imm(false, false, X6, X6, 2 + use);
+        if (wide && cx.fw) {                     /* cpu_fetch_min */
+            sub_imm(false, true, ZR, X6, 1 + cx.fw);
+            movw(X3, 1 + cx.fw);
+            ins(0x1A800000u | (X3 << 16) | (CS << 12) | (X6 << 5) | X6);   /* CSEL W6, W6, W3, CS */
+        }
+        rrr_x(OP_ADD, XCYC, XCYC, X6);
+        ldst(3, false, false, XCYC, XC, OFF(ls_end));
+        movw(X17, 1); stb(X17, OFF(ls_load));
+        movw(X17, d->t); stb(X17, OFF(ls_rt));
+        add_ins(1);
+        iv->field[0] = 0;
+    } else {
+        ld(X2, d->t);
+        ldst_reg(sz, false, false, X2, X5, X1);
+        if (d->wbmode) st(X14, d->n);
+        unsigned k = d->mode == 1 ? 3 : 1;       /* register offset 3, immediate 1 (st_cost) */
+        add_cyc(wide && k < 1 + cx.fw ? 1 + cx.fw : k);
+        ldst(3, false, false, XCYC, XC, OFF(ls_end));
+        stb(ZR, OFF(ls_load));
+        ubfm(X17, X17, 2, 31);
+        ldst(2, false, false, X17, XC, OFF(ls_word));
+        add_ins(1);
+        emit_code_check(iv, d->size, next);
+    }
+    iv->back = bp;
+    cmp_cyc_tgt();
+    keep[(*nkeep)++] = (struct fix){ bcond(CS), next, 0 };
+    sl->back = bp;
+}
 
 static void exit_indirect(void)
 {
@@ -1200,7 +1236,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         if ((jop == JOP_LDST16 || jop == JOP_LDST12 || jop == JOP_LDST32) && ldst_decode(jop, h1, h2, pc, &d)) {
             struct slow *sl = &slow[nslow++];
             *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next };
-            emit_ldst(&d, next, sl, &inv[ninv], keep, &nkeep);
+            emit_ldst(&d, next, sl, &inv[ninv], keep, &nkeep, e->wide, d.load && ldst_next_reads(c, next, d.t));
             if (inv[ninv].field[0]) ninv++;
             ninsn++;
             pc = next;

@@ -249,6 +249,8 @@ static uint8_t xcost(struct xfit f, uint64_t self, uint64_t other, unsigned loca
     return (uint8_t)(c - local > 255 ? 255 : c - local);
 }
 
+/* T10's F / G rows: back-to-back accesses, so the local cost taken off is a pipelined load's 1 + wait and a store's 1
+ * (exec.c ld_cost / st_cost) */
 void soc_cross_costs(soc_t *s)
 {
     static const struct xfit hr0_ld = { 424, 413 }, hr0_st = { 377, 399 }, hr1_ld = { 424, 513 }, hr1_st = { 374, 501 },
@@ -262,11 +264,11 @@ void soc_cross_costs(soc_t *s)
             r->xload = r->xstore = 0;
             if (k == 0 && hr) {
                 bool h0 = r->ram == s->highram0;
-                r->xload = xcost(h0 ? hr0_ld : hr1_ld, a, b, 2 + r->ram->wait);
-                r->xstore = xcost(h0 ? hr0_st : hr1_st, a, b, 2);
+                r->xload = xcost(h0 ? hr0_ld : hr1_ld, a, b, 1 + r->ram->wait);
+                r->xstore = xcost(h0 ? hr0_st : hr1_st, a, b, 1);
             } else if (k == 1 && ((r->kind == REG_RAM && !hr) || (r->kind == REG_DEV && r->dev->base != 0xE000E000u))) {
-                r->xload = xcost(sys_ld, b, a, 2 + (r->kind == REG_RAM ? r->ram->wait : 0));
-                r->xstore = xcost(sys_st, b, a, 2);
+                r->xload = xcost(sys_ld, b, a, 1 + (r->kind == REG_RAM ? r->ram->wait : 0));
+                r->xstore = xcost(sys_st, b, a, 1);
             }
         }
         s->emu->core[k].data_size = s->emu->core[k].data2_size = 0;

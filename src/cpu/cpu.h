@@ -112,6 +112,12 @@ struct core {
     unsigned trace_hits;
     uint64_t run_target;                         /* cycle target of the current exec_run (busy-loop skipping) */
     uint64_t loops_skipped;                      /* countdown-loop passes skipped */
+    /* the last single load / store (T10's pipelining rules, exec.c ld_cost / st_cost): the cycle it ended at (= the
+     * next instruction's start when that follows it directly), whether it loaded, the register it loaded, the word
+     * it stored */
+    uint64_t ls_end;
+    uint32_t ls_word;
+    uint8_t ls_load, ls_rt;
     uint32_t *prof_pc;                           /* --profile: PC samples every ~1000 cycles */
     uint64_t prof_n, prof_cap;
     uint64_t prof_left;                          /* --profile: running cycles until the next sample (0 = a full period) */

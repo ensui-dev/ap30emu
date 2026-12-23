@@ -34,6 +34,8 @@ enum {
     JOP_DPPLAIN,                                 /* ADDW / SUBW / MOVW / MOVT / SBFX / UBFX / BFI / BFC */  /* multiple loads / stores, same fast path */                      /* single loads / stores: inline RAM fast path, handler otherwise */
 };
 unsigned dc_jop(exec_fn fn);
+uint32_t ldst_regs_read(uint32_t h1, uint32_t h2);    /* registers an instruction reads (load-use timing) */
+bool ldst_next_reads(const core_t *c, uint32_t next, unsigned r);
 uint32_t dc_expand_imm(uint32_t h1, uint32_t h2);
 unsigned dc_it_step(core_t *c, uint32_t h1, uint32_t h2);   /* an instruction inside an IT block */          /* Thumb-2 modified immediate (no carry) */
 

@@ -186,6 +186,118 @@ static bool dp_op(core_t *c, unsigned op, uint32_t n, uint32_t m, bool sc, uint3
 }
 
 /* ---- out-of-line pieces: rare, or need register-list buffers ------------------------------------ */
+/* ---- load / store timing (MUNIX T10 R1 / R2, the Cortex-M3's pipelined load / store unit) -------------------------
+ * A single load costs 2 cycles + the region's wait states, 1 + the wait states when it follows a single load directly
+ * (the address phase overlaps the previous data phase) unless its address uses that load's register (T10 B1 1.24 /
+ * 2.26, H2 2.99 / 3.98 cycles at W = 0 / 1); +1 right after a store to the same word (H10); +1 when the next
+ * instruction reads the loaded register (H2, H10: the load-use stall, decided from the next instruction's encoding).
+ * A store with an immediate offset costs 1 cycle and hides its wait states (B2 1.11 / 1.26), with a register offset 3
+ * (H3 2.99 / 3.02: nothing pipelines after it). "Directly" = the instruction starts at the cycle the load / store
+ * ended (c->ls_end): any instruction between moves the clock on. ldst_next_reads is shared with the JITs, which
+ * decide it when compiling from the same instruction bits. */
+uint32_t ldst_regs_read(uint32_t h1, uint32_t h2)
+{
+    unsigned top = h1 >> 11;
+    if (top >= 0x1D) {                           /* 32-bit */
+        unsigned n = h1 & 0xF, m = h2 & 0xF, t = h2 >> 12;
+        uint32_t rn = n == 15 ? 0 : 1u << n, rm = 1u << m, rt = 1u << t;
+        switch (h1 >> 8) {
+        case 0xE8: case 0xE9:                    /* load / store multiple, dual, exclusive, table branch */
+            if ((h1 & 0xFFF0) == 0xE8D0) return rn | rm;                       /* TBB / TBH, LDREX* */
+            if (h1 & 0x0040) return rn | (BIT(h1, 4) ? 0 : rt | (1u << ((h2 >> 8) & 0xF)));   /* dual / exclusive */
+            return rn | (BIT(h1, 4) ? 0 : (h2 & 0x5FFF));                       /* STM: its list */
+        case 0xEA: case 0xEB: return rn | rm;    /* data processing, shifted register */
+        case 0xF8: case 0xF9:                    /* single loads / stores */
+            return rn | ((h2 & 0x0FC0) == 0 && !BIT(h1, 7) ? rm : 0) | (BIT(h1, 4) ? 0 : rt);
+        case 0xFA: return rn | rm;               /* data processing, register */
+        case 0xFB: return rn | rm | (t != 15 ? rt : 0) | (BIT(h1, 7) ? 1u << ((h2 >> 8) & 0xF) : 0);   /* multiplies */
+        default:
+            if (top >= 0x1E && !BIT(h2, 15)) return rn;                         /* immediate data processing */
+            if ((h1 & 0xFFE0) == 0xF380 && BIT(h2, 15)) return rn;              /* MSR */
+            return 0;
+        }
+    }
+    unsigned r0 = h1 & 7, r3 = (h1 >> 3) & 7, r6 = (h1 >> 6) & 7, r8 = (h1 >> 8) & 7;
+    switch (h1 >> 12) {
+    case 0x0: case 0x1:
+        if (top == 3) return (1u << r3) | (BIT(h1, 10) ? 0 : 1u << r6);        /* ADD / SUB register / imm3 */
+        return 1u << r3;                                                       /* shift by immediate */
+    case 0x2: case 0x3: return top == 4 ? 0 : 1u << r8;                       /* MOV / CMP / ADD / SUB imm8 */
+    case 0x4:
+        if ((h1 >> 10) == 0x10) return (1u << r0) | (1u << r3);               /* data processing */
+        if ((h1 >> 10) == 0x11) {                                              /* hi registers, BX */
+            unsigned m = (h1 >> 3) & 0xF, dn = (h1 & 7) | (BIT(h1, 7) << 3), op = (h1 >> 8) & 3;
+            return (1u << m) | (op < 2 ? 1u << dn : 0);
+        }
+        return 0;                                                              /* LDR literal */
+    case 0x5: return (1u << r3) | (1u << r6) | (BITS(h1, 11, 9) < 3 ? 1u << r0 : 0);   /* register offset */
+    case 0x6: case 0x7: case 0x8: return (1u << r3) | (BIT(h1, 11) ? 0 : 1u << r0);   /* immediate offset */
+    case 0x9: return (1u << 13) | (BIT(h1, 11) ? 0 : 1u << r8);              /* SP-relative */
+    case 0xA: return BIT(h1, 11) ? 1u << 13 : 0;                             /* ADD Rd, SP / ADR */
+    case 0xB:
+        switch ((h1 >> 8) & 0xF) {
+        case 0x0: return 1u << 13;                                             /* ADD / SUB SP */
+        case 0x1: case 0x3: case 0x9: case 0xB: return 1u << r0;               /* CBZ / CBNZ */
+        case 0x2: case 0xA: return 1u << r3;                                   /* extend, REV */
+        case 0x4: case 0x5: return (1u << 13) | (h1 & 0xFF) | (BIT(h1, 8) ? 1u << 14 : 0);   /* PUSH */
+        case 0xC: case 0xD: return 1u << 13;                                   /* POP */
+        default: return 0;
+        }
+    case 0xC: return (1u << r8) | (BIT(h1, 11) ? 0 : (h1 & 0xFF));           /* STM / LDM */
+    default: return 0;
+    }
+}
+
+bool ldst_next_reads(const core_t *c, uint32_t next, unsigned r)
+{
+    uint32_t o = next - c->fetch_base;
+    if (r > 14 || !c->fetch_size || o >= c->fetch_size - 1) return false;
+    uint16_t h1, h2 = 0;
+    memcpy(&h1, c->fetch_ptr + o, 2);
+    if ((h1 >> 11) >= 0x1D) {
+        if (o + 2 >= c->fetch_size - 1) return false;
+        memcpy(&h2, c->fetch_ptr + o + 2, 2);
+    }
+    return (ldst_regs_read(h1, h2) >> r) & 1;
+}
+
+/* after a single load of register t from addr through base n / offset m (0xFF: none): its cycles, the stamps set */
+static unsigned ld_cost(core_t *c, unsigned t, uint32_t addr, unsigned n, unsigned m, bool wide)
+{
+    unsigned k = 2;
+    if (c->cycles == c->ls_end) {
+        if (c->ls_load) { if (c->ls_rt != n && c->ls_rt != m) k = 1; }
+        else if ((addr >> 2) == c->ls_word) k++;
+    }
+    if (ldst_next_reads(c, c->r[15], t)) k++;
+    c->ls_load = 1;
+    c->ls_rt = (uint8_t)t;
+    c->ls_end = c->cycles + cpu_fetch_min(k + c->stall, wide, c->fetch_wait);
+    return k;
+}
+
+static unsigned st_cost(core_t *c, uint32_t addr, bool regoff, bool wide)
+{
+    unsigned k = regoff ? 3 : 1;
+    c->ls_load = 0;
+    c->ls_word = addr >> 2;
+    c->ls_end = c->cycles + cpu_fetch_min(k + c->stall, wide, c->fetch_wait);
+    return k;
+}
+
+/* a multiple load reads its words in one burst: the region's wait states once, not per word (T10 H9: PUSH + POP of 8
+ * registers 19.99 / 20.99 cycles at W = 0 / 1), when all of them lie in one of the core's RAM data regions (the
+ * accesses that cross to the other core's clock domain go through bus_access and keep their cost per word) */
+static void multi_wait_once(core_t *c, uint32_t a0, unsigned cnt)
+{
+    uint32_t bytes = 4u * cnt, o = a0 - c->data_base, o2 = a0 - c->data2_base;
+    unsigned w;
+    if (c->data_size && bytes <= c->data_size && o <= c->data_size - bytes) w = c->data_wait;
+    else if (c->data2_size && bytes <= c->data2_size && o2 <= c->data2_size - bytes) w = c->data2_wait;
+    else return;
+    c->stall -= (cnt - 1) * w;
+}
+
 static __attribute__((noinline)) unsigned pop16(core_t *c, uint32_t hw)
 {
     uint32_t list = (hw & 0xFF) | (BIT(hw, 8) << 15);
@@ -197,15 +309,16 @@ static __attribute__((noinline)) unsigned pop16(core_t *c, uint32_t hw)
             if (!mem_read(c, a, 4, &v[i])) return 0;
             a += 4;
         }
+    multi_wait_once(c, c->r[13], cnt);
     c->r[13] = a;
     for (unsigned i = 0; i < 15; i++)
         if (list & (1u << i))
             c->r[i] = v[i];
     if (list & 0x8000) {
         cpu_bx_write_pc(c, v[15]);
-        return 3 + cnt;
+        return 4 + cnt;
     }
-    return 1 + cnt;
+    return 2 + cnt;
 }
 
 static __attribute__((noinline)) unsigned ldm16(core_t *c, uint32_t hw)
@@ -218,12 +331,13 @@ static __attribute__((noinline)) unsigned ldm16(core_t *c, uint32_t hw)
             if (!mem_read(c, a, 4, &v[i])) return 0;
             a += 4;
         }
+    multi_wait_once(c, c->r[n], cnt);
     for (unsigned i = 0; i < 8; i++)
         if (hw & (1u << i))
             c->r[i] = v[i];
     if (!(hw & (1u << n)))
         c->r[n] = a;
-    return 1 + cnt;
+    return 2 + cnt;
 }
 
 /* ---- 16-bit instructions -------------------------------------------------------------------- */
@@ -393,9 +507,10 @@ static unsigned op16_09(core_t *c, uint32_t hw, uint32_t h2)
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     {                                 /* LDR literal */
     uint32_t v;
-    if (!mem_read(c, align4(c->insn_pc + 4) + (hw & 0xFF) * 4u, 4, &v)) return 0;
+    uint32_t a = align4(c->insn_pc + 4) + (hw & 0xFF) * 4u;
+    if (!mem_read(c, a, 4, &v)) return 0;
     c->r[BITS(hw, 10, 8)] = v;
-    return 2;
+    return ld_cost(c, BITS(hw, 10, 8), a, 0xFF, 0xFF, false);
     }
 }
 
@@ -410,15 +525,16 @@ static unsigned op16_0A(core_t *c, uint32_t hw, uint32_t h2)
     {                      /* load / store register offset */
     uint32_t a = c->r[rn] + c->r[rm], v;
     switch (BITS(hw, 11, 9)) {
-    case 0: return mem_write(c, a, 4, c->r[rd]) ? 2 : 0;
-    case 1: return mem_write(c, a, 2, c->r[rd]) ? 2 : 0;
-    case 2: return mem_write(c, a, 1, c->r[rd]) ? 2 : 0;
-    case 3: if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = sext(v, 8); return 2;
-    case 4: if (!mem_read(c, a, 4, &v)) return 0; c->r[rd] = v; return 2;
-    case 5: if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = v; return 2;
-    case 6: if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = v; return 2;
-    default: if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = sext(v, 16); return 2;
+    case 0: return mem_write(c, a, 4, c->r[rd]) ? st_cost(c, a, true, false) : 0;
+    case 1: return mem_write(c, a, 2, c->r[rd]) ? st_cost(c, a, true, false) : 0;
+    case 2: return mem_write(c, a, 1, c->r[rd]) ? st_cost(c, a, true, false) : 0;
+    case 3: if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = sext(v, 8); break;
+    case 4: if (!mem_read(c, a, 4, &v)) return 0; c->r[rd] = v; break;
+    case 5: if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = v; break;
+    case 6: if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = v; break;
+    default: if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = sext(v, 16); break;
     }
+    return ld_cost(c, rd, a, rn, rm, false);
     }
 }
 
@@ -430,7 +546,8 @@ static unsigned op16_0C(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t r;
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
-    return mem_write(c, c->r[rn] + BITS(hw, 10, 6) * 4u, 4, c->r[rd]) ? 2 : 0;
+    uint32_t a = c->r[rn] + BITS(hw, 10, 6) * 4u;
+    return mem_write(c, a, 4, c->r[rd]) ? st_cost(c, a, false, false) : 0;
 }
 
 static unsigned op16_0D(core_t *c, uint32_t hw, uint32_t h2)
@@ -441,7 +558,8 @@ static unsigned op16_0D(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t r;
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
-    { uint32_t v; if (!mem_read(c, c->r[rn] + BITS(hw, 10, 6) * 4u, 4, &v)) return 0; c->r[rd] = v; return 2; }
+    { uint32_t v, a = c->r[rn] + BITS(hw, 10, 6) * 4u; if (!mem_read(c, a, 4, &v)) return 0; c->r[rd] = v;
+      return ld_cost(c, rd, a, rn, 0xFF, false); }
 }
 
 static unsigned op16_0E(core_t *c, uint32_t hw, uint32_t h2)
@@ -452,7 +570,8 @@ static unsigned op16_0E(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t r;
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
-    return mem_write(c, c->r[rn] + BITS(hw, 10, 6), 1, c->r[rd]) ? 2 : 0;
+    uint32_t a = c->r[rn] + BITS(hw, 10, 6);
+    return mem_write(c, a, 1, c->r[rd]) ? st_cost(c, a, false, false) : 0;
 }
 
 static unsigned op16_0F(core_t *c, uint32_t hw, uint32_t h2)
@@ -463,7 +582,8 @@ static unsigned op16_0F(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t r;
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
-    { uint32_t v; if (!mem_read(c, c->r[rn] + BITS(hw, 10, 6), 1, &v)) return 0; c->r[rd] = v; return 2; }
+    { uint32_t v, a = c->r[rn] + BITS(hw, 10, 6); if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = v;
+      return ld_cost(c, rd, a, rn, 0xFF, false); }
 }
 
 static unsigned op16_10(core_t *c, uint32_t hw, uint32_t h2)
@@ -474,7 +594,8 @@ static unsigned op16_10(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t r;
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
-    return mem_write(c, c->r[rn] + BITS(hw, 10, 6) * 2u, 2, c->r[rd]) ? 2 : 0;
+    uint32_t a = c->r[rn] + BITS(hw, 10, 6) * 2u;
+    return mem_write(c, a, 2, c->r[rd]) ? st_cost(c, a, false, false) : 0;
 }
 
 static unsigned op16_11(core_t *c, uint32_t hw, uint32_t h2)
@@ -485,7 +606,8 @@ static unsigned op16_11(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t r;
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
-    { uint32_t v; if (!mem_read(c, c->r[rn] + BITS(hw, 10, 6) * 2u, 2, &v)) return 0; c->r[rd] = v; return 2; }
+    { uint32_t v, a = c->r[rn] + BITS(hw, 10, 6) * 2u; if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = v;
+      return ld_cost(c, rd, a, rn, 0xFF, false); }
 }
 
 static unsigned op16_12(core_t *c, uint32_t hw, uint32_t h2)
@@ -496,7 +618,8 @@ static unsigned op16_12(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t r;
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
-    return mem_write(c, c->r[13] + (hw & 0xFF) * 4u, 4, c->r[BITS(hw, 10, 8)]) ? 2 : 0;
+    uint32_t a = c->r[13] + (hw & 0xFF) * 4u;
+    return mem_write(c, a, 4, c->r[BITS(hw, 10, 8)]) ? st_cost(c, a, false, false) : 0;
 }
 
 static unsigned op16_13(core_t *c, uint32_t hw, uint32_t h2)
@@ -507,7 +630,8 @@ static unsigned op16_13(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t r;
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
-    { uint32_t v; if (!mem_read(c, c->r[13] + (hw & 0xFF) * 4u, 4, &v)) return 0; c->r[BITS(hw, 10, 8)] = v; return 2; }
+    { uint32_t v, a = c->r[13] + (hw & 0xFF) * 4u; if (!mem_read(c, a, 4, &v)) return 0; c->r[BITS(hw, 10, 8)] = v;
+      return ld_cost(c, BITS(hw, 10, 8), a, 13, 0xFF, false); }
 }
 
 static unsigned op16_14(core_t *c, uint32_t hw, uint32_t h2)
@@ -568,9 +692,10 @@ static unsigned op16_16(core_t *c, uint32_t hw, uint32_t h2)
         c->r[13] -= 4u * cnt;
         return 1 + cnt;
     }
-    if (op == 0x33) {                        /* CPS */
+    if (op == 0x33) {                        /* CPS: a CPSID + CPSIE pair takes 3 cycles (T10 H6C 3.00 / 3.13); the
+                                                second cycle is put on CPSIE [assumption: only the pair is measured] */
         cpu_cps(c, BIT(hw, 4), BIT(hw, 1), BIT(hw, 0));
-        return 1;
+        return BIT(hw, 4) ? 1 : 2;
     }
     if ((op & 0x7E) == 0x50) { c->r[rd] = __builtin_bswap32(c->r[rn]); return 1; }       /* REV */
     if ((op & 0x7E) == 0x52) {                                                           /* REV16 */
@@ -734,12 +859,13 @@ static __attribute__((noinline)) unsigned ldst_multiple(core_t *c, uint32_t h1, 
     uint32_t base = c->r[n], a = op == 1 ? base : base - 4u * cnt;
     uint32_t wb = op == 1 ? base + 4u * cnt : base - 4u * cnt;
     if (l) {
-        uint32_t v[16];
+        uint32_t v[16], a0 = a;
         for (unsigned i = 0; i < 16; i++)
             if (list & (1u << i)) {
                 if (!mem_read(c, a, 4, &v[i])) return 0;
                 a += 4;
             }
+        multi_wait_once(c, a0, cnt);
         if (w && !(list & (1u << n)))
             c->r[n] = wb;
         for (unsigned i = 0; i < 15; i++)
@@ -747,8 +873,9 @@ static __attribute__((noinline)) unsigned ldst_multiple(core_t *c, uint32_t h1, 
                 c->r[i] = v[i];
         if (list & 0x8000) {
             cpu_bx_write_pc(c, v[15]);
-            return 3 + cnt;
+            return 4 + cnt;
         }
+        return 2 + cnt;
     } else {
         if (list & 0x8000) return undef(c);
         for (unsigned i = 0; i < 15; i++)
@@ -981,7 +1108,8 @@ static __attribute__((noinline)) unsigned branch_misc(core_t *c, uint32_t h1, ui
         if (op == 0x3B) {                        /* misc control */
             switch (BITS(h2, 7, 4)) {
             case 2: c->excl_valid = false; return 1;     /* CLREX */
-            case 4: case 5: case 6: return 1;            /* DSB DMB ISB */
+            case 4: case 5: return 1;                    /* DSB DMB */
+            case 6: c->stall += c->fetch_wait; return 3; /* ISB: the pipeline refilled (T10 H5I 2.99 / 3.98) */
             default: return undef(c);
             }
         }
@@ -1011,7 +1139,7 @@ static __attribute__((noinline)) unsigned ldst_single(core_t *c, uint32_t h1, ui
     bool l = BIT(h1, 4), s = BIT(h1, 8);
     int bytes = 1 << size;
     uint32_t addr, wbaddr = 0;
-    bool wb = false;
+    bool wb = false, regoff = false;
     if (size == 3 || (!l && s)) return undef(c);
     if (n == 15) {                               /* literal */
         if (!l) return undef(c);
@@ -1027,6 +1155,7 @@ static __attribute__((noinline)) unsigned ldst_single(core_t *c, uint32_t h1, ui
         if (!p && !w) return undef(c);
     } else if (BITS(h2, 11, 6) == 0) {           /* register offset */
         addr = c->r[n] + (c->r[h2 & 0xF] << BITS(h2, 5, 4));
+        regoff = true;
     } else {
         return undef(c);
     }
@@ -1038,12 +1167,13 @@ static __attribute__((noinline)) unsigned ldst_single(core_t *c, uint32_t h1, ui
         if (s) v = sext(v, 8u * (unsigned)bytes);
         if (wb) c->r[n] = wbaddr;
         wr_load(c, t, v);
-        return t == 15 ? 4 : 2;
+        if (t == 15) return 4;
+        return ld_cost(c, t, addr, n == 15 ? 0xFF : n, regoff ? h2 & 0xF : 0xFF, true);
     }
     if (t == 15) return undef(c);
     if (!mem_write(c, addr, bytes, c->r[t])) return 0;
     if (wb) c->r[n] = wbaddr;
-    return 2;
+    return st_cost(c, addr, regoff, true);
 }
 
 static __attribute__((noinline)) unsigned dp_register(core_t *c, uint32_t h1, uint32_t h2)
@@ -1237,8 +1367,9 @@ static unsigned f_cmp_hi(core_t *c, uint32_t hw, uint32_t h2)
 static unsigned name(core_t *c, uint32_t h1, uint32_t h2) \
 { \
     uint32_t addr = c->r[h1 & 0xF] + (h2 & 0xFFF), v; \
-    if (load) { if (!mem_read(c, addr, bytes, &v)) return 0; c->r[h2 >> 12] = sx ? sext(v, 8u * bytes) : v; return 2; } \
-    return mem_write(c, addr, bytes, c->r[h2 >> 12]) ? 2 : 0; \
+    if (load) { if (!mem_read(c, addr, bytes, &v)) return 0; c->r[h2 >> 12] = sx ? sext(v, 8u * bytes) : v; \
+                return ld_cost(c, h2 >> 12, addr, h1 & 0xF, 0xFF, true); } \
+    return mem_write(c, addr, bytes, c->r[h2 >> 12]) ? st_cost(c, addr, false, true) : 0; \
 }
 LDST12(f_ldr12, 4, 1, 0) LDST12(f_ldrh12, 2, 1, 0) LDST12(f_ldrb12, 1, 1, 0) LDST12(f_ldrsh12, 2, 1, 1)
 LDST12(f_ldrsb12, 1, 1, 1) LDST12(f_str12, 4, 0, 0) LDST12(f_strh12, 2, 0, 0) LDST12(f_strb12, 1, 0, 0)

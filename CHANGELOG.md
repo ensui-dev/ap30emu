@@ -7,6 +7,16 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Load / store timing fitted to MUNIX T10's second device run (the interpreter and both JITs alike). A load costs
+  2 cycles, 1 right after another load unless its address uses that load's result; +1 when the next instruction
+  reads the loaded register; +1 right after a store to the same word; plus the SRAM's response cycle. A store costs
+  1 cycle (3 with a register offset), its wait hidden by the write buffer. POP / LDM pay the response cycle once
+  (2 + n + wait), PUSH / STM 1 + n. ISB 3 cycles + the refill; a CPSID + CPSIE pair 3. Per T10 row, cycles at 48 /
+  200 MHz, device / emulated: 8 loads 1.24 / 1.12, 2.26 / 2.12; 8 stores 1.11 / 1.00, 1.26 / 1.00; dependent loads
+  2.99 / 2.87, 3.98 / 3.87; PUSH + POP of 8 registers 19.99 / 19, 20.99 / 20 (was 26 at 200 MHz); load, add, store
+  5.87 / 5.87, 6.86 / 6.87; ISB 2.99 / 3, 3.98 / 4. Whole programs: MUNIX M2's core-to-core round trip 680 ticks
+  (device 726, before 641), M3's core-B start 34.4 us (36.2, before 32.8), M4D's DMA band 249.9 fps (247.5, before
+  262.4). Not modelled yet: code / data contention in one SRAM bank, back-to-back peripheral stores.
 * New hardware warning `loader-usb-off`: a reboot to the boot loader's USB mode (PMU_SYS_REG3 0x18AF, then
   SYSRESETREQ) with the USB clocks gated or held in reset. A software reset leaves the clock unit as it is, so the
   loader would find its USB dead; the stock reboot puts the clock gates and resets back first [inferred: MUNIX M13a

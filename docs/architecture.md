@@ -64,10 +64,16 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
   * across the bridge between the system domain and core B's (core A to HIGHRAM; core B to the system RAMs and
     every peripheral but its SCS): a + b x (the core's clock / the other side's clock) cycles per access, fitted
     per row (soc_cross_costs); those regions stay off the inline load / store paths.
-  Not modelled (no measurement yet to fit): load / store pipelining (the TRM's 1-cycle STR with an immediate
-  offset and LDR after LDR), barrier costs (T10's STR + DSB + ISB baseline is 2 / 4 cycles longer on the device),
-  code / data contention in one SRAM bank (T10 B3: about one fetch per code word extra), and whatever else makes
-  MUNIX M2's IPC round trip 12 % and T13's direct drawing ~25 % slower on the device than here.
+  * loads and stores (MUNIX T10 R2's page 5, exec.c ld_cost / st_cost, the same inline in both JITs): a single
+    load 2 + wait, 1 + wait right after a load unless its address uses that load's register; +1 right after a store
+    to the same word; +1 when the next instruction reads the loaded register (decided from its encoding). A store
+    with an immediate offset 1 cycle, its wait hidden; with a register offset 3. A multiple load 2 + n + the wait
+    once, a multiple store 1 + n. ISB 3 + the refill, a CPSID + CPSIE pair 3. "Right after" = the instruction
+    starts at the cycle the last single load / store ended (core_t.ls_end).
+  Not modelled yet: code / data contention in one SRAM bank (T10 B3 loads +0.6 / +1.2, H7 stores +1.1 / +1.5 at W
+  = 0 / 1; core B's start-up, whose bss lies in its code bank, comes out 25-60 % short), a core-A APB store waiting
+  for the previous one (H8 3.62 / 15.50 back to back, emulated 1), and 1-2 cycles per T10 pass around a run of loads
+  or stores.
 * Later, optional `--parallel`: core B on its own host thread with larger quanta (faster, not bit-reproducible).
 * Throttle: real time (GUI default) or as fast as possible (headless default).
 

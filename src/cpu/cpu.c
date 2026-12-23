@@ -951,6 +951,7 @@ void cpu_reset(core_t *c, uint32_t vtor)
     c->aircr_prigroup = 0; c->scr = 0; c->ccr = CCR_STKALIGN; c->shcsr = 0;
     c->cfsr = c->hfsr = c->mmfar = c->bfar = c->actlr = 0;
     c->syst_csr = 0; c->syst_rvr = 0; c->syst_cvr = 0; c->syst_base_time = now; c->syst_frac = 0;
+    c->ls_end = UINT64_MAX; c->ls_load = 0; c->ls_rt = 0xFF; c->ls_word = 0;
     c->excl_valid = false;
     c->event_reg = false;
     c->arb = true;
