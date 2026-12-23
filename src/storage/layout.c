@@ -324,7 +324,7 @@ static int build_dir(fatb_t *f, const char *path, uint32_t self, uint32_t parent
     return rc;
 }
 
-static uint64_t tree_bytes(const char *path, int depth)
+static uint64_t tree_bytes(const char *path, int depth, uint64_t slack)
 {
     DIR *dh = opendir(path);
     if (!dh) return 0;
@@ -336,18 +336,24 @@ static uint64_t tree_bytes(const char *path, int depth)
         snprintf(full, sizeof full, "%s/%s", path, de->d_name);
         struct stat st;
         if (stat(full, &st)) continue;
-        if (S_ISDIR(st.st_mode) && depth < 16) total += tree_bytes(full, depth + 1) + 65536;
-        else if (S_ISREG(st.st_mode)) total += (uint64_t)st.st_size + 32768;
+        if (S_ISDIR(st.st_mode) && depth < 16) total += tree_bytes(full, depth + 1, slack) + 2 * slack;
+        else if (S_ISREG(st.st_mode)) total += (uint64_t)st.st_size + slack;   /* the last cluster's unused part */
     }
     closedir(dh);
     return total;
 }
 
-uint64_t fat32_size_for_dir(const char *dir)
+uint64_t fat32_size_for_dir(const char *dir, unsigned cluster_bytes)
 {
-    uint64_t need = tree_bytes(dir, 0) * 5 / 4 + (64ull << 20);
+    /* each file and folder takes whole clusters: budget a cluster of slack each (at least 32 KiB, FAT32's
+     * largest); an exFAT card without a given cluster size gets 128 KiB clusters above 32 GiB */
     uint64_t size = 1ull << 30;                  /* at least 1 GiB, then powers of two */
-    while (size < need) size <<= 1;
+    for (;;) {
+        uint64_t c = cluster_bytes ? cluster_bytes : size > (32ull << 30) ? 131072 : 32768;
+        uint64_t need = tree_bytes(dir, 0, c < 32768 ? 32768 : c) * 5 / 4 + (64ull << 20);
+        if (size >= need) break;
+        size <<= 1;
+    }
     return size / SECTOR;
 }
 

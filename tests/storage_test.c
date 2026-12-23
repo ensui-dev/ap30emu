@@ -57,6 +57,21 @@ static int read_words(uint32_t *buf, unsigned nwords)
     return got == nwords && (rd(0x44) & 8) ? 0 : -1;
 }
 
+/* push nwords words base, base + 1, ... into the FIFO as it drains */
+static void push_words(unsigned nwords, uint32_t base)
+{
+    unsigned pushed = 0;
+    for (int i = 0; i < 100000 && pushed < nwords; i++) {
+        unsigned cnt = (rd(0x48) >> 17) & 0x1FFF;
+        while (cnt < 32 && pushed < nwords) { wr(0x200, base + pushed++); cnt++; }
+        if (pushed < nwords) run_us(2);
+    }
+}
+
+static unsigned cuts;
+static bool cut_torn;
+static void on_cut(void *ctx, sdcard_t *c, bool torn) { (void)ctx; (void)c; cuts++; cut_torn = torn; }
+
 int main(void)
 {
     char dir[256];
@@ -180,6 +195,101 @@ int main(void)
     bool warned = false;
     for (unsigned i = 0; i < e->nhwwarn; i++) if (!strcmp(e->hwwarn[i].key, "boot-area-write")) warned = true;
     CHECK(warned, "write below physical 0x2000 on the internal flash warns");
+
+    /* the busy phase after a write: STATUS data_busy, CMD13 reports prg without READY_FOR_DATA, then tran */
+    wr(0x44, 0xFFFF);
+    wr(0x20, 512);
+    cmd(24, 6, RESP | DATA | WRITE);
+    push_words(128, 0xB6000000u);
+    bool saw_busy = false, saw_prg = false;
+    for (int i = 0; i < 10000 && !(rd(0x44) & 8); i++) {
+        if (rd(0x48) & (1u << 9)) {
+            saw_busy = true;
+            cmd(13, rca << 16, RESP);
+            uint32_t st = rd(0x30);
+            if (((st >> 9) & 15) == 7 && !(st & (1u << 8))) saw_prg = true;
+        }
+        run_us(10);
+    }
+    CHECK(saw_busy && saw_prg, "CMD24: data_busy while programming, CMD13 state prg, READY_FOR_DATA clear");
+    cmd(13, rca << 16, RESP);
+    CHECK(((rd(0x30) >> 9) & 15) == 4 && (rd(0x30) & (1u << 8)) && !(rd(0x48) & (1u << 9)),
+          "CMD24: tran and READY_FOR_DATA once DAT0 is released");
+
+    /* CMD25 without auto stop: the card stays in rcv until CMD12, then programs (busy) */
+    wr(0x44, 0xFFFF);
+    wr(0x20, 1024);
+    cmd(25, 10, RESP | DATA | WRITE);
+    push_words(256, 0xCA000000u);
+    for (int i = 0; i < 10000 && !(rd(0x44) & 8); i++) run_us(10);
+    cmd(13, rca << 16, RESP);
+    CHECK(((rd(0x30) >> 9) & 15) == 6, "CMD25: rcv after the blocks (no auto stop)");
+    cmd(12, 0, RESP | STOP);
+    cmd(13, rca << 16, RESP);
+    CHECK(((rd(0x30) >> 9) & 15) == 7, "CMD25: CMD12 -> prg");
+    for (int i = 0; i < 1000 && (rd(0x48) & (1u << 9)); i++) run_us(10);
+    cmd(13, rca << 16, RESP);
+    disk_read(d, 11, sect, 1);
+    CHECK(((rd(0x30) >> 9) & 15) == 4 && sect[127] == 0xCA0000FFu, "CMD25: tran after the busy, both blocks written");
+
+    /* a write command sent without CMD bit 10: no data moves, data read timeout, a warning */
+    wr(0x44, 0xFFFF);
+    wr(0x20, 512);
+    cmd(24, 20, RESP | DATA);
+    for (int i = 0; i < 100 && !(rd(0x44) & 8); i++) run_us(10);
+    warned = false;
+    for (unsigned i = 0; i < e->nhwwarn; i++) if (!strcmp(e->hwwarn[i].key, "sd-cmd-direction")) warned = true;
+    disk_read(d, 20, sect, 1);
+    CHECK(warned && (rd(0x44) & (1u << 9)) && sect[0] == 20u * 0x10000, "CMD24 without read_write: DRTO, warning, "
+          "nothing written");
+    cmd(12, 0, RESP | STOP);
+    for (int i = 0; i < 1000 && (rd(0x48) & (1u << 9)); i++) run_us(10);
+
+    /* power cut 100 bytes into the second block of a CMD25: block 1 written, block 2 torn, the rest lost */
+    wr(0x44, 0xFFFF);
+    card.torn_mode = SDCARD_TORN_ECC;
+    card.cut_at = card.bytes_in + 512 + 100;
+    card.on_cut = on_cut;
+    wr(0x20, 2048);
+    cmd(25, 30, RESP | DATA | WRITE | AUTOSTOP);
+    push_words(512, 0xD0000000u);
+    for (int i = 0; i < 200; i++) run_us(10);
+    uint32_t s30[128], s31[128], s32[128];
+    disk_read(d, 30, s30, 1);
+    disk_read(d, 31, s31, 1);
+    disk_read(d, 32, s32, 1);
+    CHECK(cuts == 1 && cut_torn && card.dead, "power cut: on_cut once, in the middle of a sector");
+    CHECK(s30[127] == 0xD000007Fu && s31[24] == 0xD0000098u && s31[25] == 31u * 0x10000 + 25 &&
+          s32[0] == 32u * 0x10000, "power cut: block 1 new, block 2 new for 100 bytes then old, block 3 untouched");
+
+    /* ECC mode: the torn sector reads back as an error until written again (the card as after power-on + init) */
+    for (int i = 0; i < 1000 && (rd(0x48) & (1u << 10)); i++) run_us(10);
+    card.dead = false;
+    card.state = 4;
+    card.data_dir = DATA_NONE;
+    wr(0x44, 0xFFFF);
+    wr(0x14, 0x00100040);                        /* data timeout 0x1000 card clocks */
+    wr(0x20, 512);
+    uint32_t r17 = cmd(17, 31, RESP | DATA);
+    uint32_t resp17 = rd(0x30);
+    for (int i = 0; i < 1000 && !(rd(0x44) & 8); i++) run_us(10);
+    CHECK(!(r17 & (1u << 8)) && (resp17 & (1u << 19)) && (rd(0x44) & (1u << 9)) && (rd(0x44) & 8) &&
+          ((rd(0x48) >> 17) & 0x1FFF) == 0, "ECC: CMD17 of the torn sector: R1 bit 19, DRTO, DTO, no data");
+    wr(0x44, 0xFFFF);
+    cmd(17, 30, RESP | DATA);
+    CHECK(read_words(buf, 128) == 0 && buf[127] == 0xD000007Fu, "ECC: the sector before it reads normally");
+    wr(0x44, 0xFFFF);
+    cmd(24, 31, RESP | DATA | WRITE);
+    push_words(128, 0xE1000000u);
+    for (int i = 0; i < 10000 && !(rd(0x44) & 8); i++) run_us(10);
+    wr(0x44, 0xFFFF);
+    cmd(17, 31, RESP | DATA);
+    CHECK(!(rd(0x30) & (1u << 19)) && read_words(buf, 128) == 0 && buf[0] == 0xE1000000u,
+          "ECC: written again, the sector reads back");
+    wr(0x14, 0xFFFFFF40u);
+
+    sdcard_power_cycle(&card);
+    CHECK(!card.dead && card.state == 0, "power cut: the card comes back idle at power-on");
 
     CHECK(disk_save_overlay(d, cow, err, sizeof err) == 0, "overlay saved");
     disk_t *d2 = disk_new("test", 8192);

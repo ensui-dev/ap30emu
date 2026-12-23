@@ -44,6 +44,7 @@ typedef struct mshc {
     uint32_t word, word_bytes;                   /* partial word on the card side */
     bool auto_stop, first_block;
     bool dto_wait;                               /* DMA read: the card is done, the DMAC still drains the FIFO */
+    bool drto_wait;                              /* the card sends nothing (unreadable sector): data read timeout due */
     unsigned cmd_index;
     event_t cmd_ev, data_ev, busy_ev;
     bool identified;                             /* the card left identification (CMD3 done) */
@@ -209,6 +210,8 @@ static void busy_end(emu_t *e, void *arg)
     (void)e;
     m->data_busy = false;
     if (m->data_dir == DATA_WRITE && m->data_left == 0 && m->data_active) data_done(m);
+    sdcard_t *c = card(m);
+    if (c) sdcard_prog_done(c);                  /* DAT0 high: the card is back in tran */
 }
 
 /* move up to 8 words between card and FIFO per event at the bus rate */
@@ -226,6 +229,22 @@ static void data_tick(emu_t *e, void *arg)
     unsigned words = 0;
     uint64_t bits = 0;
     emu_time_t gap = 0;
+    if (m->data_dir == DATA_READ && m->drto_wait) {   /* the data timeout ran out: DRTO, then data transfer over */
+        m->drto_wait = false;
+        m->rintsts |= R_DRTO;
+        m->data_left = 0;
+        if (c->data_dir == DATA_READ && !c->multi) sdcard_data_end(c);
+        data_done(m);
+        dma_kick(m, e->now);
+        return;
+    }
+    if (m->data_dir == DATA_READ && c->ecc_fail) {
+        /* an unreadable block (--power-cut-torn ecc): no start bit on DAT, the controller's data timeout runs:
+         * TMOUT[31:8] card clocks (TRM ch. 10 TMOUT) */
+        m->drto_wait = true;
+        data_schedule(m, e->now + cycles_ps(m, m->tmout >> 8));
+        return;
+    }
     if (m->data_dir == DATA_READ) {
         while (words < 8 && m->data_left && m->fcount < FIFO_WORDS) {
             uint32_t w = 0;
@@ -233,6 +252,14 @@ static void data_tick(emu_t *e, void *arg)
             for (unsigned i = 0; i < n; i++) {
                 uint8_t b = 0xFF;
                 if (!sdcard_read_byte(c, &b)) {
+                    if (c->ecc_fail) {           /* the next block of a CMD18 is unreadable: wait for the timeout */
+                        m->drto_wait = true;
+                        data_schedule(m, e->now + cycles_ps(m, m->tmout >> 8));
+                        fifo_flags(m);
+                        update_irq(m);
+                        dma_kick(m, e->now);
+                        return;
+                    }
                     m->rintsts |= R_DRTO;
                     warn_once(m, 5, "sd-data-timeout", "the card sent no data (read past a single block or after stop)");
                     m->data_left = n;
@@ -297,7 +324,7 @@ static void start_data(mshc_t *m, int dir, emu_time_t now)
     m->data_dir = dir;
     m->data_left = m->bytcnt;
     m->tcbcnt = 0;
-    m->dto_wait = false;
+    m->dto_wait = m->drto_wait = false;
     if (dir == DATA_READ) {
         m->tbbcnt = 0;
         sdcard_t *c = card(m);                   /* read access time of the first block (set in main.c) */
@@ -341,7 +368,16 @@ static void cmd_done(emu_t *e, void *arg)
         m->data_busy = true;
         event_schedule(e, &m->busy_ev, e->now + 20 * PS_PER_US);
     }
-    if (data && rt != RESP_NONE && dd != DATA_NONE) start_data(m, dd, e->now);
+    if (data && rt != RESP_NONE && dd != DATA_NONE && ((cmd >> 10) & 1) != (dd == DATA_WRITE)) {
+        /* CMD bit 10 read_write sets the direction the controller moves data in (TRM ch. 10 CMD): a read command
+         * sent as a write waits for a CRC status the card never sends, a write sent as a read for data the card
+         * never sends; no data moves, the card stays in its data state until a stop */
+        emu_hwwarn(e, "sd-cmd-direction", "%s: CMD%u with CMD bit 10 (read_write) = %u, but the card %s: no data "
+                   "moves, the transfer ends with %s", m->name, idx, (cmd >> 10) & 1,
+                   dd == DATA_WRITE ? "waits for write data" : "sends read data",
+                   dd == DATA_WRITE ? "a data read timeout" : "a data CRC error");
+        m->rintsts |= (dd == DATA_WRITE ? R_DRTO : R_DCRC) | R_DTO;
+    } else if (data && rt != RESP_NONE && dd != DATA_NONE) start_data(m, dd, e->now);
     else if (data && !(m->rintsts & R_RTO)) {
         m->rintsts |= R_DRTO;                    /* data expected but the card started none */
         m->rintsts |= R_DTO;
@@ -433,7 +469,7 @@ static void mshc_reset_state(mshc_t *m)
     event_cancel(m->soc->emu, &m->cmd_ev);
     event_cancel(m->soc->emu, &m->data_ev);
     event_cancel(m->soc->emu, &m->busy_ev);
-    m->cmd_busy = m->data_active = m->data_busy = m->dto_wait = false;
+    m->cmd_busy = m->data_active = m->data_busy = m->dto_wait = m->drto_wait = false;
     m->fhead = m->fcount = 0;
     m->cmd &= ~(1u << 31);
 }

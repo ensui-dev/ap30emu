@@ -66,6 +66,15 @@ static const char USAGE[] =
         "  --export-sd FILE / --export-emmc FILE   at exit, write the card / internal flash as seen by the\n"
         "                      firmware (base + its writes) to a sparse raw image\n"
         "  --profile FILE      write core A / B PC samples (every 997 running cycles) as 'core pc' lines\n"
+        "  --power-cut DEV:N[b]  cut the power after the firmware wrote N sectors (N bytes with 'b') to DEV\n"
+        "                      (internal or sd, counted from the start of the run), then power on again: the\n"
+        "                      sector in progress keeps the bytes it received over its old contents, the rest of the\n"
+        "                      transfer is lost, RAM is cleared and the firmware boots anew (repeatable, at most 8)\n"
+        "  --power-cut-torn MODE  what a sector torn by a power cut holds: mix (default: the bytes received\n"
+        "                      over the old contents), old (the old contents) or ecc (unreadable until written again:\n"
+        "                      reads get R1 bit 19 ERROR and no data, the host's data timeout runs out)\n"
+        "  --write-log FILE    write each write command's sectors as 'time device first-sector count' lines\n"
+        "                      (physical sectors of the card or the internal flash)\n"
         "  --persist DIR       keep what the firmware writes in DIR/internal.cow and DIR/microsd-<card>.cow\n"
         "                      (one per card) across runs\n"
         "                      (backing files are never written; without --persist writes vanish at exit)\n"
@@ -79,7 +88,8 @@ static const char USAGE[] =
         "  --dump-on-exit FILE write the panel picture when the run ends\n"
         "  --gif FILE          record the screen as an animated GIF, 25 frames per emulated second (headless)\n"
         "  --dump-every T:PREFIX  write the panel picture every T of emulated time as PREFIXnnnnnn.png\n"
-        "                      (T = scan: at the end of every panel scan pass)\n"
+        "                      (T = scan: at the end of every panel scan pass); dumps show the panel's memory\n"
+        "                      whether the backlight is on or not (the log says when it goes off / on)\n"
         "  --no-jit            interpreter only (default on x86-64 and ARM64: hot code is compiled to host code)\n"
         "  --jit-hot N         compile a block after N arrivals (default 8; 1 = at once, for testing the JIT)\n"
         "  --ram-init MODE     RAM at power-on: zero (default) or random[:SEED] (noise, as on a device: finds\n"
@@ -154,6 +164,50 @@ static int check_image(const char *path, char *msg, size_t n)
     return 0;
 }
 
+/* --power-cut / --write-log: per card, the cuts still to come and the write command being logged */
+typedef struct {
+    emu_t *e;
+    FILE *log;
+    const char *dev;
+    uint64_t cuts[8];                            /* thresholds in bytes of write data, ascending */
+    unsigned ncuts, next;
+    uint64_t run_lba, run_n;
+    emu_time_t run_t;
+} storage_hooks_t;
+
+static void hooks_flush(storage_hooks_t *h)
+{
+    if (h->log && h->run_n)
+        fprintf(h->log, "%.6f %s 0x%08llx %llu\n", (double)h->run_t / PS_PER_S, h->dev,
+                (unsigned long long)h->run_lba, (unsigned long long)h->run_n);
+    h->run_n = 0;
+}
+
+static void hook_write(void *ctx, sdcard_t *c, uint64_t lba)
+{
+    storage_hooks_t *h = ctx;
+    if (!h->log) return;
+    if (c->blocks_done == 0 || !h->run_n || lba != h->run_lba + h->run_n) {    /* a new command, or not contiguous */
+        hooks_flush(h);
+        h->run_lba = lba;
+        h->run_t = emu_now(h->e);
+    }
+    if (lba >= h->run_lba + h->run_n) h->run_n = lba - h->run_lba + 1;
+}
+
+static void hook_cut(void *ctx, sdcard_t *c, bool torn)
+{
+    storage_hooks_t *h = ctx;
+    hooks_flush(h);
+    if (h->log) fprintf(h->log, "# %.6f %s power cut%s\n", (double)emu_now(h->e) / PS_PER_S, h->dev,
+                        torn ? ": the last sector torn" : "");
+    emu_log(h->e, LOG_INFO, "power cut (--power-cut %s): after %llu bytes of write data (%llu sectors written), %s; "
+            "powering on again", h->dev, (unsigned long long)c->bytes_in, (unsigned long long)c->writes,
+            torn ? "the sector in progress torn" : "at a sector boundary");
+    emu_request_power_cycle(h->e, "power cut");
+    if (++h->next < h->ncuts) c->cut_at = h->cuts[h->next];
+}
+
 static bool parse_time(const char *s, emu_time_t *out)
 {
     char *end;
@@ -216,6 +270,9 @@ int main(int argc, char **argv)
     emu_time_t seq_every = 0, seq_next = 0;
     unsigned seq_n = 0;
     bool seq_scan = false;
+    static storage_hooks_t hooks[2] = { { .dev = "sd" }, { .dev = "internal" } };
+    const char *write_log = 0;
+    int torn_mode = SDCARD_TORN_MIX;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -262,6 +319,29 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--export-sd") && v) { export_path[0] = v; i++; }
         else if (!strcmp(a, "--export-emmc") && v) { export_path[1] = v; i++; }
         else if (!strcmp(a, "--persist") && v) { persist = v; i++; }
+        else if (!strcmp(a, "--write-log") && v) { write_log = v; i++; }
+        else if (!strcmp(a, "--power-cut-torn") && v) {
+            if (!strcmp(v, "mix")) torn_mode = SDCARD_TORN_MIX;
+            else if (!strcmp(v, "old")) torn_mode = SDCARD_TORN_OLD;
+            else if (!strcmp(v, "ecc")) torn_mode = SDCARD_TORN_ECC;
+            else return fail("--power-cut-torn: mix, old or ecc, not \"%s\"", v);
+            i++;
+        }
+        else if (!strcmp(a, "--power-cut") && v) {
+            const char *colon = strchr(v, ':');
+            int k = !colon ? -1 : !strncmp(v, "internal:", 9) ? 1 : !strncmp(v, "sd:", 3) ? 0 : -1;
+            char *end;
+            unsigned long long n = colon ? strtoull(colon + 1, &end, 0) : 0;
+            if (k < 0 || !n || end == colon + 1 || (*end && strcmp(end, "b")))
+                return fail("--power-cut: internal:N or sd:N (sectors) or N followed by 'b' (bytes), not \"%s\"", v);
+            storage_hooks_t *h = &hooks[k];
+            if (h->ncuts == 8) return fail("--power-cut: at most 8 per device");
+            uint64_t at = *end ? n : n * 512;
+            if (h->ncuts && at <= h->cuts[h->ncuts - 1])
+                return fail("--power-cut: give a device's cuts in ascending order (\"%s\")", v);
+            h->cuts[h->ncuts++] = at;
+            i++;
+        }
         else if (!strcmp(a, "--trace-pc") && v) { trace_pcs = v; i++; }
         else if (!strcmp(a, "--trace-dev") && v) { trace_devs = v; i++; }
         else if (!strcmp(a, "--usbip") && v) { usbip_addr = v; i++; }
@@ -446,7 +526,7 @@ bad:
         disks[0] = disk_new("microSD", n);
         if (disk_add_file(disks[0], 0, sd_path, 0, n, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
     } else if (sd_dir) {
-        uint64_t n = fat32_size_for_dir(sd_dir);
+        uint64_t n = fat32_size_for_dir(sd_dir, sd_exfat ? sd_cluster : 0);
         unsigned nfiles = 0;
         disks[0] = disk_new("microSD", n);
         int brc = sd_exfat ? exfat_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, sd_cluster, derr, sizeof derr, &nfiles)
@@ -476,6 +556,12 @@ bad:
         }
         sdcard_init(&cards[k], k ? "internal" : "microsd", disks[k]);
         if (k) sdcard_set_ap30_internal(&cards[k]);
+        hooks[k].e = e;
+        cards[k].cb_ctx = &hooks[k];
+        cards[k].on_cut = hook_cut;
+        cards[k].on_write = hook_write;
+        if (hooks[k].ncuts) cards[k].cut_at = hooks[k].cuts[0];
+        cards[k].torn_mode = (uint8_t)torn_mode;
         /* Read timing. The internal flash: 100 us before a command's first block (MUNIX M6a R1: CMD17 185 / 160 us at
          * 24 / 48 MHz, emulated 183 / 175) and 3 us between blocks (M6b R1's DMA rate, 19.8 MB/s for 16 x 256
          * sectors; T11 at 256 sectors spinning: 19696 KiB/s measured, 19692 emulated). The microSD (the 512 GB card
@@ -527,6 +613,12 @@ bad:
             e->core[k].trace_pc[e->core[k].ntrace++] = (uint32_t)a & ~1u;
         }
         p = *end == ',' ? end + 1 : end;
+    }
+    if (write_log) {
+        FILE *wl = fopen(write_log, "w");
+        if (!wl) return fail("cannot write the write log '%s' (--write-log): %s", write_log, strerror(errno));
+        fprintf(wl, "# time_s device first_sector sectors (one line per write command)\n");
+        hooks[0].log = hooks[1].log = wl;
     }
     FILE *gt = 0;
     if (gpio_trace) {
@@ -623,6 +715,7 @@ bad:
     if (gif_path && !(gif = gif_open(gif_path, SCREEN_W, SCREEN_H))) return fail("%s: cannot write", gif_path);
     uint64_t wall0 = compat_monotonic_ns();
     emu_time_t emu0 = e->now;
+    bool was_lit = false;
     while (!e->stop && e->now < until) {
         emu_time_t step = e->now + PS_PER_MS;
         if (usbip) {                             /* a real computer on the other end: keep to wall time */
@@ -636,6 +729,12 @@ bad:
         if (gif && gif_next > e->now && gif_next < step) step = gif_next;
         if (seq_prefix && seq_next < step) step = seq_next > e->now ? seq_next : e->now;
         emu_run(e, step < until ? step : until);
+        {   /* the panel picture in dumps is its memory, lit or not: say when the screen goes dark / lights up */
+            bool lit = !board_powered_off(s->board) && board_backlight(s->board) > 0;
+            if (lit != was_lit) emu_log(e, LOG_INFO, "board: backlight %s", lit ? "on" : "off (the screen is dark; "
+                                        "frame dumps still show the panel's memory)");
+            was_lit = lit;
+        }
         if (seq_prefix && seq_next <= e->now) {
             char path[4096];
             snprintf(path, sizeof path, "%s%06u.png", seq_prefix, seq_n++);
@@ -698,6 +797,11 @@ bad:
         emu_log(e, LOG_INFO, "audio: %llu frames from I2S1, %llu audible%s", (unsigned long long)frames,
                 (unsigned long long)audible, wav_path ? " (the WAV file holds all frames, silent gaps included)" : "");
     audio_close(audio);
+    if (hooks[0].log) {
+        hooks_flush(&hooks[0]);
+        hooks_flush(&hooks[1]);
+        fclose(hooks[0].log);
+    }
     for (int k = 0; k < 2; k++) {
         emu_log(e, LOG_INFO, "%s: %llu sectors read, %llu written%s", disk_name(disks[k]),
                 (unsigned long long)cards[k].reads, (unsigned long long)cards[k].writes,

@@ -71,5 +71,7 @@ void emu_core_woken(emu_t *e, core_t *c);
 
 /* system reset request (AIRCR.SYSRESETREQ, watchdog, CRU global reset) */
 void emu_request_reset(emu_t *e, const char *why);
+/* the same as a power cut and power-on: RAM loses its contents, the cards restart (--power-cut) */
+void emu_request_power_cycle(emu_t *e, const char *why);
 
 #endif

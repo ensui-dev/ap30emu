@@ -13,6 +13,9 @@
 
 enum { RESP_NONE, RESP_SHORT, RESP_LONG };
 enum { DATA_NONE, DATA_READ, DATA_WRITE };
+/* a torn sector after a power cut: the bytes received over the old contents, the old contents, or unreadable
+ * (reads end without data, R1 bit 19 ERROR) until it is written again */
+enum { SDCARD_TORN_MIX, SDCARD_TORN_OLD, SDCARD_TORN_ECC };
 
 typedef struct sdcard {
     disk_t *disk;
@@ -37,6 +40,18 @@ typedef struct sdcard {
     uint64_t block_gap_ps;                       /* card-side pause before each further block of a multi-block read */
     uint64_t access_ps[2];                       /* read access time of the first block: default / high speed mode */
     uint32_t access_clk;                         /* + this many card clocks (the SD spec's NSAC part) */
+    /* power cut (--power-cut): after cut_at bytes of write data (0 = none) the card loses power: the sector in
+     * progress keeps the bytes it received over its old contents, everything after is lost; then on_cut runs */
+    uint64_t bytes_in, cut_at;
+    bool dead;
+    uint8_t torn_mode;                           /* SDCARD_TORN_*: what the sector in progress holds after a cut */
+    bool ecc_fail;                               /* the last block load hit an unreadable sector */
+    unsigned nbad;
+    uint64_t bad[16];                            /* torn sectors that read back as uncorrectable (SDCARD_TORN_ECC) */
+    void (*on_cut)(void *ctx, struct sdcard *c, bool torn);
+    /* each sector written (--write-log) */
+    void (*on_write)(void *ctx, struct sdcard *c, uint64_t lba);
+    void *cb_ctx;
 } sdcard_t;
 
 void sdcard_init(sdcard_t *c, const char *name, disk_t *d);
@@ -50,5 +65,7 @@ bool sdcard_read_byte(sdcard_t *c, uint8_t *b);
 bool sdcard_write_byte(sdcard_t *c, uint8_t b);
 /* the host ended the data phase (block count reached / stop command) */
 void sdcard_data_end(sdcard_t *c);
+/* the card's busy phase after a write / erase ended (DAT0 high again): prg -> tran */
+void sdcard_prog_done(sdcard_t *c);
 
 #endif

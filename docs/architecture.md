@@ -92,6 +92,17 @@ with `--strict`):
 
 ## 5. Storage (official firmware)
 * SD/MMC host model (both controllers) and an SD-protocol card model for the internal SD-NAND and the microSD.
+* Writes (both controllers): CMD24 / CMD25 (+ CMD12 or auto stop) with CMD bit 10 read_write set, data from the
+  TX FIFO by PIO or DMA, then the card's programming busy: STATUS bit 9 data_busy, CMD13 reporting state prg with
+  READY_FOR_DATA clear, data transfer over once DAT0 is released [?: 250 us per write command after its last block;
+  no busy between the blocks of a CMD25; no device measurement yet]. A data command whose bit 10 disagrees with the
+  card moves no data (hardware warning `sd-cmd-direction`). The written sectors land in the overlay (`--persist`,
+  `--export-sd` / `--export-emmc`); `--write-log FILE` lists each write command's sectors.
+* `--power-cut internal:N` / `sd:N` (sectors, or bytes with a `b` suffix, counted from the start of the run): the
+  card loses power at that point. The sector in progress keeps the bytes it received over its old contents, the
+  rest of the transfer is lost; then a power-on reset: RAM cleared (or noise with `--ram-init random`), the cards
+  back to idle, the firmware boots again within the same run. A real card's flash translation layer may also leave
+  the torn sector old, new or unreadable, or disturb other sectors [not modelled].
 * **Backing files are never written:** read-only base + copy-on-write overlay (in memory by default, or a sparse
   overlay file with `--persist DIR`); this covers the firmware's own updater too.
 * Internal storage: the user's own full dump, or a layout built at run time (the `.IMG` in FW1 / FW2, a FAT32 user

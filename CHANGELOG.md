@@ -7,6 +7,17 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Headless runs log when the backlight goes off and on ("board: backlight off (the screen is dark; frame dumps still
+  show the panel's memory)"): `--dump-every` and script dumps show the panel's memory either way, so a screen that
+  timed out looked frozen (V1.8.3 turns it off about 60 s after start-up or the last key; A and the D-pad then do
+  nothing, Power wakes it).
+* SD writes: a card in its programming busy after a write or erase reports state prg (READY_FOR_DATA clear) to
+  CMD13 until DAT0 is released (it went straight back to tran); a data command whose CMD bit 10 (read_write)
+  disagrees with the card moves no data and ends with a data timeout / CRC error (hardware warning
+  `sd-cmd-direction`). New `--write-log FILE`: one line per write command (time, device, first sector, count).
+  New `--power-cut internal:N` / `sd:N[b]`: the power fails after N sectors (or bytes) of write data, the sector in
+  progress torn, and the machine powers on again with RAM cleared, to test a file system or settings store across
+  power loss.
 * Load / store timing fitted to MUNIX T10's second device run (the interpreter and both JITs alike). A load costs
   2 cycles, 1 right after another load unless its address uses that load's result; +1 when the next instruction
   reads the loaded register; +1 right after a store to the same word; plus the SRAM's response cycle. A store costs

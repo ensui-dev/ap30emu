@@ -207,6 +207,12 @@ void emu_request_reset(emu_t *e, const char *why)
     snprintf(e->reset_why, sizeof e->reset_why, "%s", why);
 }
 
+void emu_request_power_cycle(emu_t *e, const char *why)
+{
+    emu_request_reset(e, why);
+    e->reset_power = true;
+}
+
 /* ---- scheduler -------------------------------------------------------------------------- */
 emu_t *emu_new(void)
 {
@@ -275,10 +281,11 @@ void emu_run(emu_t *e, emu_time_t until)
         }
         emu_events_until(e, e->now);
         if (e->reset_pending) {
-            e->reset_pending = false;
+            bool power = e->reset_power;
+            e->reset_pending = e->reset_power = false;
             e->resets++;
-            emu_log(e, LOG_INFO, "system reset (%s)", e->reset_why);
-            soc_reset(e->soc, false);
+            emu_log(e, LOG_INFO, "%s (%s)", power ? "power-on reset" : "system reset", e->reset_why);
+            soc_reset(e->soc, power);
         }
     }
 }
@@ -312,6 +319,7 @@ void emu_state(st_t *st, emu_t *e)
     st_bytes(st, "emu resets", &e->resets, sizeof e->resets);
     st_bytes(st, "emu reset", &e->reset_pending, sizeof e->reset_pending);
     st_bytes(st, "emu reset why", e->reset_why, sizeof e->reset_why);
+    st_bytes(st, "emu reset power", &e->reset_power, sizeof e->reset_power);
     st_bytes(st, "emu hwwarn", e->hwwarn, sizeof e->hwwarn);
     st_bytes(st, "emu nhwwarn", &e->nhwwarn, sizeof e->nhwwarn);
 }

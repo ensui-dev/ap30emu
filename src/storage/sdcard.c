@@ -10,6 +10,7 @@ enum { ST_IDLE, ST_READY, ST_IDENT, ST_STBY, ST_TRAN, ST_DATA, ST_RCV, ST_PRG, S
 #define R1_OUT_OF_RANGE     (1u << 31)
 #define R1_APP_CMD          (1u << 5)
 #define R1_READY_FOR_DATA   (1u << 8)
+#define R1_ERROR            (1u << 19)
 
 void sdcard_init(sdcard_t *c, const char *name, disk_t *d)
 {
@@ -49,11 +50,14 @@ void sdcard_power_cycle(sdcard_t *c)
     c->acmd41_polls = 0;
     c->status_err = 0;
     c->data_dir = DATA_NONE;
+    c->dead = c->ecc_fail = false;               /* torn sectors stay unreadable until written */
 }
 
 static uint32_t r1(sdcard_t *c)
 {
-    uint32_t v = c->status_err | ((uint32_t)c->state << 9) | R1_READY_FOR_DATA | (c->app_cmd ? R1_APP_CMD : 0);
+    /* READY_FOR_DATA is clear while the card programs (state prg, DAT0 busy) */
+    uint32_t v = c->status_err | ((uint32_t)c->state << 9) | (c->state == ST_PRG ? 0 : R1_READY_FOR_DATA) |
+                 (c->app_cmd ? R1_APP_CMD : 0);
     c->status_err = 0;
     return v;
 }
@@ -130,10 +134,23 @@ static void start_ext(sdcard_t *c, const uint8_t *data, unsigned len)
     c->state = ST_DATA;
 }
 
+static int bad_index(const sdcard_t *c, uint64_t lba)
+{
+    for (unsigned i = 0; i < c->nbad; i++) if (c->bad[i] == lba) return (int)i;
+    return -1;
+}
+
 static bool load_block(sdcard_t *c)
 {
     if (c->lba >= disk_sectors(c->disk)) {
         c->status_err |= R1_OUT_OF_RANGE;
+        return false;
+    }
+    c->ecc_fail = false;
+    if (bad_index(c, c->lba) >= 0) {             /* uncorrectable: no data, the error in the next R1 */
+        c->ecc_fail = true;
+        c->status_err |= R1_ERROR;
+        c->blk_len = c->blk_pos = 0;
         return false;
     }
     disk_read(c->disk, c->lba, c->blk, 1);
@@ -248,7 +265,11 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
     case 12:                                     /* STOP_TRANSMISSION */
         if (c->state != ST_DATA && c->state != ST_RCV) { c->status_err |= R1_ILLEGAL_COMMAND; break; }
         resp[0] = r1(c);
-        sdcard_data_end(c);
+        {
+            bool wr = c->state == ST_RCV;
+            sdcard_data_end(c);
+            if (wr) c->state = ST_PRG;           /* the received blocks are programmed: busy, then tran */
+        }
         *busy = true;
         return RESP_SHORT;
     case 13:
@@ -266,11 +287,11 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
         if (c->state != ST_TRAN) break;
         c->lba = c->ccs ? arg : arg / 512;
         if (c->lba >= disk_sectors(c->disk)) { c->status_err |= R1_OUT_OF_RANGE | R1_ADDRESS_ERROR; resp[0] = r1(c); return RESP_SHORT; }
-        resp[0] = r1(c);
         c->multi = idx == 18;
         c->blocks_done = 0;
         c->ext_len = 0;
-        load_block(c);
+        load_block(c);                           /* an unreadable first block: R1 bit 19 in this response */
+        resp[0] = r1(c);
         c->data_dir = DATA_READ;
         c->state = ST_DATA;
         *data_dir = DATA_READ;
@@ -296,6 +317,7 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
     case 38:
         if (c->state != ST_TRAN) break;
         resp[0] = r1(c);
+        c->state = ST_PRG;
         *busy = true;
         return RESP_SHORT;
     case 55:                                     /* APP_CMD */
@@ -314,7 +336,7 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
 
 bool sdcard_read_byte(sdcard_t *c, uint8_t *b)
 {
-    if (c->data_dir != DATA_READ) return false;
+    if (c->data_dir != DATA_READ || c->ecc_fail) return false;
     if (c->blk_pos == c->blk_len) {
         if (c->ext_len || !c->multi) return false;
         c->lba++;
@@ -331,15 +353,36 @@ bool sdcard_read_byte(sdcard_t *c, uint8_t *b)
 
 bool sdcard_write_byte(sdcard_t *c, uint8_t b)
 {
+    if (c->dead) return true;                    /* no power: the data goes nowhere */
     if (c->data_dir != DATA_WRITE) return false;
     c->blk[c->blk_pos++] = b;
+    c->bytes_in++;
     if (c->blk_pos == 512) {
-        if (c->lba < disk_sectors(c->disk)) { disk_write(c->disk, c->lba, c->blk, 1); c->writes++; }
-        else c->status_err |= R1_OUT_OF_RANGE;
+        if (c->lba < disk_sectors(c->disk)) {
+            disk_write(c->disk, c->lba, c->blk, 1);
+            c->writes++;
+            int bi = bad_index(c, c->lba);
+            if (bi >= 0) c->bad[bi] = c->bad[--c->nbad];   /* written again: readable */
+            if (c->on_write) c->on_write(c->cb_ctx, c, c->lba);
+        } else c->status_err |= R1_OUT_OF_RANGE;
         c->lba++;
         c->blk_pos = 0;
         c->blocks_done++;
-        if (!c->multi) { c->state = ST_TRAN; c->data_dir = DATA_NONE; }
+        if (!c->multi) { c->state = ST_PRG; c->data_dir = DATA_NONE; }
+    }
+    if (c->cut_at && c->bytes_in >= c->cut_at) {
+        bool torn = c->blk_pos != 0;
+        if (torn && c->lba < disk_sectors(c->disk) && c->torn_mode != SDCARD_TORN_OLD) {
+            uint8_t old[512];                    /* the bytes received so far over the old contents */
+            disk_read(c->disk, c->lba, old, 1);
+            memcpy(old, c->blk, c->blk_pos);
+            disk_write(c->disk, c->lba, old, 1);
+            if (c->on_write) c->on_write(c->cb_ctx, c, c->lba);
+            if (c->torn_mode == SDCARD_TORN_ECC && bad_index(c, c->lba) < 0 && c->nbad < 16) c->bad[c->nbad++] = c->lba;
+        }
+        c->cut_at = 0;
+        c->dead = true;
+        if (c->on_cut) c->on_cut(c->cb_ctx, c, torn);
     }
     return true;
 }
@@ -352,7 +395,13 @@ void sdcard_data_end(sdcard_t *c)
     c->ext_len = 0;
 }
 
+void sdcard_prog_done(sdcard_t *c)
+{
+    if (c->state == ST_PRG) c->state = ST_TRAN;
+}
+
 void sdcard_state(st_t *st, sdcard_t *c)
 {
-    ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk));
+    ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk), ST_KEEP(sdcard_t, on_cut), ST_KEEP(sdcard_t, on_write),
+              ST_KEEP(sdcard_t, cb_ctx));
 }

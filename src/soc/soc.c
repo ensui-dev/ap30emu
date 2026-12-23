@@ -321,19 +321,20 @@ void soc_reset(soc_t *s, bool power_on)
 {
     emu_t *e = s->emu;
     if (power_on) {
-        if (e->ram_random) {                     /* SRAM comes up with arbitrary contents; seeded, so runs repeat */
-            ram_t *rams[] = { s->sysram0, s->sysram1, s->pmusram, s->highram0, s->highram1 };
-            for (unsigned k = 0; k < sizeof rams / sizeof rams[0]; k++) {
+        /* SRAM comes up with arbitrary contents (--ram-init random; seeded, so runs repeat) or zero; after a power
+         * cut (--power-cut) nothing of the last run's RAM is left */
+        ram_t *rams[] = { s->sysram0, s->sysram1, s->pmusram, s->highram0, s->highram1 };
+        for (unsigned k = 0; k < sizeof rams / sizeof rams[0]; k++) {
+            if (e->ram_random) {
                 uint32_t x = e->ram_seed * 2654435761u + k * 40503u + 1u;
                 for (uint32_t i = 0; i < rams[k]->size; i++) {
                     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
                     rams[k]->data[i] = (uint8_t)x;
                 }
-                ram_code_invalidate(rams[k], 0, rams[k]->size);
+            } else {
+                memset(rams[k]->data, 0, rams[k]->size);
             }
-        } else {
-            memset(s->pmusram->data, 0, s->pmusram->size);
-            ram_code_invalidate(s->pmusram, 0, s->pmusram->size);
+            ram_code_invalidate(rams[k], 0, rams[k]->size);
         }
     }
     /* RAM keeps its contents across a system reset; the loader reloads the image. A SYSRESETREQ leaves the CRU as

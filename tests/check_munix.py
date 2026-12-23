@@ -694,6 +694,60 @@ def m8_check(munix, name):
                                        "counters clean; no warning or underrun")
 
 
+def check_m12b(munix):
+    """M12b: the settings store in the last MiB of part 1 (MUNIX docs/m12b.md, pass criteria), across emulated power
+    cuts (--power-cut, bytes of write data from the run start; every commit is 2 sectors = 1024 bytes): one inside
+    the first boot commit's record (+10: the store must open fresh and see the torn slot), one inside a loop commit's
+    record (+16: open OK, the torn slot seen, THEME and COUNTER kept), one at a commit boundary (+0: open OK, nothing
+    torn). Every boot: never IO ERROR / READ-ONLY, BOOTS counting, COUNTER never going back, BELOW / ABOVE SAME; then
+    the guard probe refused with the sector the same; every write inside the area, no hardware warning."""
+    img = os.path.join(munix, "build/m12b/M12B.IMG")
+    a = 10                                       # inside the first boot commit
+    b = a + 1024 + 1024 + 300 * 1024 + 16        # boot commit, the theme commit (A), 300 loop commits, +16
+    c = b + 1024 + 300 * 1024                    # boot commit, 300 loop commits, at the boundary
+    with tempfile.TemporaryDirectory() as d:
+        sc, wl = os.path.join(d, "in.txt"), os.path.join(d, "wl.txt")
+        with open(sc, "w") as f:
+            f.write("2s tap a\n3s tap up\n9s tap up\n16s tap b\n17s tap left\n18s dump %s\n" % os.path.join(d, "end.png"))
+        rc, log = run(img, "18.5s", extra=["--input", sc, "--write-log", wl, "--dump-every", "0.5s:" + os.path.join(d, "f"),
+                                           ] + [v for x in (a, b, c) for v in ("--power-cut", "internal:%db" % x)])
+        cuts = [float(t) for t in re.findall(r"\[\s*([\d.]+)\] info  power cut \(", log)]
+        frames = sorted(n for n in os.listdir(d) if re.match(r"f\d+\.png$", n))
+        text = {n: screentext.screen_text(os.path.join(d, n), munix) for n in frames}
+        end = screentext.screen_text(os.path.join(d, "end.png"), munix) if os.path.exists(os.path.join(d, "end.png")) else ""
+        with open(wl) as f:
+            runs = [l.split() for l in f if not l.startswith("#") and len(l.split()) == 4]
+    after = lambda t: text.get("f%06d.png" % (int(t / 0.5) + 4), "")    # noqa: E731  (~2 s after the reboot)
+    before = lambda t: text.get("f%06d.png" % (int(t / 0.5) - 1), "")   # noqa: E731
+    bad = []
+    if len(cuts) != 3:
+        bad.append("%d of 3 power cuts happened" % len(cuts))
+    else:
+        want = [("OPEN FRESH", "TORN/BAD SLOTS 1", "BOOTS 1"), ("OPEN OK", "TORN/BAD SLOTS 1", "BOOTS 2"),
+                ("OPEN OK", "TORN/BAD SLOTS 0", "BOOTS 3")]
+        for i, (t, w) in enumerate(zip(cuts, want)):
+            for s in w:
+                if s not in after(t):
+                    bad.append("after cut %d lacks '%s'" % (i + 1, s))
+        theme = re.search(r"THEME (\w+)", before(cuts[1]))
+        if not theme or "THEME " + theme.group(1) not in after(cuts[1]):
+            bad.append("THEME not kept across cut 2")
+    counters = [int(m.group(1)) for n in frames for m in [re.search(r"COUNTER (\d+)", text[n])] if m]
+    if any(y < x for x, y in zip(counters, counters[1:])):
+        bad.append("COUNTER went back")
+    if any("IO ERROR" in s or "READ-ONLY" in s or "CHANGED" in s for s in text.values()):
+        bad.append("IO ERROR / READ-ONLY / CHANGED on screen")
+    for s in ("GUARD (B) REFUSED, SECTOR SAME", "BELOW", "ABOVE"):
+        if s not in end:
+            bad.append("the end screen lacks '%s'" % s)
+    outside = [r for r in runs if r[1] != "internal" or not (0x83800 <= int(r[2], 16) and int(r[2], 16) + int(r[3]) <= 0x83840)]
+    if outside or "HARDWARE" in log:
+        bad.append("%d writes outside 0x83800-0x8383F%s" % (len(outside), ", hardware warning" if "HARDWARE" in log else ""))
+    return not bad, "; ".join(bad) or ("3 power cuts (in the boot commit, inside a record, at a boundary): fresh then OK "
+                                       "opens, torn slots seen, BOOTS 1-3, THEME and COUNTER kept; guard refused; "
+                                       "%d write commands, all inside the area" % len(runs))
+
+
 CHECKS = [
     ("t0", "build/t0/T0.IMG", check_t0),
     ("t0k", "build/t0/T0.IMG", check_t0_keys),
@@ -713,6 +767,7 @@ CHECKS = [
     ("m7d", "build/m7d/M7D.IMG", check_m7d),
     ("m8a", "build/m8a/M8A.IMG", lambda m: m8_check(m, "m8a")),
     ("m8b", "build/m8b/M8B.IMG", lambda m: m8_check(m, "m8b")),
+    ("m12b", "build/m12b/M12B.IMG", check_m12b),
 ]
 
 

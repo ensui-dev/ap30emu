@@ -47,6 +47,7 @@ struct emu {
 
     void (*ram_sync)(emu_t *e, emu_time_t now);   /* apply due power-domain changes before a RAM access stalls */
     bool reset_pending;
+    bool reset_power;                            /* the pending reset is a power cycle (--power-cut) */
     char reset_why[64];
     unsigned resets;
     bool stop;                                   /* stop the run loop (fatal condition or user) */
