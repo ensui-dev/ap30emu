@@ -16,11 +16,27 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   2.99 / 2.87, 3.98 / 3.87; PUSH + POP of 8 registers 19.99 / 19, 20.99 / 20 (was 26 at 200 MHz); load, add, store
   5.87 / 5.87, 6.86 / 6.87; ISB 2.99 / 3, 3.98 / 4. Whole programs: MUNIX M2's core-to-core round trip 680 ticks
   (device 726, before 641), M3's core-B start 34.4 us (36.2, before 32.8), M4D's DMA band 249.9 fps (247.5, before
-  262.4). Not modelled yet: code / data contention in one SRAM bank, back-to-back peripheral stores.
+  262.4). Not modelled yet: code / data contention in one SRAM bank.
+* Core A's stores to APB peripherals take the bridge one at a time, 2 x (core clock / pclk) cycles each, and a
+  later APB access waits for the store before it (MUNIX T10 H8, 8 stores to a UART register back to back: 3.62 /
+  15.49 cycles each at 48 / 200 MHz, device 3.62 / 15.50, before 1 / 1). T10's core-B start, from READY to core A
+  seeing it: 15.2 / 6.3 / 5.1 us at 48 / 100 / 200 MHz (device 15.5 / 6.3-6.7 / 4.9-5.4, before 14.2 / 6.0 / 4.9).
 * New hardware warning `loader-usb-off`: a reboot to the boot loader's USB mode (PMU_SYS_REG3 0x18AF, then
   SYSRESETREQ) with the USB clocks gated or held in reset. A software reset leaves the clock unit as it is, so the
   loader would find its USB dead; the stock reboot puts the clock gates and resets back first [inferred: MUNIX M13a
-  R2's reboot without that found no USB on the device].
+  R2's reboot without that found no USB on the device]. It also fires when the USB PHY's GRF controls are left away
+  from their reset values (GRF_UOC_CON1 bit 0 or GRF_UOC_CON2 bit 0 set, GRF_USBPHY_CON6 bit 2 clear), as a driver
+  leaves them after suspending the PHY; GRF_USBPHY_CON6 now resets to 0x4 as in the TRM.
+* USB: the endpoint 1-3 transfer counters are 11 bits (bytes) and 4 bits (packets) wide, as the controller's
+  GHWCFG3 says: at most 2047 bytes and 15 packets per transfer. A wider value is cut, as on the device, with the
+  new hardware warning `usb-xfer-too-big` (MUNIX M13a R2's 64 KiB transfers hung the device and now hang the
+  emulator the same way). The built-in `--usb pc` host also reads the first 64 KiB of each disk in one command.
+* DMA: the channels of a controller take its bus in turn, a transaction at a time, by priority (CFG_LO.CH_PRIOR,
+  7 highest; equal priorities: the lower channel first); the priority resets to the channel number as in the TRM.
+  An access across to the other clock domain costs a DMA item what it costs core A: a 4 KiB copy between SYSRAM0
+  and HIGHRAM1 at 48 MHz takes 215-231 us (device 225 / 226 us, before 43 us). MUNIX M3b with every channel at
+  priority 0 now counts an I2S underrun at 192 kHz each time it reruns its copies, as on the device; with the
+  reset priorities none.
 * JITs (x86-64, ARM64): MOVW, MOVT, ADDW, SUBW, UBFX, SBFX, BFI and BFC compile to host code, also inside IT
   blocks, instead of calling the interpreter. 3 s of 24-bit 96 kHz FLAC playback: -2.3 % host instructions; results
   unchanged.

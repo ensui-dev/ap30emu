@@ -129,6 +129,9 @@ struct core {
                                                   * (core B's HIGHRAM0 at 0) match too; no RAM = a device register */
     uint32_t stall;                              /* extra cycles accumulated by the current instruction */
     uint8_t apb_rd_extra;                        /* extra cycles of a read from an APB peripheral (set by the SoC) */
+    uint8_t apb_occ;                             /* cycles the APB bridge stays busy with a store (core A; 0 = not
+                                                  * modelled: core B's crossings carry their own fit) */
+    uint64_t apb_busy;                           /* the cycle the last APB store finishes at */
     uint8_t exit_pending;                        /* exception return cost not charged yet (tail-chaining replaces it) */
 
     core_state_t state;

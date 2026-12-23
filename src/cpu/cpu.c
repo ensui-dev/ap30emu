@@ -215,7 +215,12 @@ bool mem_read_slow(core_t *c, uint32_t addr, int size)
         cpu_fault(c, EXC_USAGEFAULT, CFSR_UNALIGNED);
         return false;
     }
-    if (is_apb(addr)) c->stall += c->apb_rd_extra;  /* the load waits for the APB transfer (stores are buffered) */
+    if (is_apb(addr)) {                          /* the load waits for a store still on the bridge, then its own
+                                                  * transfer */
+        uint64_t t = c->cycles + c->stall;
+        if (c->apb_busy > t) c->stall += (uint32_t)(c->apb_busy - t);
+        c->stall += c->apb_rd_extra;
+    }
     return bus_access(c, addr, size, v, false);
 }
 
@@ -228,6 +233,13 @@ bool mem_write_slow(core_t *c, uint32_t addr, int size, uint32_t v)
     if (c->excl_valid && addr == c->excl_addr) {
         /* a store by this core to the monitored address does not clear the
          * local monitor on the M3; nothing to do */
+    }
+    if (c->apb_occ && is_apb(addr)) {           /* the write buffer takes a store at once, but the bridge carries
+                                                  * one at a time: a store waits for the one before it [MUNIX T10 H8:
+                                                  * back-to-back stores to a UART register, 2 x (clock / pclk) each] */
+        uint64_t t = c->cycles + c->stall;
+        if (c->apb_busy > t) { c->stall += (uint32_t)(c->apb_busy - t); t = c->apb_busy; }
+        c->apb_busy = t + c->apb_occ;
     }
     return bus_access(c, addr, size, &v, true);
 }
@@ -951,7 +963,7 @@ void cpu_reset(core_t *c, uint32_t vtor)
     c->aircr_prigroup = 0; c->scr = 0; c->ccr = CCR_STKALIGN; c->shcsr = 0;
     c->cfsr = c->hfsr = c->mmfar = c->bfar = c->actlr = 0;
     c->syst_csr = 0; c->syst_rvr = 0; c->syst_cvr = 0; c->syst_base_time = now; c->syst_frac = 0;
-    c->ls_end = UINT64_MAX; c->ls_load = 0; c->ls_rt = 0xFF; c->ls_word = 0;
+    c->ls_end = UINT64_MAX; c->ls_load = 0; c->ls_rt = 0xFF; c->ls_word = 0; c->apb_busy = 0;
     c->excl_valid = false;
     c->event_reg = false;
     c->arb = true;

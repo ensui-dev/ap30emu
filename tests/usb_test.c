@@ -127,17 +127,23 @@ int main(void)
     CHECK(warned("usb-tx-queue-full"), "a third packet with the request queue full: usb-tx-queue-full");
     wr(GRSTCTL, 1u << 5);
 
-    /* multi-packet bulk IN, refilled one packet at a time (as on NPTxFEmp) */
-    wr(DIEPCTL(1), (rd(DIEPCTL(1)) & ~0x7FFu) | 512);
+    /* the transfer counters are 11 / 4 bits (GHWCFG3): 2048 bytes do not fit, the controller keeps 0 */
+    CHECK(!warned("usb-xfer-too-big"), "no usb-xfer-too-big so far");
     wr(DIEPTSIZ(1), (4u << 19) | 2048);
+    CHECK(warned("usb-xfer-too-big") && (rd(DIEPTSIZ(1)) & 0x1FFFFFFFu) == (4u << 19),
+          "2048 bytes: usb-xfer-too-big, the size reads back 0");
+
+    /* multi-packet bulk IN, refilled one packet at a time (as on NPTxFEmp): the largest whole-packet transfer */
+    wr(DIEPCTL(1), (rd(DIEPCTL(1)) & ~0x7FFu) | 512);
+    wr(DIEPTSIZ(1), (3u << 19) | 1536);
     wr(DIEPCTL(1), rd(DIEPCTL(1)) | (1u << 31) | (1u << 26));
     wr(DIEPINT(1), 0xFF);
     unsigned got = 0;
-    for (unsigned p = 0; p < 4; p++) {
+    for (unsigned p = 0; p < 3; p++) {
         CHECK((rd(GINTSTS) & NPTXFEMP) && (rd(GNPTXSTS) & 0xFFFF) == 128, "NPTxFEmp: room for the next packet");
         words(1, 128, 0x1000 * (p + 1));
         if (usbotg_in(s, 1, buf, sizeof buf, &len) == USB_ACK) got += len;
     }
-    CHECK(got == 2048 && (rd(DIEPINT(1)) & 1) && !(rd(DIEPTSIZ(1)) & 0x1FFFFFFFu), "2048 bytes in 4 packets, XferCompl");
+    CHECK(got == 1536 && (rd(DIEPINT(1)) & 1) && !(rd(DIEPTSIZ(1)) & 0x1FFFFFFFu), "1536 bytes in 3 packets, XferCompl");
     return 0;
 }

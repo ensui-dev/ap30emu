@@ -131,15 +131,22 @@ static unsigned ep_mps(const usbotg_t *u, unsigned ep, bool in)
     return ctl & 0x7FF;
 }
 
-static unsigned tsiz_xfer(unsigned ep, uint32_t t) { return ep ? t & 0x7FFFF : t & 0x7F; }
+/* Endpoint 1-3 transfer size registers: GHWCFG3 0x01340480 has XferSizeWidth (bits 3:0) 0 = an 11-bit transfer
+ * size and PktSizeWidth (bits 6:4) 0 = a 4-bit packet count [RK312X TRM ch26 GHWCFG3]: one transfer is at most
+ * 2047 bytes and 15 packets, the bits above are not there (a 64 KiB transfer programmed in one go keeps 0 bytes,
+ * 0 packets: MUNIX M13a R2's multi-packet IN hang on the device) */
+#define TSIZ_XFER_M 0x7FFu
+#define TSIZ_PKT_M 0xFu
+#define TSIZ_EP_M (TSIZ_XFER_M | TSIZ_PKT_M << 19 | 3u << 29)   /* + MC / RxDPID (30:29) */
+static unsigned tsiz_xfer(unsigned ep, uint32_t t) { return ep ? t & TSIZ_XFER_M : t & 0x7F; }
 static unsigned tsiz_pkts(unsigned ep, bool in, uint32_t t)
 {
-    if (ep) return (t >> 19) & 0x3FF;
+    if (ep) return (t >> 19) & TSIZ_PKT_M;
     return in ? (t >> 19) & 3 : (t >> 19) & 1;
 }
 static uint32_t tsiz_set(unsigned ep, bool in, uint32_t t, unsigned xfer, unsigned pkts)
 {
-    if (ep) return (t & ~0x1FFFFFFFu) | (xfer & 0x7FFFF) | ((pkts & 0x3FF) << 19);
+    if (ep) return (t & ~0x1FFFFFFFu) | (xfer & TSIZ_XFER_M) | ((pkts & TSIZ_PKT_M) << 19);
     uint32_t pmask = in ? (3u << 19) : (1u << 19);
     return (t & ~(0x7Fu | pmask)) | (xfer & 0x7F) | ((pkts << 19) & pmask);
 }
@@ -168,7 +175,7 @@ static unsigned fifo_free(const usbotg_t *u, unsigned f)
 static unsigned np_packets_of(const usbotg_t *u, unsigned ep)
 {
     unsigned w = u->np_words[ep], n = 0, mps = ep_mps(u, ep, true);
-    unsigned rem = ep ? u->in[ep].tsiz & 0x7FFFF : u->in[ep].tsiz & 0x7F;
+    unsigned rem = tsiz_xfer(ep, u->in[ep].tsiz);
     while (rem && mps) {
         unsigned p = rem < mps ? rem : mps, pw = (p + 3) / 4;
         if (w < pw) break;
@@ -464,6 +471,17 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
     return r;
 }
 
+/* a transfer size or packet count wider than the counters (GHWCFG3) is cut on the device: the transfer is not the
+ * one the firmware meant */
+static void tsiz_check(usbotg_t *u, core_t *c, bool in, unsigned ep, uint32_t v)
+{
+    if (!ep || !(v & 0x1FFFFFFFu & ~TSIZ_EP_M)) return;
+    emu_hwwarn(u->soc->emu, "usb-xfer-too-big", "usb: %s %u = 0x%08x (pc 0x%08x): %u bytes / %u packets, but the "
+               "counters are 11 / 4 bits wide (GHWCFG3): the controller keeps %u bytes / %u packets",
+               in ? "DIEPTSIZ" : "DOEPTSIZ", ep, v, c ? c->insn_pc : 0, v & 0x7FFFF, (v >> 19) & 0x3FF,
+               v & TSIZ_XFER_M, (v >> 19) & TSIZ_PKT_M);
+}
+
 static void usb_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
 {
     usbotg_t *u = ctx;
@@ -524,13 +542,13 @@ static void usb_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
             unsigned ep = (o - 0x900) / 0x20, r = o & 0x1F;
             if (r == 0x00) ep_ctl_write(u, c, true, ep, v);
             else if (r == 0x08) u->in[ep].intr &= ~v;
-            else if (r == 0x10) u->in[ep].tsiz = v;
+            else if (r == 0x10) { tsiz_check(u, c, true, ep, v); u->in[ep].tsiz = ep ? v & TSIZ_EP_M : v; }
             else if (r == 0x14) u->in[ep].dma = v;
         } else if (o >= 0xB00 && o < 0xB00 + 0x20 * NEP) {
             unsigned ep = (o - 0xB00) / 0x20, r = o & 0x1F;
             if (r == 0x00) ep_ctl_write(u, c, false, ep, v);
             else if (r == 0x08) u->out[ep].intr &= ~v;
-            else if (r == 0x10) u->out[ep].tsiz = v;
+            else if (r == 0x10) { tsiz_check(u, c, false, ep, v); u->out[ep].tsiz = ep ? v & TSIZ_EP_M : v; }
             else if (r == 0x14) u->out[ep].dma = v;
         }
         break;

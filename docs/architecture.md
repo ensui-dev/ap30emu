@@ -70,10 +70,13 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
     with an immediate offset 1 cycle, its wait hidden; with a register offset 3. A multiple load 2 + n + the wait
     once, a multiple store 1 + n. ISB 3 + the refill, a CPSID + CPSIE pair 3. "Right after" = the instruction
     starts at the cycle the last single load / store ended (core_t.ls_end).
+  * core A's APB stores: the write buffer takes a store at once, but the bridge carries one at a time for
+    2 x (core clock / pclk) cycles; a later APB store or load waits for it (core_t.apb_busy; T10 H8, 8 stores to a
+    UART register back to back: 3.62 / 15.49 cycles each at 48 / 200 MHz, device 3.62 / 15.50). Core B's APB
+    accesses keep their bridge fit.
   Not modelled yet: code / data contention in one SRAM bank (T10 B3 loads +0.6 / +1.2, H7 stores +1.1 / +1.5 at W
-  = 0 / 1; core B's start-up, whose bss lies in its code bank, comes out 25-60 % short), a core-A APB store waiting
-  for the previous one (H8 3.62 / 15.50 back to back, emulated 1), and 1-2 cycles per T10 pass around a run of loads
-  or stores.
+  = 0 / 1; core B's start-up, whose bss lies in its code bank, comes out 25-60 % short), and 1-2 cycles per T10 pass
+  around a run of loads or stores.
 * Later, optional `--parallel`: core B on its own host thread with larger quanta (faster, not bit-reproducible).
 * Throttle: real time (GUI default) or as fast as possible (headless default).
 
@@ -155,6 +158,11 @@ value without dynamic FIFO sizing), a non-periodic request queue of 2. The non-p
 each word; an IN token needs its endpoint's data on top (INTknEPMis otherwise) except for a zero-length packet,
 which fetches nothing (assumption: a CSW queued on the bulk endpoint before EP0's status ZLP, as MUNIX does after
 CLEAR_FEATURE, would otherwise deadlock). Unit test: tests/usb_test.c.
+2026-12-22: the endpoint 1-3 transfer counters are as wide as GHWCFG3 says (XferSizeWidth 0 = 11 bits, PktSizeWidth
+0 = 4 bits: 2047 bytes, 15 packets per transfer); wider values are cut and warned (`usb-xfer-too-big`). MUNIX
+M13a R2 programmed 64 KiB in one transfer and hung on the device; the model hangs the same way. The built-in host
+reads the first 64 KiB of each LUN in one READ(10) after block 0, as a PC does, so a multi-packet transfer runs in
+every `--usb pc` session.
 src/usb/usbip.c exports the device over USB/IP (protocol 1.1.1): the host addresses it and reads its descriptors,
 then relays the client's URBs one at a time through the same transfer engine; the socket is polled every emulated
 millisecond (a host event), and headless runs pace to wall time. Test: a Python USB/IP client in run_tests.py.
@@ -182,6 +190,16 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   while a channel runs. MUNIX M4D runs to DONE (PLL to 200 MHz included). Not modelled yet: DMA / CPU bus
   contention (M4D's "CPU free" reads 100 %), the panel's maximum bus speed (the log notes bus timings faster than
   the 125 ns per byte verified on the device), peripheral-to-memory DMA.
+* 2026-12-22, DMAC arbitration: a controller's channels share its master bus, one transaction at a time (a
+  handshaking peripheral's burst; for memory SRC_MSIZE items while another channel is active, else up to 64); the
+  highest CFG_LO.CH_PRIOR goes first, equal priorities to the lower channel number [inferred: MUNIX M3b R1, every
+  channel at priority 0, a 4 KiB copy on channel 2 cost an I2S underrun on channel 5]; CFGx resets to 0xE00 with
+  CH_PRIOR = the channel number [TRM ch8]. A peripheral's stall (the VOP's FIFO full) is not bus time. An item
+  costs 2 hclk plus each access's crossing to the other clock domain as core A pays it (M3b R1: 1024 words
+  SYSRAM0 <-> HIGHRAM1 at 48 MHz 225 / 226 us on the device with the polling, emulated 215-231 us). M3b at 192 kHz
+  with the old all-zero priorities: one underrun per long-Play rerun of the copies, as on the device; with each
+  channel's reset priority none. Not modelled: a copy's slow-down by core B's load on the same RAM (device +20 us)
+  or by the I2S stream (device +100 us to HIGHRAM1).
 * 2026-11-25, calibration against the device's M4D run (MUNIX tests/results/2026-11-25-m4d-ap30.toml): PLL lock
   328 reference cycles (device 82 us at 4 MHz; the TRM's 1500 is a maximum); SRAM response cycle charged on loads
   and instruction fetches, not on stores (write buffer): busy-loop ratio 305 vs 300 on the device; the panel took

@@ -228,6 +228,7 @@ void soc_clocks_changed(soc_t *s)
         uint64_t hz = k ? r->coreb_hz : r->sys_hz, pclk = r->pclk_hz ? r->pclk_hz : hz;
         uint64_t ratio = hz && pclk ? (hz + pclk - 1) / pclk : 1, extra = 2 * ratio - 1;
         s->emu->core[k].apb_rd_extra = (uint8_t)(extra > 255 ? 255 : extra);
+        s->emu->core[k].apb_occ = k ? 0 : (uint8_t)(2 * ratio > 255 ? 255 : 2 * ratio);
     }
     soc_cross_costs(s);
     wdt_clock_changed(s);
@@ -339,11 +340,19 @@ void soc_reset(soc_t *s, bool power_on)
      * it was [inferred: the stock reboot puts CRU_CLKGATE0-9 / CRU_SOFTRST0-3 and the GRF iomux back to their reset
      * values itself before it, and MUNIX M13a R2's reboot without that found no USB in the loader]; modelled only as
      * the warning in soc_boot for a reboot to the loader with the USB off (TRM: clock gates 0x07 usbphy, 0x6A
-     * hclk_usbc; soft resets 0x00-0x02 OTG, PHY, global). */
+     * hclk_usbc; soft resets 0x00-0x02 OTG, PHY, global). The PHY's GRF controls likewise (whether a SYSRESETREQ
+     * resets the GRF is not known; the stock reboot does not rely on it): GRF_UOC_CON1 bit 0 USB_CTRL_SEL (the
+     * controller takes its UTMI suspend / opmode signals from the GRF, as a driver leaves them after suspending the
+     * PHY), GRF_UOC_CON2 bit 0 usbphy_commonon, GRF_USBPHY_CON6 bit 2 turn_off_diff_receiver (reset 1) [TRM ch4]. */
     {
         const cru_t *r = &s->cru;
-        s->usb_off_at_reset = !power_on && strstr(e->reset_why, "SYSRESETREQ") &&
-                              (gated(r, 0x07) || gated(r, 0x6A) || held(r, 0x00) || held(r, 0x01) || held(r, 0x02));
+        const uint32_t *g = s->grf.reg;
+        bool sysreset = !power_on && strstr(e->reset_why, "SYSRESETREQ");
+        s->usb_off_at_reset = 0;
+        if (sysreset && (gated(r, 0x07) || gated(r, 0x6A) || held(r, 0x00) || held(r, 0x01) || held(r, 0x02)))
+            s->usb_off_at_reset |= 1;
+        if (sysreset && ((g[0xB4 / 4] & 1) || (g[0xB8 / 4] & 1) || !(g[0x98 / 4] & 4)))
+            s->usb_off_at_reset |= 2;
     }
     cru_reset(s);
     soc_highram_access(s);
@@ -390,9 +399,12 @@ bool soc_boot(soc_t *s)
      * was switched off first [measured: MUNIX M13a]. */
     uint32_t mark = s->pmu.reg[0x4C / 4] & 0xFFFF;
     if (mark == 0x18AF && s->usb_off_at_reset)
-        emu_hwwarn(e, "loader-usb-off", "reboot to the loader with the USB clocks gated or held in reset: a SYSRESETREQ "
-                   "does not reset the CRU, so the loader would find its USB dead (put CRU_CLKGATE / CRU_SOFTRST back "
-                   "to their reset values first, as the stock reboot does) [inferred]");
+        emu_hwwarn(e, "loader-usb-off", "reboot to the loader with the USB off:%s%s the loader would find its USB dead "
+                   "(put them back to their reset values first, as the stock reboot does) [inferred]",
+                   (s->usb_off_at_reset & 1) ? " its clocks gated or held in reset (a SYSRESETREQ does not reset the "
+                   "CRU);" : "", (s->usb_off_at_reset & 2) ? " the PHY's GRF controls away from their reset values "
+                   "(GRF_UOC_CON1 bit 0 / GRF_UOC_CON2 bit 0 set or GRF_USBPHY_CON6 bit 2 clear; if a SYSRESETREQ "
+                   "keeps the GRF as it keeps the CRU, the PHY stays suspended);" : "");
     if (mark == 0x18AF || mark == 0x18BF) {
         emu_log(e, LOG_INFO, "loader: reboot-to-%s requested (PMU_SYS_REG3 0x%04x): stopping (USB modes not emulated)",
                 mark == 0x18AF ? "loader" : "MaskROM", mark);

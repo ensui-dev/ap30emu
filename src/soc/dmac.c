@@ -14,7 +14,10 @@
  *  - with LLP_SRC_EN or LLP_DST_EN set at enable the channel first loads the item
  *    at LLP (SAR, DAR, LLP, CTL_LO, CTL_HI); a block whose LLP is 0 ends the
  *    transfer (the stock driver relies on that with the enables still set).
- * Timing: an item costs 2 hclk cycles on the bus; a store to the VOP waits while
+ * Timing: an item costs 2 hclk cycles on the bus, plus each access's crossing of the bridge to the other clock
+ * domain as the cores pay it (soc_cross_costs: DMAC1 sits with core A, so HIGHRAM costs it what it costs core A)
+ * [measured: MUNIX M3b R1, 1024 words SYSRAM0 <-> HIGHRAM1 at 48 / 48 MHz, 225 / 226 us with the polling, about
+ * 10.5 hclk per word; emulated 2 + 8 = 10]; a store to the VOP waits while
  * its FIFO is full (the hardware handshake on request 14); a peripheral that is
  * not requesting (FIFO full on a write, empty on a read) makes the channel wait
  * (bus_wait). Transfer types 0-3 (DMAC flow control) are modelled.
@@ -23,6 +26,11 @@
  * SRC_MSIZE / DEST_MSIZE items (CTL_LO 16:14 / 13:11: 1, 4, 8, ... 256), or what is left of the block, a single
  * request one item; without a request the channel waits for dmac_hs_request. Interfaces nobody connected (the
  * VOP's request 14) keep the bus_wait / stall model above.
+ * Arbitration: a controller has one master bus, so its channels take turns, a transaction at a time (a burst for a
+ * handshaking peripheral; for memory, SRC_MSIZE items when another channel is active, else up to 64); the highest
+ * CFG_LO.CH_PRIOR wins (7:5, 7 highest; reset value = the channel number) [TRM ch8], equal priorities go to the
+ * lower channel number [inferred: MUNIX M3b R1, every channel at priority 0: a 4 KiB memory copy on ch2 cost one
+ * I2S underrun on ch5 per run].
  */
 #include <string.h>
 #include "soc.h"
@@ -49,6 +57,8 @@ typedef struct dmac {
     dmach_t ch[MAXCH];
     uint32_t raw[5], mask[5];                    /* tfr, block, srctran, dsttran, err */
     uint32_t cfg, chen;
+    emu_time_t bus_free;                         /* the master bus is busy with a transaction until then */
+    unsigned xc;                                 /* bridge-crossing cycles of the current item's accesses */
     core_t master;                               /* bus-master context for device accesses */
 } dmac_t;
 
@@ -107,6 +117,7 @@ static bool dma_access(dmac_t *d, uint32_t addr, int size, uint32_t *v, bool wri
             return false;
         }
         uint8_t *p = r->ram->data + r->ram_off + (addr - r->base);
+        d->xc += write ? r->xstore : r->xload;
         if (write) {
             if (r->kind == REG_ROM) return false;
             const core_t *k = &d->soc->emu->core[0];
@@ -121,6 +132,7 @@ static bool dma_access(dmac_t *d, uint32_t addr, int size, uint32_t *v, bool wri
         return true;
     }
     if (r->kind == REG_DEV) {
+        d->xc += write ? r->xstore : r->xload;
         m->bus_err = false;
         m->insn_pc = 0;
         if (write) { if (r->dev->write) r->dev->write(r->dev->ctx, m, addr - r->dev->base, *v, size); }
@@ -165,6 +177,12 @@ static void finish(dmach_t *c, bool error)
     update_irq(d);
 }
 
+static bool outranks(const dmach_t *a, const dmach_t *b)
+{
+    unsigned pa = (a->cfg_lo >> 5) & 7, pb = (b->cfg_lo >> 5) & 7;
+    return pa != pb ? pa > pb : a->n < b->n;
+}
+
 static void step(emu_t *e, void *arg)
 {
     dmach_t *c = arg;
@@ -175,6 +193,17 @@ static void step(emu_t *e, void *arg)
     if (c->cfg_lo & (1u << 8)) {                 /* suspended: check again later */
         event_schedule(d->soc->emu, &c->ev, t + 10 * PS_PER_US);
         return;
+    }
+    if (t < d->bus_free) { event_schedule(e, &c->ev, d->bus_free); return; }
+    bool shared = false;
+    for (unsigned i = 0; i < d->nch; i++) {
+        dmach_t *x = &d->ch[i];
+        if (x == c || !x->active) continue;
+        shared = true;
+        if (!x->waiting && event_queued(&x->ev) && x->ev.when <= t && outranks(x, c)) {
+            event_schedule(e, &c->ev, t + 1);     /* after x's transaction: then t < bus_free */
+            return;
+        }
     }
     uint64_t hz = d->soc->cru.sys_hz ? d->soc->cru.sys_hz : 24000000u;
     emu_time_t item_ps = (emu_time_t)(2 * PS_PER_S / hz);
@@ -198,10 +227,16 @@ static void step(emu_t *e, void *arg)
         }
         unsigned ms = (c->ctl_lo >> mshift) & 7;
         budget = r == DMA_REQ_SINGLE ? 1 : ms ? 2u << ms : 1;
+    } else if (shared) {
+        unsigned ms = (c->ctl_lo >> 14) & 7;
+        budget = ms ? 2u << ms : 1;
     }
+    emu_time_t tb = t;                           /* the bus's share: the items, not a peripheral's stall (the VOP's FIFO
+                                                  * full: on the device its handshake stops requesting meanwhile) */
     for (unsigned k = 0; k < budget && c->left; k++) {
         uint32_t v;
         master_at(d, t);
+        d->xc = 0;
         bool ok = dma_access(d, c->cur_src, (int)sw, &v, false);
         if (ok && !d->master.bus_wait)           /* a source that is not ready (empty FIFO) is not written on */
             ok = dma_access(d, c->cur_dst, (int)dw, &v, true);
@@ -213,15 +248,19 @@ static void step(emu_t *e, void *arg)
         }
         if (d->master.bus_wait) {                     /* peripheral not requesting: retry this item later */
             d->master.bus_wait = false;
+            d->bus_free = tb;
             event_schedule(d->soc->emu, &c->ev, t + 20 * PS_PER_US);
             return;
         }
         emu_time_t after = core_now(&d->master);      /* includes a VOP FIFO-full wait */
-        t = (after > t ? after : t) + item_ps;
+        emu_time_t ips = item_ps + (emu_time_t)((uint64_t)d->xc * PS_PER_S / hz);
+        t = (after > t ? after : t) + ips;
+        tb += ips;
         c->cur_src += (uint32_t)si;
         c->cur_dst += (uint32_t)di;
         c->left--;
     }
+    d->bus_free = tb;
     if (c->left) {
         event_schedule(d->soc->emu, &c->ev, t);
         return;
@@ -372,8 +411,11 @@ void dmac_reset(soc_t *s, unsigned which)
         event_cancel(s->emu, &d->ch[n].ev);
         dmach_t *c = &d->ch[n];
         c->sar = c->dar = c->llp = c->ctl_lo = c->cfg_hi = 0;
-        c->ctl_hi = 0; c->cfg_lo = 0; c->active = false;
+        c->ctl_hi = 0; c->active = false;
+        c->cfg_lo = (3u << 10) | (n << 5);       /* 0xE00 | n << 5 with FIFO_EMPTY (read as 1): software handshaking,
+                                                  * CH_PRIOR = the channel number [TRM ch8 CFGx] */
     }
+    d->bus_free = 0;
     memset(d->raw, 0, sizeof d->raw);
     memset(d->mask, 0, sizeof d->mask);
     d->cfg = 0;

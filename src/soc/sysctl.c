@@ -65,6 +65,7 @@ void grf_reset(soc_t *s)
     s->grf.reg[0xC4 / 4] = 0x1;                  /* force_jtag = 1 */
     s->sysram0->wait = s->sysram1->wait = s->highram0->wait = s->highram1->wait = s->pmusram->wait = 0;
     s->grf.reg[0xF8 / 4] = 0xDDDDDDDDu;
+    s->grf.reg[0x98 / 4] = 0x4;                  /* USBPHY_CON6: turn_off_diff_receiver (active low) = 1 [TRM ch4] */
 }
 
 /* ---- PMU ------------------------------------------------------------------------------ */

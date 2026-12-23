@@ -69,7 +69,10 @@ struct usbhost {
     unsigned max_lun, lun, tries;
     uint32_t tag;
     int mstep;
-    uint8_t cbw[31], csw[13], data[4096];
+    uint8_t cbw[31], csw[13], data[65536];   /* data: up to the 64 KiB multi-block READ */
+    uint8_t blk0[512];                           /* block 0 of the LUN, to check the multi-block READ against */
+    uint32_t bs, nblocks;
+    emu_time_t rd_start;
     unsigned data_len;
     bool data_in;
     void (*cmd_done)(usbhost_t *h, int status);
@@ -293,7 +296,7 @@ static void bot_data_done(usbhost_t *h, int res)
 static void bot_cbw_done(usbhost_t *h, int res)
 {
     if (res) { h->cmd_done(h, -1); return; }
-    unsigned len = h->cbw[8] | h->cbw[9] << 8;
+    unsigned len = h->cbw[8] | h->cbw[9] << 8 | h->cbw[10] << 16 | (unsigned)h->cbw[11] << 24;
     if (!len) { bot_read_csw(h, 0); return; }
     if (h->data_in) bulk(h, true, (unsigned)h->msc_in, h->data, len, bot_data_done);
     else bulk(h, false, (unsigned)h->msc_out, h->data, len, bot_data_done);
@@ -334,7 +337,23 @@ static void log_block0(usbhost_t *h)
         LOGI(h, "LUN %u block 0: no boot signature", h->lun);
 }
 
-/* per LUN: INQUIRY -> TEST UNIT READY (retried while not ready) -> READ CAPACITY -> READ block 0 */
+static void msc_next(usbhost_t *h, int status);
+static void msc_lun_done(usbhost_t *h)
+{
+    if (h->lun < h->max_lun) {
+        h->lun++;
+        h->mstep = 0;
+        msc_next(h, 0);
+    } else {
+        LOGI(h, "mass storage probe done, %.3f s after the cable went in",
+             (double)(emu_now(h->e) - h->t_attach) / (double)PS_PER_S);
+        h->state = H_IDLE;
+    }
+}
+
+/* per LUN: INQUIRY -> TEST UNIT READY (retried while not ready) -> READ CAPACITY -> READ block 0 -> READ of the
+ * first 64 KiB in one command, as a PC's first reads are (a transfer of many packets: a device whose endpoint
+ * transfer counters are too narrow for it shows up here) */
 static void msc_next(usbhost_t *h, int status)
 {
     static const uint8_t inquiry[6] = { 0x12, 0, 0, 0, 36, 0 }, tur[6] = { 0 }, sense[6] = { 0x03, 0, 0, 0, 18, 0 };
@@ -370,23 +389,39 @@ static void msc_next(usbhost_t *h, int status)
         double bytes = (last + 1.0) * bs;
         LOGI(h, "LUN %u: %u blocks of %u bytes (%.1f %s)", h->lun, last + 1, bs,
              bytes >= 1048576.0 ? bytes / 1048576.0 : bytes / 1024.0, bytes >= 1048576.0 ? "MiB" : "KiB");
+        h->bs = bs;
+        h->nblocks = last + 1;
         scsi(h, rd, 10, 512, true, msc_next);
         break;
     }
-    case 4:
-        if (status) LOGI(h, "LUN %u: READ of block 0 failed (status %d)", h->lun, status);
-        else log_block0(h);
-        /* fall through */
-    case 5: case 6:
-        if (h->lun < h->max_lun) {
-            h->lun++;
-            h->mstep = 0;
-            msc_next(h, 0);
-        } else {
-            LOGI(h, "mass storage probe done, %.3f s after the cable went in",
-                 (double)(emu_now(h->e) - h->t_attach) / (double)PS_PER_S);
-            h->state = H_IDLE;
-        }
+    case 4: {
+        if (status) { LOGI(h, "LUN %u: READ of block 0 failed (status %d)", h->lun, status); msc_lun_done(h); break; }
+        log_block0(h);
+        uint32_t n = h->bs >= 512 && h->bs <= sizeof h->data ? (uint32_t)(sizeof h->data / h->bs) : 0;
+        if (n > h->nblocks) n = h->nblocks;
+        if (n < 2 || h->data_len < 512) { msc_lun_done(h); break; }
+        memcpy(h->blk0, h->data, 512);
+        uint8_t rdn[10] = { 0x28, 0, 0, 0, 0, 0, 0, (uint8_t)(n >> 8), (uint8_t)n, 0 };
+        h->rd_start = emu_now(h->e);
+        scsi(h, rdn, 10, n * h->bs, true, msc_next);
+        break;
+    }
+    case 5: {
+        uint32_t n = (uint32_t)(sizeof h->data / h->bs);
+        if (n > h->nblocks) n = h->nblocks;
+        double s = (double)(emu_now(h->e) - h->rd_start) / (double)PS_PER_S;
+        if (status || h->data_len != n * h->bs)
+            LOGI(h, "LUN %u: READ of blocks 0-%u failed (status %d, %u of %u bytes)", h->lun, n - 1, status,
+                 h->data_len, n * h->bs);
+        else
+            LOGI(h, "LUN %u: blocks 0-%u (%u KiB) in one READ, %s, %.2f ms (%.1f MB/s)", h->lun, n - 1,
+                 n * h->bs / 1024, memcmp(h->data, h->blk0, 512) ? "block 0 DIFFERS from the single read" :
+                 "block 0 as read alone", s * 1e3, s > 0 ? n * h->bs / s / 1e6 : 0.0);
+        msc_lun_done(h);
+        break;
+    }
+    case 6:
+        msc_lun_done(h);
         break;
     case 20: {                                   /* sense data of a failed TEST UNIT READY */
         unsigned key = h->data_len >= 14 ? h->data[2] & 15 : 0, asc = h->data_len >= 14 ? h->data[12] : 0;
