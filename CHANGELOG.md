@@ -7,6 +7,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Hardware warning dac-outfs-while-on only when OUT_FS (HP control bits 5:4) changes with the amp powered, as DS 7.5.1
+  says, not on any change of that register; it now names the OUT_FS values. The stock firmware (V1.8.3, V1.7.8) raises
+  it when High gain is chosen during playback (OUT_FS 11 -> 01, a value the data sheet lists as reserved).
 * Headless runs log when the backlight goes off and on ("board: backlight off (the screen is dark; frame dumps still
   show the panel's memory)"): `--dump-every` and script dumps show the panel's memory either way, so a screen that
   timed out looked frozen (V1.8.3 turns it off about 60 s after start-up or the last key; A and the D-pad then do

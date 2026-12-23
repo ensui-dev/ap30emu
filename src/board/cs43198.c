@@ -186,10 +186,11 @@ static void reg_write(cs43198_t *d, uint32_t reg, uint8_t v)
     emu_t *e = d->soc->emu;
     uint8_t old = cs43198_get(d, reg);
     if (reg == R_HP_CTL) {
-        if (!(cs43198_get(d, R_PWR) & PDN_HP) && v != old && !d->warned_outfs) {
+        if (!(cs43198_get(d, R_PWR) & PDN_HP) && ((v ^ old) & 0x30) && !d->warned_outfs) {   /* OUT_FS, bits 5:4 */
             d->warned_outfs = true;
-            emu_hwwarn(e, "dac-outfs-while-on", "CS43198: HP control 0x080000 changed 0x%02x -> 0x%02x with the amp "
-                       "powered (DS 7.5.1: OUT_FS only while PDN_HP = 1; pops or undefined output)", old, v);
+            emu_hwwarn(e, "dac-outfs-while-on", "CS43198: HP control 0x080000 changed 0x%02x -> 0x%02x (OUT_FS %u%u -> "
+                       "%u%u) with the amp powered (DS 7.5.1: OUT_FS only while PDN_HP = 1; pops or undefined output)",
+                       old, v, (old >> 5) & 1, (old >> 4) & 1, (v >> 5) & 1, (v >> 4) & 1);
         }
         if (((v >> 4) & 3) == 1 && !d->warned_reserved) {
             d->warned_reserved = true;
