@@ -5,7 +5,7 @@
  * the configuration the device reports (shared transmit FIFO, fixed FIFO sizes), and shared FIFO operation:
  * EP0 and a bulk IN endpoint writing the one non-periodic FIFO, the request queue's two places, GINTSTS.NPTxFEmp
  * at half / completely empty, an IN token for an endpoint whose data is not at the top (DIEPINT.INTknEPMis), and a
- * multi-packet bulk transfer refilled packet by packet.
+ * multi-packet bulk transfer refilled packet by packet; GINTSTS.Sof and its interrupt with each (micro)frame.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,13 +19,15 @@ static soc_t *s;
 #define CHECK(cond, name) do { if (!(cond)) { printf("FAIL %s (line %d)\n", name, __LINE__); exit(1); } \
                                printf("ok %s\n", name); } while (0)
 
-enum { USB = 0x60080000u, GAHBCFG = 0x008, GRSTCTL = 0x010, GINTSTS = 0x014, GRXFSIZ = 0x024, GNPTXFSIZ = 0x028,
-       GNPTXSTS = 0x02C, SNPSID = 0x040, GHWCFG2 = 0x048, GHWCFG4 = 0x050, DIEPTXF1 = 0x104, DCFG = 0x800 };
+enum { USB = 0x60080000u, GAHBCFG = 0x008, GRSTCTL = 0x010, GINTSTS = 0x014, GINTMSK = 0x018, GRXFSIZ = 0x024, GNPTXFSIZ = 0x028,
+       GNPTXSTS = 0x02C, SNPSID = 0x040, GHWCFG2 = 0x048, GHWCFG4 = 0x050, DIEPTXF1 = 0x104, DCFG = 0x800, DCTL = 0x804, DSTS = 0x808 };
 #define DIEPCTL(n) (0x900 + 0x20 * (n))
 #define DIEPINT(n) (0x908 + 0x20 * (n))
 #define DIEPTSIZ(n) (0x910 + 0x20 * (n))
 #define FIFO(n) (0x1000 * ((n) + 1))
 #define NPTXFEMP (1u << 5)
+#define SOF (1u << 3)
+#define SUSP (1u << 11)
 
 static void wr(uint32_t o, uint32_t v) { cpu_write32(&e->core[0], USB + o, v); }
 static uint32_t rd(uint32_t o) { uint32_t v = 0; cpu_read32(&e->core[0], USB + o, &v); return v; }
@@ -37,6 +39,42 @@ static bool warned(const char *key)
 {
     for (unsigned i = 0; i < e->nhwwarn; i++) if (!strcmp(e->hwwarn[i].key, key)) return true;
     return false;
+}
+
+static void run_us(unsigned us) { emu_run(e, e->now + us * PS_PER_US); }
+static bool line(void) { return e->core[0].irq_level[5]; }
+
+/* called right after an enumeration */
+static void sof(uint64_t frame_us)
+{
+    wr(DCTL, 0);                                 /* connected */
+    CHECK(!(rd(GINTSTS) & SOF), "no Sof at the end of the reset");
+    run_us(frame_us + 1);
+    CHECK(rd(GINTSTS) & SOF, "Sof after the first frame, interrupt masked");
+    CHECK(!line(), "no interrupt while masked");
+    wr(GINTSTS, SOF);
+    CHECK(!(rd(GINTSTS) & SOF), "write 1 clears it");
+    wr(GINTMSK, SOF); wr(GAHBCFG, 1);
+    unsigned n = 0;
+    uint32_t f0 = (rd(DSTS) >> 8) & 0x3FFF;
+    for (unsigned t = 0; t < 10 * frame_us; t++) { run_us(1); if (line()) { n++; wr(GINTSTS, SOF); } }
+    CHECK(n == 10 && ((rd(DSTS) >> 8) & 0x3FFF) - f0 == 10, "ten interrupts in ten frames, one per DSTS frame number");
+    wr(DCTL, 2);
+    run_us(3 * frame_us);
+    CHECK(!line() && !(rd(GINTSTS) & SOF), "none with the pull-up off");
+    wr(DCTL, 0);
+    CHECK(!(rd(GINTSTS) & SOF), "nor for the frames missed meanwhile");
+    run_us(frame_us + 1);
+    CHECK(line(), "again with the pull-up on");
+    wr(GINTSTS, SOF);
+    usbotg_detach(s);                            /* 1 us after a SOF */
+    CHECK((rd(GINTSTS) & (SUSP | 4)) == 4, "cable out: the session ends");
+    run_us(2990);
+    CHECK(!line() && !(rd(GINTSTS) & (SOF | SUSP)), "no more SOFs, no suspend yet");
+    run_us(10);
+    CHECK(rd(GINTSTS) & SUSP, "suspend 3 ms after the last SOF");
+    wr(GINTMSK, 0); wr(GAHBCFG, 0);
+    wr(GINTSTS, 0xFFFFFFFFu); wr(0x004, 0xFFFFFFFFu);
 }
 
 int main(void)
@@ -145,5 +183,11 @@ int main(void)
         if (usbotg_in(s, 1, buf, sizeof buf, &len) == USB_ACK) got += len;
     }
     CHECK(got == 1536 && (rd(DIEPINT(1)) & 1) && !(rd(DIEPTSIZ(1)) & 0x1FFFFFFFu), "1536 bytes in 3 packets, XferCompl");
+
+    usbotg_bus_reset(s, true); usbotg_bus_reset(s, false);
+    sof(125);                                    /* high speed: a microframe */
+    wr(DCFG, 0x08200001);
+    usbotg_bus_reset(s, true); usbotg_bus_reset(s, false);
+    sof(1000);                                   /* full speed */
     return 0;
 }

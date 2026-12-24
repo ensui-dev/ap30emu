@@ -7,6 +7,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* USB: start-of-frame interrupts (GINTSTS.Sof), 8000 a second at high speed, 1000 at full speed. After a cable pull the
+  player sees suspend 3 ms after the last SOF, as USB 2.0 has it, not at once. `make check` pulls the cable in newer
+  MUNIX M13a images.
 * The JIT is faster on both hosts: 20 s of the official firmware take 29.3 G host instructions on x86-64 (45.1 before)
   and about 30 % fewer CPU cycles, with the same instruction counts, frames and sound. A straight run is timed together
   with the branch, load or store after it, literals are read directly, flags nobody reads aren't stored, and compiled

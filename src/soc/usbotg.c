@@ -22,10 +22,12 @@
  *    DIEPINT.TxFEmp and DTXFSTS do not exist in this mode;
  *  - NAK / STALL / endpoint enable / disable, SETUP sets NAK on both directions of EP0 and clears STALL;
  *  - bus reset (USBRst) and enumeration (EnumDone) at the speed DCFG.DevSpd asks for (DSTS.EnumSpd), the DSTS frame
- *    number from time;
+ *    number from time, and GINTSTS.Sof with each new (micro)frame while the bus runs [RK312X TRM ch26 GINTSTS]; the
+ *    bit is worked out when it is read, an event per frame exists only while the interrupt is unmasked;
  *  - suspend (ErlySusp + USBSusp) when the host leaves the bus idle for 3 ms after the pull-up comes on, as it does
  *    during its connect debounce [USB 2.0 7.1.7.3 / 7.1.7.6]; the stock firmware's attach detection waits for it.
- * Not modelled: host mode, DMA, SOF interrupts, suspend / resume / remote wake-up, isochronous timing, LPM.
+ *    The same after a cable pull, 3 ms after the last SOF, if the pull-up is still on; the session ends at once [?].
+ * Not modelled: host mode, DMA, suspend / resume / remote wake-up by a host that stays connected, isochronous timing, LPM.
  * Every place where real hardware would lose data (FIFO overrun, a packet larger than the endpoint allows) is a
  * hardware warning.
  */
@@ -48,6 +50,7 @@ static const uint32_t dieptxf_v[NEP] = { 0, 0x00100113u, 0x03000000u, 0x03000000
 
 /* GINTSTS bits */
 #define GI_OTGINT    (1u << 2)
+#define GI_SOF       (1u << 3)
 #define GI_RXFLVL    (1u << 4)
 #define GI_NPTXFEMP  (1u << 5)
 #define GI_GINNAKEFF (1u << 6)
@@ -118,6 +121,9 @@ typedef struct usbotg {
     bool enumerated;                             /* bus reset done */
     uint8_t enum_spd;                            /* DSTS.EnumSpd: 0 high speed, 1 / 3 full speed, 2 low speed */
     uint64_t t_enum;                             /* time of EnumDone (frame numbers count from here) */
+    uint64_t sof_n;                              /* the last SOF GINTSTS.Sof was set for */
+    event_t sof_ev;                              /* the next SOF, while its interrupt is unmasked */
+    event_t idle_ev;                             /* cable out: 3 ms without a SOF */
     uint64_t packets_in, packets_out, setups;
 } usbotg_t;
 
@@ -199,6 +205,22 @@ static bool tx_empty_level(const usbotg_t *u, unsigned f)
     return (full_lvl ? free == depth : free * 2 >= depth) && (f || np_queue_free(u));
 }
 
+/* (micro)frames since the bus reset; SOF n comes at its start */
+static uint64_t frame_ps(const usbotg_t *u) { return u->enum_spd ? PS_PER_MS : 125 * PS_PER_US; }
+static uint64_t frame_no(const usbotg_t *u, uint64_t now)
+{
+    return u->enumerated && now > u->t_enum ? (now - u->t_enum) / frame_ps(u) : 0;
+}
+
+/* GINTSTS.Sof for the SOFs up to now; none reach a device that has taken its pull-up away */
+static void sof_catch_up(usbotg_t *u, uint64_t now)
+{
+    uint64_t n = frame_no(u, now);
+    if (n <= u->sof_n) return;
+    u->sof_n = n;
+    if (usbotg_pullup(u->soc)) u->gintsts |= GI_SOF;
+}
+
 static uint32_t daint(const usbotg_t *u)
 {
     uint32_t r = 0;
@@ -231,6 +253,17 @@ static void update(usbotg_t *u)
         emu_log(u->soc->emu, LOG_DEBUG, "usb: IRQ %d %s (GINTSTS 0x%08x)", USB_IRQ, level ? "raised" : "lowered", gintsts(u));
     u->irq_level = level;
     irq_set(u->soc->emu, USB_IRQ, level);
+    if (u->enumerated && (u->gahbcfg & 1) && (u->gintmsk & ~u->gintsts & GI_SOF) && usbotg_pullup(u->soc)) {
+        uint64_t next = u->t_enum + (u->sof_n + 1) * frame_ps(u);
+        if (!event_queued(&u->sof_ev) || u->sof_ev.when != next) event_schedule(u->soc->emu, &u->sof_ev, next);
+    } else if (event_queued(&u->sof_ev)) event_cancel(u->soc->emu, &u->sof_ev);
+}
+
+static void sof_event(emu_t *e, void *arg)
+{
+    usbotg_t *u = arg;
+    sof_catch_up(u, emu_now(e));
+    update(u);
 }
 
 static void kick(usbotg_t *u, uint64_t when)
@@ -425,7 +458,7 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
     case 0x008: r = u->gahbcfg; break;
     case 0x00C: r = u->gusbcfg; break;
     case 0x010: r = 0x80000000u; break;          /* AHB idle; resets and flushes finish at once */
-    case 0x014: r = gintsts(u); break;
+    case 0x014: sof_catch_up(u, core_now(c)); r = gintsts(u); break;
     case 0x018: r = u->gintmsk; break;
     case 0x01C: r = u->rx_entries && !u->rx_left ? u->rx[u->rx_head] : 0; break;
     case 0x020: r = rx_pop_status(u, c); update(u); break;
@@ -446,9 +479,7 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
     case 0x800: r = u->dcfg; break;
     case 0x804: r = u->dctl; break;
     case 0x808: {
-        uint64_t frame = u->enum_spd ? PS_PER_MS : 125 * PS_PER_US;   /* (micro)frames since the reset */
-        uint64_t fn = u->enumerated ? (core_now(c) - u->t_enum) / frame : 0;
-        r = (uint32_t)((fn & 0x3FFF) << 8) | ((uint32_t)u->enum_spd << 1);
+        r = (uint32_t)((frame_no(u, core_now(c)) & 0x3FFF) << 8) | ((uint32_t)u->enum_spd << 1);
         break;
     }
     case 0x810: r = u->diepmsk; break;
@@ -499,6 +530,7 @@ static void usb_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         return;
     }
     bool pullup0 = usbotg_pullup(u->soc);
+    if (o == 0x008 || o == 0x014 || o == 0x018 || o == 0x804 || o == 0xE00) sof_catch_up(u, core_now(c));
     switch (o) {
     case 0x000: u->gotgctl = v; break;
     case 0x004: u->gotgint &= ~v; break;
@@ -578,6 +610,8 @@ void usbotg_bus_reset(soc_t *s, bool start)
 {
     usbotg_t *u = &g_usb;
     if (start) {
+        sof_catch_up(u, emu_now(s->emu));
+        event_cancel(s->emu, &u->idle_ev);
         u->enumerated = false;
         u->gintsts |= GI_USBRST;
         for (unsigned ep = 0; ep < NEP; ep++) u->out_done[ep] = false;
@@ -588,6 +622,7 @@ void usbotg_bus_reset(soc_t *s, bool start)
         u->enum_spd = spd[u->dcfg & 3];
         u->enumerated = true;
         u->t_enum = emu_now(s->emu);
+        u->sof_n = 0;
         u->gintsts |= GI_ENUMDONE;
         emu_log(s->emu, LOG_DEBUG, "usb: enumerated at %s speed", u->enum_spd == 0 ? "high" : u->enum_spd == 2 ? "low" : "full");
     }
@@ -602,14 +637,21 @@ void usbotg_bus_idle(soc_t *s)
     update(u);
 }
 
+static void idle_event(emu_t *e, void *arg)
+{
+    usbotg_t *u = arg;
+    (void)e;
+    if (usbotg_pullup(u->soc)) usbotg_bus_idle(u->soc);
+}
+
 void usbotg_detach(soc_t *s)
 {
     usbotg_t *u = &g_usb;
-    if (u->enumerated) u->gintsts |= GI_USBSUSP;
+    sof_catch_up(u, emu_now(s->emu));
+    if (u->enumerated) event_schedule(s->emu, &u->idle_ev, u->t_enum + u->sof_n * frame_ps(u) + 3 * PS_PER_MS);
     u->enumerated = false;
     u->gotgint |= 1u << 2;                       /* session end detected */
     update(u);
-    (void)s;
 }
 
 unsigned usbotg_speed(soc_t *s)
@@ -737,7 +779,12 @@ static void regs_reset(usbotg_t *u)
     void (*k)(void *, uint64_t) = u->kick;
     void *ka = u->kick_arg;
     soc_t *s = u->soc;
+    event_cancel(s->emu, &u->sof_ev);
+    event_cancel(s->emu, &u->idle_ev);
+    event_t sof = u->sof_ev, idle = u->idle_ev;
     memset(u, 0, sizeof *u);
+    u->sof_ev = sof;
+    u->idle_ev = idle;
     u->soc = s;
     u->kick = k;
     u->kick_arg = ka;
@@ -752,6 +799,8 @@ void usbotg_init(soc_t *s, device_t *d)
     usbotg_t *u = &g_usb;
     memset(u, 0, sizeof *u);
     u->soc = s;
+    event_init(&u->sof_ev, sof_event, u);
+    event_init(&u->idle_ev, idle_event, u);
     regs_reset(u);
     d->name = "usb"; d->base = 0x60080000u; d->size = 0x40000; d->ctx = u;
     d->read = usb_read; d->write = usb_write;
@@ -776,5 +825,7 @@ void usbotg_report(soc_t *s)
 
 void usbotg_state(st_t *st)
 {
-    ST_STRUCT(st, "usb", &g_usb, ST_KEEP(usbotg_t, soc), ST_KEEP(usbotg_t, kick), ST_KEEP(usbotg_t, kick_arg));
+    ST_STRUCT(st, "usb", &g_usb, ST_KEEP(usbotg_t, soc), ST_KEEP(usbotg_t, kick), ST_KEEP(usbotg_t, kick_arg),
+              ST_KEEP(usbotg_t, sof_ev.fn), ST_KEEP(usbotg_t, sof_ev.arg),
+              ST_KEEP(usbotg_t, idle_ev.fn), ST_KEEP(usbotg_t, idle_ev.arg));
 }

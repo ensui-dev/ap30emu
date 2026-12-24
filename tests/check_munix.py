@@ -901,14 +901,16 @@ def check_t16(munix):
 def check_m13a(munix):
     """M13a: the player as a read-only USB disk at a PC. The controller's registers as the device showed them (MUNIX
     docs/m13a.md R1, tests/results/2026-12-22-m13a-ap30.toml), both disks found and read, a second enumeration after the
-    cable was out. The rate is not compared: the device needs 3-4 times as long per packet, for a reason not known."""
+    cable was out; in images with the PULL row, a cable pull as USB 2.0 7.1.7.6 has it (suspend 3 ms after the last
+    SOF; the device's times are not known yet). The rate is not compared: the device needs 3-4
+    times as long per packet, for a reason not known."""
     with tempfile.TemporaryDirectory() as d:
-        sc, p = os.path.join(d, "in.txt"), os.path.join(d, "p.png")
+        sc, p, q = (os.path.join(d, x) for x in ("in.txt", "p.png", "q.png"))
         with open(sc, "w") as f:
-            f.write("3s vbus off\n4s vbus on\n6s dump %s\n" % p)
-        rc, log = run(os.path.join(munix, "build/m13a/M13A.IMG"), "6.5s",
+            f.write("3s vbus off\n4s vbus on\n6s dump %s\n6.1s tap down\n6.5s vbus off\n7.5s dump %s\n" % (p, q))
+        rc, log = run(os.path.join(munix, "build/m13a/M13A.IMG"), "7.6s",
                       extra=["--usb", "pc", "--vbus", "--microsd", "--input", sc])
-        text = screentext.screen_text(p, munix) if os.path.exists(p) else ""
+        text, pulled = (screentext.screen_text(x, munix) if os.path.exists(x) else "" for x in (p, q))
     bad = ["the page lacks '%s'" % w for w in (
         "CONFIGURED HIGH", "ENUMS 2", "STALLS 0 INFAIL 0", "READ ERR 0 WRITES REFUSED 0", "SNPSID 4F54291A RXF 00000093",
         "NPTXSTS 00020080", "NPTXF 00800093 TXF1-3 00100113", "HWCFG 00000040 0820CC42", "01340480 09E04061")
@@ -916,6 +918,9 @@ def check_m13a(munix):
     bad += ["the PC saw '%s' %d times, not 2" % (w, log.count(w)) for w in (
         "device 1209:0001 at high speed", "LUN 0: 442368 blocks of 512 bytes", "LUN 0: blocks 0-127 (64 KiB) in one READ",
         "LUN 1: blocks 0-127 (64 KiB) in one READ", "mass storage probe done") if log.count(w) != 2]
+    pull = re.search(r"PULL.*", pulled)
+    if pull and "SUSP 3000 " not in pull.group(0):
+        bad.append("cable pull: '%s', not suspend 3000 us after the last SOF" % pull.group(0))
     if "HARDWARE" in log:
         bad.append("hardware warning")
     return not bad, "; ".join(bad) or ("the controller's registers as on the device; both disks read by the PC, again after "

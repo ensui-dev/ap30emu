@@ -818,3 +818,12 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   --no-jit; the first two also on Windows (Wine), and 6 s of it on ARM64 (qemu-user), as is the rewriting test program;
   random loops without a difference: 30,000 on x86-64, 6,000 on ARM64; make test; make check with MUNIX e24047b's
   images; make check-official on the four versions.
+* 2026-12-24, USB SOFs. GINTSTS.Sof is worked out when the register is read (a frame boundary since it was last cleared),
+  with an event per (micro)frame only while the interrupt is unmasked: firmware that leaves it masked costs nothing. No
+  SOFs without the pull-up. A cable pull ends the session at once [?] and raises ErlySusp and USBSusp 3 ms after the last
+  SOF, if the pull-up is still on [USB 2.0 7.1.7.6]; before, USBSusp came with the pull. MUNIX M13a's PULL row: SUSP
+  3000, SESEND 57 us after the last SOF (that one is where in the microframe the cable goes); the device's figures are
+  still to be taken.
+  Checked: tests/usb_test.c at both speeds; make check-official on the four versions; MUNIX M5b, M8b, M13a and the
+  player; a state saved with the interrupt running, and one between the pull and the suspend, go on identically; the
+  same instruction count and frame on x86-64, ARM64 (qemu-user) and Windows (Wine).
