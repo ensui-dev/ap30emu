@@ -28,7 +28,9 @@ typedef struct cs43198 {
      * towards att_target */
     double att0[2], att_target[2];
     emu_time_t ramp_t0[2];
-    bool ramp_soft[2];                               /* debounce */
+    bool ramp_soft[2];
+    bool lrck;                                   /* the serial clocks run (I2S1 TX on): the ramp steps with them */
+    bool pdn_wait;                               /* PDN_HP set, PDN_DONE still to come */
     bool warned_outfs, warned_reserved;
     /* ASP_SPRATE against the LRCK rate: stretches of output frames that disagree (a transient at a rate change or
      * a lasting mismatch), reported as they start and end and summed up at exit */
@@ -44,6 +46,8 @@ void cs43198_reset(cs43198_t *d);
 void cs43198_power(cs43198_t *d, bool on);
 /* HP_DETECT pin level (true = high: floating or no plug) */
 void cs43198_hp_pin(cs43198_t *d, bool high);
+/* the serial clocks (SCLK / LRCK, from the SoC) start or stop at time t */
+void cs43198_lrck(cs43198_t *d, bool on, emu_time_t t);
 /* at exit: the ASP_SPRATE / LRCK summary, if they ever disagreed */
 void cs43198_report(cs43198_t *d);
 uint8_t cs43198_get(const cs43198_t *d, uint32_t reg);

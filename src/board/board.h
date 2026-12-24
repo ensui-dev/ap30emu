@@ -23,6 +23,8 @@ typedef void (*audio_sink_fn)(void *ctx, double fs, float l, float r);
 board_t *board_new(struct soc *s);
 /* audio: frames leaving I2S1, through the DAC model, to a sink (WAV file, SDL) */
 void board_audio_frame(board_t *b, emu_time_t t, double fs, int32_t l, int32_t r);
+/* I2S1's serial clocks start or stop at time t */
+void board_audio_clock(board_t *b, bool on, emu_time_t t);
 void board_set_audio_sink(board_t *b, audio_sink_fn fn, void *ctx);
 uint64_t board_audio_frames(const board_t *b, uint64_t *audible);
 void board_report(board_t *b);                 /* at exit: summaries of the board's parts (the DAC's rate check) */
@@ -67,6 +69,8 @@ bool board_headphone(const board_t *b, unsigned jack);
 /* which jack (0 = 3.5 mm, 1 = 4.4 mm) drives the CS43198's HP_DETECT pin; -1 = none (unknown on the AP30) */
 void board_set_dac_hp_detect(board_t *b, int jack);
 /* microSD card detect (GPIO0_11, active low) */
+/* the inserted card stops answering, or answers again as after power-up */
+void board_hang_sd(board_t *b, bool hung);
 void board_set_sd(board_t *b, bool inserted);
 bool board_sd(const board_t *b);
 /* write GPIO output transitions as "<seconds> <bank>_<pin> <level>" lines */

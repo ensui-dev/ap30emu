@@ -84,6 +84,12 @@ static void compute_rate(i2s_t *i, emu_time_t now)
         emu_hwwarn(s->emu, "i2s-pll-unlocked", "I2S1 runs from the ACODEC PLL before it has locked (200 us)");
 }
 
+/* tell the DAC whether SCLK / LRCK run (the SoC is the clock master) */
+static void serial_clock(i2s_t *i, emu_time_t now)
+{
+    if (i->soc->board) board_audio_clock(i->soc->board, i->running && i->period, now);
+}
+
 static int32_t to_left_aligned(i2s_t *i, uint32_t w)
 {
     unsigned vdw = (i->txcr & 31) + 1;
@@ -249,6 +255,7 @@ static void stop_tx(i2s_t *i, emu_time_t now)
     if (!i->running) return;                     /* XFER and CLR both stop: log once */
     advance(i, now);
     i->running = false;
+    serial_clock(i, now);
     event_cancel(i->soc->emu, &i->ev);
     emu_log(i->soc->emu, LOG_DEBUG, "I2S1: TX stop at %.6f s%s", (double)now / PS_PER_S,
             i->in_underrun ? " (in an underrun)" : "");
@@ -276,6 +283,7 @@ static void i2s_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
             emu_hwwarn(s->emu, "i2s-config-while-running", "I2S1 CKR written while TX runs (TRM: only while stopped)");
         i->ckr = v & 0x0FFFFFFF;
         compute_rate(i, now);
+        serial_clock(i, now);
         break;
     case 0x10: i->dmacr = v & 0x011F011F; break;
     case 0x14:
@@ -295,6 +303,7 @@ static void i2s_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
                 i->running = true;
                 i->right = false;
                 i->t_next = now + i->period;
+                serial_clock(i, now);
                 schedule(i, now);
                 emu_log(s->emu, LOG_DEBUG, "I2S1: TX start, %.1f Hz, %u-bit%s", i->fs, (i->txcr & 31) + 1,
                         words_per_frame(i) == 1 ? " (two per word)" : "");
@@ -336,6 +345,7 @@ void i2s_reset(soc_t *s)
     i->head = i->count = 0;
     i->running = false;
     i->fs = 0;
+    serial_clock(i, emu_now(s->emu));
 }
 
 void soc_audio_clock_changed(soc_t *s)
@@ -345,6 +355,7 @@ void soc_audio_clock_changed(soc_t *s)
     double old = i->fs;
     advance(i, emu_now(s->emu));
     compute_rate(i, emu_now(s->emu));
+    serial_clock(i, emu_now(s->emu));
     if (i->fs != old)
         emu_log(s->emu, LOG_DEBUG, "I2S1: clock changed while running: %.1f -> %.1f Hz", old, i->fs);
 }

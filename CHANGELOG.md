@@ -7,6 +7,13 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* CS43198: the volume / mute ramp steps with the serial clock. With I2S1 TX stopped a ramp in progress stands still,
+  and PDN_DONE, which waits for its end, does not come until TX runs again (it ended by time alone). As on a device:
+  Aerogel stopping TX before the power-down never saw PDN_DONE within 100 ms at a rate change, and saw it after 25 and
+  43 ms once it kept TX running.
+* Input script: `microsd hang` makes the inserted card stop answering (no response, reads end with the data timeout,
+  writes without a CRC status, RINTSTS bit 15), `microsd ok` brings it back as after power-up: a failing card that
+  card detect does not show.
 * Hardware warning dac-outfs-while-on only when OUT_FS (HP control bits 5:4) changes with the amp powered, as DS 7.5.1
   says, not on any change of that register; it now names the OUT_FS values. The stock firmware (V1.8.3, V1.7.8) raises
   it when High gain is chosen during playback (OUT_FS 11 -> 01, a value the data sheet lists as reserved).

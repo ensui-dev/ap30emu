@@ -333,6 +333,8 @@ void board_audio_frame(board_t *b, emu_time_t t, double fs, int32_t l, int32_t r
     if (b->sink) b->sink(b->sink_ctx, fs, ol, orr);
 }
 
+void board_audio_clock(board_t *b, bool on, emu_time_t t) { cs43198_lrck(&b->dac, on, t); }
+
 void board_report(board_t *b) { cs43198_report(&b->dac); }
 const struct cs43198 *board_dac(const board_t *b) { return &b->dac; }
 
@@ -344,8 +346,14 @@ uint64_t board_audio_frames(const board_t *b, uint64_t *audible)
 
 void board_set_rtc(board_t *b, long long secs) { rtc_init(&b->rtc, b->soc, secs); }
 
+void board_hang_sd(board_t *b, bool hung)
+{
+    if (b->soc->card[0]) sdcard_hang(b->soc->card[0], hung);
+}
+
 void board_set_sd(board_t *b, bool inserted)
 {
+    if (inserted && !b->sd) board_hang_sd(b, false);   /* taken out and put back: a fresh card */
     b->sd = inserted;
     apply_inputs(b);
 }

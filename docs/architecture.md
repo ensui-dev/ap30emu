@@ -514,6 +514,12 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   time to a fit of MUNIX M6a R1's PIO CMD17 means (805 us + 198 clocks, High Speed 650 us + 198 clocks): emulated
   11189 / 899 / 732 us at 400 kHz / 24 MHz / 48 MHz against 11190 / 905 / 730 measured. Off by default (100 us,
   which the internal flash matches) so existing timings stay comparable; one card measured, other cards differ.
+  2026-12-23, what that fit stands for: M6a's CMD17s read sectors 97 apart with a 10 ms sleep every 8 reads; T11 read
+  consecutive sectors, 8 or more per command, on the same card and paid the same first-block time per command.
+  Consecutive single-sector CMD17s are not measured. A third-party firmware that verifies its index that way (~2300
+  commands) took 1517 ms per list step on an AP30 with another library of the same size and a card not yet
+  identified; emulated 2822 ms at the default; runs at 100-300 us per command put 1517 ms at about
+  0.27 [to be measured: MUNIX T22].
   2026-12-22: the default since MUNIX T11 (read rate by command size on the same card), with the pause between
   blocks refitted from 4.1 to 0.55 us: T11 measured / emulated KiB/s 4007 / 4001, 11173 / 10668, 17262 / 17459,
   19722 / 19531 at 8 / 32 / 128 / 256 sectors per command, 19940 / 19971 spinning; the internal flash 8000 / 8000,
@@ -544,7 +550,11 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   the stock 176.4 kHz entry (VCO 564.48 MHz) runs +6837 ppm, modelled as that (still a hardware warning, now
   with the measured figure; other out-of-range settings exact); the five in-range rates are exact. CS43198
   PDN_DONE 48 ms after PDN_HP (device STOP phase 81 ms, emulated 84; it never came before, so the driver's poll
-  timed out). Output path: GPIO1_4 = amp enable (high = on), GPIO0_12 = source (1 = away, input pull-up), with
+  timed out). 2026-12-23: the ramp steps with LRCK and stands still while I2S1 TX is stopped, and with it PDN_DONE:
+  on an AP30 a firmware that stopped TX before PDN_HP never saw it within 100 ms at any rate change, the same firmware
+  with TX left running saw it after 25 and 43 ms. M7b's 81 ms was typical at all six rates, so the ramp's speed
+  does not follow the rate; how much ramp was left in those 25 and 43 ms is not known (emulated: none, PDN_DONE at once,
+  after that firmware's own 1 dB/ms fade). With the ramp over PDN_DONE comes at once, clocks or not [?]. Output path: GPIO1_4 = amp enable (high = on), GPIO0_12 = source (1 = away, input pull-up), with
   GPIO2_1 mute as before; GPIO2_14 no effect. Both jacks carry the output.
   check_munix m7b (munix 97f01b4): one WAV per rate (48 / 88.2 / 96 / 176.4 / 192 / 44.1 kHz), tone and level
   (-49.1 dBFS) as the image plays them, 176.4 kHz at 177606 Hz, no underrun.

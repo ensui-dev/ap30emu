@@ -8,6 +8,7 @@
  *   2s   tap play         press, release 100 ms later (or "tap play 300ms")
  *   3s   wheel +5         volume wheel steps (+ up, - down); `wheel +5 200ms`: 200 ms per detent (default 20)
  *   4s   vbus on          also: headphone_35 / headphone_44 / microsd on|off
+ *   4s   microsd hang   the card stops answering though still inserted; `microsd ok`: answers again (after an init)
  *   5s   battery 3600     battery voltage in mV, from now on
  *   6s   battery 3300 60s linear change from the voltage at 6 s to 3300 mV over 60 s (10 ms steps)
  *   9s   dump out.png     panel picture (296x240 PNG)
@@ -159,7 +160,7 @@ void config_write(const config_t *c, FILE *f)
 }
 
 /* ---- input scripts ------------------------------------------------------------------------- */
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG };
 
 typedef struct sitem {
     emu_time_t t;
@@ -246,10 +247,11 @@ script_t *script_load(const char *path, char *err, int errlen)
             add(sc, it);
         } else if (!strcmp(cmd, "vbus") || !strcmp(cmd, "headphone_35") || !strcmp(cmd, "headphone_44") ||
                    !strcmp(cmd, "microsd")) {
-            if (strcmp(a1, "on") && strcmp(a1, "off")) goto bad;
-            it.kind = S_SET;
+            bool sd = !strcmp(cmd, "microsd"), hang = sd && !strcmp(a1, "hang"), ok = sd && !strcmp(a1, "ok");
+            if (strcmp(a1, "on") && strcmp(a1, "off") && !hang && !ok) goto bad;
+            it.kind = hang || ok ? S_HANG : S_SET;
             it.action = action_from_name(cmd);
-            it.arg = !strcmp(a1, "on");
+            it.arg = hang || !strcmp(a1, "on");
             add(sc, it);
         } else if (!strcmp(cmd, "battery") && nf >= 3) {
             char *e;
@@ -305,6 +307,10 @@ static void run_item(script_t *sc, const sitem_t *it)
         else if (it->action == A_HP35) board_set_headphone(b, 0, it->arg);
         else if (it->action == A_HP44) board_set_headphone(b, 1, it->arg);
         else if (it->action == A_MICROSD) board_set_sd(b, it->arg);
+        break;
+    case S_HANG:
+        board_hang_sd(b, it->arg);
+        emu_log(s->emu, LOG_INFO, "script: the microSD card %s", it->arg ? "stops answering" : "answers again");
         break;
     case S_DUMP: {
         static uint32_t frame[SCREEN_W * SCREEN_H];

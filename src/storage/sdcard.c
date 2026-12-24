@@ -53,6 +53,13 @@ void sdcard_power_cycle(sdcard_t *c)
     c->dead = c->ecc_fail = false;               /* torn sectors stay unreadable until written */
 }
 
+void sdcard_hang(sdcard_t *c, bool on)
+{
+    if (c->hung == on) return;
+    c->hung = on;
+    if (!on) sdcard_power_cycle(c);
+}
+
 static uint32_t r1(sdcard_t *c)
 {
     /* READY_FOR_DATA is clear while the card programs (state prg, DAT0 busy) */
@@ -165,7 +172,7 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
     *busy = false;
     *data_dir = DATA_NONE;
     memset(resp, 0, 16);
-    if (c->inactive) return RESP_NONE;
+    if (c->inactive || c->hung) return RESP_NONE;
     bool acmd = c->app_cmd;
     c->app_cmd = false;
     if (acmd) {
@@ -336,7 +343,7 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
 
 bool sdcard_read_byte(sdcard_t *c, uint8_t *b)
 {
-    if (c->data_dir != DATA_READ || c->ecc_fail) return false;
+    if (c->data_dir != DATA_READ || c->ecc_fail || c->hung) return false;
     if (c->blk_pos == c->blk_len) {
         if (c->ext_len || !c->multi) return false;
         c->lba++;
@@ -353,7 +360,7 @@ bool sdcard_read_byte(sdcard_t *c, uint8_t *b)
 
 bool sdcard_write_byte(sdcard_t *c, uint8_t b)
 {
-    if (c->dead) return true;                    /* no power: the data goes nowhere */
+    if (c->dead || c->hung) return true;         /* no power / no answer: the data goes nowhere */
     if (c->data_dir != DATA_WRITE) return false;
     c->blk[c->blk_pos++] = b;
     c->bytes_in++;

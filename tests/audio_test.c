@@ -136,7 +136,6 @@ int main(void)
     dac_write(0x080000, 0x31);
     dac_write(0x090001, 12);
     dac_write(0x090002, 12);
-    run_us(60000);                               /* the soft ramp from the reset volume (-60 dB) takes 50 ms */
     dac_write(0x020000, 0x00);
     wr(GPIO2 + 0x04, rd(GPIO2 + 0x04) | 2);      /* GPIO2_1 output, low = not muted */
     wr(GPIO2 + 0x00, rd(GPIO2 + 0x00) & ~2u);
@@ -150,7 +149,9 @@ int main(void)
     wr(I2S1 + 0x08, (3u << 16) | (63u << 8) | 63u);
     for (int i = 0; i < 16; i++) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
     wr(I2S1 + 0x1C, 1);
-    for (int t = 0; t < 200; t++) {              /* 20 ms, topping the FIFO up */
+    for (int t = 0; t < 800; t++) {              /* 60 ms with LRCK: the soft ramp from the reset volume (-60 dB)
+                                                  * takes 50 ms; then 20 ms, topping the FIFO up */
+        if (t == 600) { got.n = got.audible = 0; }
         run_us(100);
         unsigned lvl = rd(I2S1 + 0x0C) & 0x3F;
         for (; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
@@ -268,6 +269,25 @@ int main(void)
     dac_write(0x020000, 0x10);
     run_us(500);
     CHECK(int_status1(rp) & 1, "PDN_DONE at once when the mute ramp is already over");
+
+    /* I2S TX stopped right after the mute: without LRCK the ramp stands still and PDN_DONE does not come (an AP30:
+     * not within 100 ms at any rate change); it comes once TX runs again, after the rest of the ramp */
+    dac_write(0x020000, 0x00);
+    dac_write(0x090003, 0xA8);                   /* unmute: ramp up to -40 dB */
+    run_us(150000);
+    (void)int_status1(rp);
+    dac_write(0x090003, 0xA8 | 3);
+    run_us(5000);
+    wr(I2S1 + 0x1C, 0);
+    dac_write(0x020000, 0x10);
+    run_us(300000);
+    CHECK(!(int_status1(rp) & 1), "no PDN_DONE while the serial clocks are stopped in the middle of the ramp");
+    wr(I2S1 + 0x1C, 1);
+    run_us(50000);
+    st40 = int_status1(rp);
+    run_us(40000);
+    st60 = int_status1(rp);
+    CHECK(!(st40 & 1) && (st60 & 1), "PDN_DONE after the rest of the ramp once TX runs again");
     printf("all audio checks passed\n");
     return 0;
 }

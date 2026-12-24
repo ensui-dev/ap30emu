@@ -78,7 +78,7 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 1.9s release a
 2s   tap play 300ms   # press + release (default 100 ms)
 3s   wheel +5         # volume wheel steps, + = the firmware's "volume up" (`wheel +5 200ms`: 200 ms per detent)
-4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off
+4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off; microsd hang|ok: the card stops answering
 5s   battery 3300 60s # battery voltage in mV: now, or a linear change over a time
 9s   dump out.png     # panel picture
 10s  quit

@@ -44,6 +44,7 @@ typedef struct sdcard {
      * progress keeps the bytes it received over its old contents, everything after is lost; then on_cut runs */
     uint64_t bytes_in, cut_at;
     bool dead;
+    bool hung;                                   /* answers nothing though inserted (input script `microsd hang`) */
     uint8_t torn_mode;                           /* SDCARD_TORN_*: what the sector in progress holds after a cut */
     bool ecc_fail;                               /* the last block load hit an unreadable sector */
     unsigned nbad;
@@ -56,6 +57,8 @@ typedef struct sdcard {
 
 void sdcard_init(sdcard_t *c, const char *name, disk_t *d);
 void sdcard_power_cycle(sdcard_t *c);
+/* the card stops answering (no response, no data, no CRC status) or comes back as after power-up */
+void sdcard_hang(sdcard_t *c, bool on);
 /* the AP30's internal chip as measured (MUNIX M6a): SD 2.0 standard capacity, byte addressing */
 void sdcard_set_ap30_internal(sdcard_t *c);
 /* a command on CMD; returns RESP_*; *busy = R1b; the data direction the command starts (DATA_*) */

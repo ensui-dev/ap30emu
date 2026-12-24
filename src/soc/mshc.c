@@ -27,7 +27,8 @@
 #define FIFO_WORDS 32
 
 enum { R_CD = 1u << 2, R_DTO = 1u << 3, R_TXDR = 1u << 4, R_RXDR = 1u << 5, R_DCRC = 1u << 7, R_RTO = 1u << 8,
-       R_DRTO = 1u << 9, R_FRUN = 1u << 11, R_HLE = 1u << 12, R_ACD = 1u << 14 };
+       R_DRTO = 1u << 9, R_FRUN = 1u << 11, R_HLE = 1u << 12, R_ACD = 1u << 14,
+       R_EBE = 1u << 15 };
 
 typedef struct mshc {
     soc_t *soc;
@@ -238,8 +239,8 @@ static void data_tick(emu_t *e, void *arg)
         dma_kick(m, e->now);
         return;
     }
-    if (m->data_dir == DATA_READ && c->ecc_fail) {
-        /* an unreadable block (--power-cut-torn ecc): no start bit on DAT, the controller's data timeout runs:
+    if (m->data_dir == DATA_READ && (c->ecc_fail || c->hung)) {
+        /* an unreadable block (--power-cut-torn ecc) or a card that stopped answering: no start bit on DAT, the controller's data timeout runs:
          * TMOUT[31:8] card clocks (TRM ch. 10 TMOUT) */
         m->drto_wait = true;
         data_schedule(m, e->now + cycles_ps(m, m->tmout >> 8));
@@ -252,7 +253,7 @@ static void data_tick(emu_t *e, void *arg)
             for (unsigned i = 0; i < n; i++) {
                 uint8_t b = 0xFF;
                 if (!sdcard_read_byte(c, &b)) {
-                    if (c->ecc_fail) {           /* the next block of a CMD18 is unreadable: wait for the timeout */
+                    if (c->ecc_fail || c->hung) {   /* the next block of a CMD18 is unreadable: wait for the timeout */
                         m->drto_wait = true;
                         data_schedule(m, e->now + cycles_ps(m, m->tmout >> 8));
                         fifo_flags(m);
@@ -300,6 +301,11 @@ static void data_tick(emu_t *e, void *arg)
     }
     emu_time_t dt = cycles_ps(m, (bits + width - 1) / width) + gap;
     if (m->data_left == 0) {
+        if (m->data_dir == DATA_WRITE && c->hung) {
+            m->rintsts |= R_EBE;                 /* no CRC status from the card (TRM RINTSTS bit 15) */
+            data_done(m);
+            return;
+        }
         if (m->data_dir == DATA_WRITE) {
             m->data_busy = true;                 /* programming: DAT0 low */
             event_schedule(e, &m->busy_ev, e->now + dt + 250 * PS_PER_US);   /* [?] SD-NAND program time */

@@ -288,6 +288,21 @@ int main(void)
           "ECC: written again, the sector reads back");
     wr(0x14, 0xFFFFFF40u);
 
+    /* a card that stops answering: a running read times out, commands get no response, a write no CRC status */
+    wr(0x44, 0xFFFF);
+    wr(0x14, 0x00100040);
+    wr(0x20, 1024);
+    cmd(18, 40, RESP | DATA);
+    run_us(200);
+    sdcard_hang(&card, true);
+    for (int i = 0; i < 1000 && !(rd(0x44) & 8); i++) { while ((rd(0x48) >> 17) & 0x1FFF) rd(0x200); run_us(10); }
+    CHECK((rd(0x44) & (1u << 9)) && (rd(0x44) & 8), "hung card: a running read ends with the data timeout");
+    wr(0x44, 0xFFFF);
+    CHECK(cmd(13, rca << 16, RESP) & (1u << 8), "hung card: no response to CMD13");
+    sdcard_hang(&card, false);
+    CHECK(card.state == 0, "hung card: idle again once it answers");
+    wr(0x14, 0xFFFFFF40u);
+
     sdcard_power_cycle(&card);
     CHECK(!card.dead && card.state == 0, "power cut: the card comes back idle at power-on");
 

@@ -34,6 +34,10 @@
  * PDN_DONE (0x0F0000 bit 0) when PDN_HP is set and a ramp in progress has ended, at once otherwise [inferred: M7b
  * R1 muted 30 ms before PDN_HP and saw PDN_DONE 50 ms after it, M7c R1 muted 150 ms before and saw it at once; an
  * unmuted output at PDN_HP is not measured]. With PDN_HP set the output is off.
+ * The ramp steps with the serial clock: while LRCK stands still a ramp stays where it is, and a PDN_DONE waiting for
+ * its end does not come [inferred from two device observations: with I2S TX stopped right after the mute, an AP30
+ * running Aerogel saw no PDN_DONE within 100 ms at any rate change, and with TX left running 25 and 43 ms after
+ * PDN_HP; M7b / M7c, TX running, 0-50 ms]. With no ramp in progress PDN_DONE comes at once, clocks or not [?: not measured without the clocks].
  * Data-sheet rules as warnings: OUT_FS changed while the amp is powered (DS
  * 7.5.1), reserved OUT_FS value, sample-rate code that does not match LRCK.
  */
@@ -84,6 +88,7 @@ static bool read_only(uint32_t reg)
 static double att_at(const cs43198_t *d, int ch, emu_time_t t)
 {
     double a0 = d->att0[ch], a1 = d->att_target[ch];
+    if (!d->lrck && d->ramp_soft[ch]) return a0; /* no LRCK: the ramp stands still */
     if (!d->ramp_soft[ch] || t <= d->ramp_t0[ch]) return t <= d->ramp_t0[ch] && d->ramp_soft[ch] ? a0 : a1;
     double step = (double)(t - d->ramp_t0[ch]) * RAMP_DB_PER_PS;
     return a0 < a1 ? fmin(a1, a0 + step) : fmax(a1, a0 - step);
@@ -96,10 +101,36 @@ static emu_time_t ramp_end(const cs43198_t *d, int ch)
     return d->ramp_t0[ch] + (emu_time_t)(fabs(d->att_target[ch] - d->att0[ch]) / RAMP_DB_PER_PS);
 }
 
+/* PDN_DONE once a ramp in progress has ended; a ramp standing still without LRCK holds it back */
+static void pdn_schedule(cs43198_t *d, emu_time_t now)
+{
+    emu_t *e = d->soc->emu;
+    event_cancel(e, &d->pdn_ev);
+    if (!d->pdn_wait) return;
+    emu_time_t done = now;
+    for (int ch = 0; ch < 2; ch++) {
+        if (!d->lrck && d->ramp_soft[ch] && d->att0[ch] != d->att_target[ch]) return;
+        if (d->lrck && ramp_end(d, ch) > done) done = ramp_end(d, ch);
+    }
+    event_schedule(e, &d->pdn_ev, done > now ? done : now + 1);
+}
+
+void cs43198_lrck(cs43198_t *d, bool on, emu_time_t t)
+{
+    if (on == d->lrck) return;
+    for (int ch = 0; ch < 2; ch++) {
+        if (!on) d->att0[ch] = att_at(d, ch, t); /* freeze here ... */
+        d->ramp_t0[ch] = t;                      /* ... and go on from here */
+    }
+    d->lrck = on;
+    pdn_schedule(d, t);
+}
+
 static void pdn_done(emu_t *e, void *arg)
 {
     cs43198_t *d = arg;
-    (void)e;
+    d->pdn_wait = false;
+    emu_log(e, LOG_DEBUG, "cs43198: PDN_DONE");
     if (d->powered) d->int_status |= 0x01;      /* PDN_DONE_INT */
 }
 
@@ -185,6 +216,7 @@ static void reg_write(cs43198_t *d, uint32_t reg, uint8_t v)
 {
     emu_t *e = d->soc->emu;
     uint8_t old = cs43198_get(d, reg);
+    emu_log(e, LOG_DEBUG, "cs43198: 0x%06x <- 0x%02x (was 0x%02x)", reg, v, old);
     if (reg == R_HP_CTL) {
         if (!(cs43198_get(d, R_PWR) & PDN_HP) && ((v ^ old) & 0x30) && !d->warned_outfs) {   /* OUT_FS, bits 5:4 */
             d->warned_outfs = true;
@@ -198,8 +230,10 @@ static void reg_write(cs43198_t *d, uint32_t reg, uint8_t v)
                     "1.41 Vrms", v);
         }
     }
-    if (reg == R_PWR && (old & PDN_HP) && !(v & PDN_HP))
+    if (reg == R_PWR && (old & PDN_HP) && !(v & PDN_HP)) {
+        d->pdn_wait = false;
         event_cancel(e, &d->pdn_ev);
+    }
     if (reg == R_PWR && (old & PDN_XTAL) && !(v & PDN_XTAL)) {
         d->xtal_on_at = emu_now(e);
         d->int_status |= 0x10;                   /* XTAL_READY_INT (assumed at once) */
@@ -208,12 +242,9 @@ static void reg_write(cs43198_t *d, uint32_t reg, uint8_t v)
     set(d, reg, v);
     if (reg == R_VOL_A || reg == R_VOL_B || reg == R_PCM_PATH1 || reg == R_PWR) {   /* (R_PWR: PDN_DONE below) */
         emu_time_t now = emu_now(e);
+        if (reg == R_PWR && !(old & PDN_HP) && (v & PDN_HP)) d->pdn_wait = true;
         retarget(d, now);
-        if (reg == R_PWR && !(old & PDN_HP) && (v & PDN_HP)) {   /* PDN_DONE once a ramp in progress has ended */
-            emu_time_t done = now;
-            for (int ch = 0; ch < 2; ch++) if (ramp_end(d, ch) > done) done = ramp_end(d, ch);
-            event_schedule(e, &d->pdn_ev, done > now ? done : now + 1);
-        }
+        pdn_schedule(d, now);
     }
     if (reg == R_HPDET) {
         if (!hp_enabled(d)) {                    /* disabled: no status, events cleared (DS 7.5.11) */
@@ -298,6 +329,7 @@ void cs43198_reset(cs43198_t *d)
     d->int_status = 0;
     d->hp_status = 0;
     event_cancel(d->soc->emu, &d->hp_ev);
+    d->pdn_wait = false;
     event_cancel(d->soc->emu, &d->pdn_ev);        /* registers: DS reset values (cs43198_get) */
     for (int ch = 0; ch < 2; ch++) {            /* no ramp in progress: at the reset targets */
         d->ramp_soft[ch] = false;
