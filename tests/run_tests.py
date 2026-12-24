@@ -626,6 +626,40 @@ class VopPanel(unittest.TestCase):
         self.assertIn("vop-cmd-in-split-mode", log)
         self.assertNotEqual(px(0, 0), (255, 0, 0))            # the extra NOP ends RAMWR: nothing drawn (M4 R6)
 
+    def test_fifo_holds_thirty_waiting_words(self):
+        """MUNIX M4 R4: after a long four-phase burst STATUS's line field moves on by 60 pixels, two per word"""
+        log, _ = run_image(SOC_PRE + DRAIN + """
+  movs r1, #6
+  str r1, [r5]                 @ four-phase
+  ldr r1, =0x2102
+  str r1, [r5, #0x08]          @ timing 2/8/2
+  movs r0, #200
+4:
+  str r1, [r5, #0x2C]          @ faster than the bus: the FIFO fills
+  subs r0, #1
+  bne 4b
+  ldr r2, [r5, #0x24]
+  ldr r0, =4000
+5: subs r0, #1
+  bne 5b
+  ldr r3, [r5, #0x24]
+  subs r3, r3, r2
+  ubfx r3, r3, #16, #9
+  movs r1, #10
+  udiv r2, r3, r1
+  mls r3, r2, r1, r3
+  adds r2, #'0'
+  adds r3, #'0'
+  ldr r4, =0x400B0000          @ UART1
+  str r2, [r4]
+  str r3, [r4]
+  str r1, [r4]
+  bkpt #0
+""")
+        m = re.search(r"uart1> (\d\d)", log)
+        self.assertTrue(m, log)
+        self.assertIn(int(m.group(1)), (60, 61, 62), log)    # and what is left of the word being sent
+
     def test_status_never_busy(self):
         body = SOC_PRE + DRAIN + "  movs r1, #2\n  str r1, [r5]\n" + DRAIN
         body += "  movw r1, #0xF800\n" + "  str r1, [r5, #0x2C]\n" * 40

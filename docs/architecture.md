@@ -756,3 +756,22 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   plain stores, which it does limit, agree within 0.1 % (20,723 / 20,733 us at 48 MHz, 5,699 / 5,701 us at 200 MHz),
   so they say nothing about the store's own cost. Whether the missing cycles belong to the store to the VOP or to the
   other instructions can't be told from this: the same loop with a store to RAM has to be timed on a device.
+* 2026-12-24, the VOP's FIFO. M4D prints the time of a DMA frame with the driver's drain after it, at least the time a
+  64-entry FIFO needs plus 10 us. All nine times were short here, by 49-52 words' time at 48 MHz and 108-120 at 200 MHz,
+  whatever the word's length (26 to 110 cycles). With the drain's fixed part taken off, the device's DMA ends with 10-20
+  words left to send, the model's with 128: 64 in the FIFO, which was kept full, and the last batch of 64, whose
+  interrupt came when the batch started. The TRM (15.4) has watermarks "almost empty" (bits 12:8) and "almost full"
+  (4:0, a value below 2 counts as 2) for the FIFO, both 0 at reset, and neither MUNIX nor the stock firmware sets them.
+  Now request 14 is raised when no more entries wait than "almost empty" says, and a store waits when only "almost
+  full" entries are free. Depth 32: M4 R4's STATUS line field moved on by 60 pixels, 30 words, after a burst of stores,
+  which is 32 less the 2 (the "44" in the old comment was that drain's 44 us read as words). Nothing was fitted. M4D,
+  before / now (device), us: 48 MHz 19253 / 19279 (19281), 22213 / 22244 (22245), 28133 / 28172 (28172), 39973 / 40027
+  (40028); 200 MHz 4636 / 4650 (4650), 5348 / 5365 (5366), 6775 / 6796 (6796), 11054 / 11089 (11089), 19612 / 19674
+  (19675). T13's longest flush 4862 / 4864 us (4867).
+  HIFIYF23, 20 s: 1,448,486,381 -> 1,448,460,684 instructions, the same frame; the three modes, ARM64 (qemu-user) and
+  Windows (Wine) alike. Test: test_fifo_holds_thirty_waiting_words.
+* 2026-12-24, write times, evidence only. The author of an Aerogel pull request (#52) reports, measured from a PC over
+  USB on another AP30, 2.7 ms for a single-sector write to the internal flash and 6.0 ms to their microSD card. Both
+  contain the USB transfer and the PC's own time, so neither gives a programming time, but their difference is the
+  cards' own: the model's 250 us for every write is an unmeasured placeholder and likely several times too short. Left
+  as it is until a device run times the busy signal itself.

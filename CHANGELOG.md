@@ -7,6 +7,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Display controller: the FIFO is 32 entries deep with at most 30 waiting (64 before, an assumption), and DMA refills it
+  a burst at a time when it runs empty, by the watermarks the TRM describes, instead of keeping it full. MUNIX M4D's nine
+  full-frame DMA times (4.6 to 40 ms, at 48 and 200 MHz) are within 2 us of the device's; before they were 14-63 us
+  short. A DMA transfer now ends, with its interrupt, when its last item has moved, not when the last burst starts.
+  `make check` compares M4D's frame times with the device's. Save states change format (4).
 * Input scripts: `reset` (a system reset as the watchdog's, RAM kept) and `power_cut` (RAM lost, the firmware boots
   anew). When the firmware powers the player off, a headless run goes on if the script still presses Power or connects
   USB power, and that starts the player again: a firmware's own shutdown and what it restores can be tested in one run.

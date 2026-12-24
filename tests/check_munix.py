@@ -171,13 +171,17 @@ def check_m4(munix):
 
 def check_m4d(munix):
     """M4D's result screen (MUNIX docs/m4d.md): write-mode bands flushed by DMA in three modes, the five
-    200 MHz patch rows; no hardware warning (strict). Times are not compared: no device run yet."""
+    200 MHz patch rows; no hardware warning (strict); the nine full-frame times against the device's (MUNIX
+    tests/results/2026-11-25-m4d-ap30.toml), within 0.1 %."""
+    device = {"1/1/1": 19281, "1/2/1": 22245, "1/4/1": 28172, "1/8/1": 40028,      # 48 MHz
+              "1/01/1": 4650, "1/02/1": 5366, "1/04/1": 6796, "2/08/2": 11089, "4/16/4": 19675}      # 200 MHz
     with tempfile.TemporaryDirectory() as d:
         png = os.path.join(d, "m4d.png")
         rc, log = run(os.path.join(munix, "build/m4d/M4D.IMG"), "30s", extra=["--strict", "--dump-frame", "29s:" + png])
         if rc != 0:
             return False, "exit %d:\n%s" % (rc, log[-600:])
         w, h, px = read_png(png)
+        text = screentext.screen_text(png, munix)
     red, green, blue, white = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)
     want = []
     for band_y in (20, 38, 56):                            # bands A HWS, B STK, C W16
@@ -188,7 +192,11 @@ def check_m4d(munix):
         for x, c in ((145, red), (175, green), (205, blue), (235, white)):
             want.append((x, y, c))
     bad = ["(%d,%d) %s want %s" % (x, y, px[y][x], c) for x, y, c in want if px[y][x] != c]
-    return not bad, "; ".join(bad) or "DMA bands A/B/C and the five 200 MHz patches drawn, no hardware warning"
+    got = {k: int(v) for k, v in re.findall(r"^(\d/\d+/\d) +(\d{6})\b", text, re.M)}
+    bad += ["frame at %s: %s us (device %d)" % (k, got.get(k, "?"), v) for k, v in device.items()
+            if abs(got.get(k, 0) - v) > v * 0.001]
+    return not bad, "; ".join(bad) or ("DMA bands A/B/C and the five 200 MHz patches drawn, no hardware warning; nine frame "
+                                       "times within %d us of the device's" % max(abs(got[k] - v) for k, v in device.items()))
 
 
 def bar_split(w, h, px):

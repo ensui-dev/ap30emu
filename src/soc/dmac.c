@@ -17,15 +17,13 @@
  * Timing: an item costs 2 hclk cycles on the bus, plus each access's crossing of the bridge to the other clock
  * domain as the cores pay it (soc_cross_costs: DMAC1 sits with core A, so HIGHRAM costs it what it costs core A)
  * [measured: MUNIX M3b R1, 1024 words SYSRAM0 <-> HIGHRAM1 at 48 / 48 MHz, 225 / 226 us with the polling, about
- * 10.5 hclk per word; emulated 2 + 8 = 10]; a store to the VOP waits while
- * its FIFO is full (the hardware handshake on request 14); a peripheral that is
- * not requesting (FIFO full on a write, empty on a read) makes the channel wait
- * (bus_wait). Transfer types 0-3 (DMAC flow control) are modelled.
+ * 10.5 hclk per word; emulated 2 + 8 = 10]; the transfer ends, with its interrupt, when the last item has been
+ * moved. Transfer types 0-3 (DMAC flow control) are modelled.
  * Hardware handshaking (CFG_LO HS_SEL_SRC 11 / HS_SEL_DST 10 = 0, interface number in CFG_HI SRC_PER / DEST_PER):
  * a peripheral connected with dmac_hs_connect is asked before each transaction; a burst request moves
  * SRC_MSIZE / DEST_MSIZE items (CTL_LO 16:14 / 13:11: 1, 4, 8, ... 256), or what is left of the block, a single
- * request one item; without a request the channel waits for dmac_hs_request. Interfaces nobody connected (the
- * VOP's request 14) keep the bus_wait / stall model above.
+ * request one item; without a request the channel waits for dmac_hs_request. On interfaces nobody connected a
+ * peripheral that is not ready (FIFO full on a write, empty on a read) makes the channel wait (bus_wait).
  * Arbitration: a controller has one master bus, so its channels take turns, a transaction at a time (a burst for a
  * handshaking peripheral; for memory, SRC_MSIZE items when another channel is active, else up to 64); the highest
  * CFG_LO.CH_PRIOR wins (7:5, 7 highest; reset value = the channel number) [TRM ch8], equal priorities go to the
@@ -43,6 +41,7 @@ typedef struct dmach {
     uint32_t cur_src, cur_dst, left;             /* current block */
     bool active;
     bool waiting;                                /* parked until its handshake interface requests */
+    bool ending;                                 /* the last items are on their way: done at the event */
     unsigned line;
     event_t ev;
     struct dmac *d;
@@ -190,6 +189,7 @@ static void step(emu_t *e, void *arg)
     emu_time_t t = c->ev.when;
     (void)e;
     if (!c->active) return;
+    if (c->ending) { c->ending = false; finish(c, false); return; }
     if (c->cfg_lo & (1u << 8)) {                 /* suspended: check again later */
         event_schedule(d->soc->emu, &c->ev, t + 10 * PS_PER_US);
         return;
@@ -274,8 +274,8 @@ static void step(emu_t *e, void *arg)
         event_schedule(d->soc->emu, &c->ev, t + 5 * item_ps);
         return;
     }
-    c->ev.when = t;
-    finish(c, false);
+    c->ending = true;
+    event_schedule(d->soc->emu, &c->ev, t);
 }
 
 static void enable(dmac_t *d, unsigned n, emu_time_t now)
@@ -286,7 +286,7 @@ static void enable(dmac_t *d, unsigned n, emu_time_t now)
         return;
     }
     c->active = true;
-    c->waiting = false;
+    c->waiting = c->ending = false;
     master_at(d, now);
     if ((c->ctl_lo & ((1u << 27) | (1u << 28))) && (c->llp & ~3u)) {
         if (!load_lli(c, c->llp)) { finish(c, true); return; }
