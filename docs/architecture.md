@@ -863,3 +863,17 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   The player check opens the track on MUNIX players that list the volumes first (88ec004) as well as on earlier ones, and
   reports a player that never starts it. T16's and M11b's times are held to the device's in both directions only with the
   very image the device ran, as M3's already were; other builds may be faster (MUNIX's JPEG decoder now is).
+* 2026-12-24, the FAT32 hint for the next free cluster on the internal volume (no change to the emulator). The author of an
+  Aerogel pull request (#52) reports that on the factory format (FAT32, 512-byte clusters) an index update "did not finish in
+  minutes"; here it took 0.7 s from an `--internal-dir` volume (81 tracks, 122 MB). The difference is FSInfo's next-free
+  field. With 2 in it, or 0xFFFFFFFF, the same build searches the FAT from the start again and again: 249,871 sectors read
+  instead of 3,369, and the last write comes 108 s after the start of the update. The free count makes no difference.
+  Whether their volume had such a hint is not known [inferred].
+  Which one a player has: the official format leaves free = 0xFFFFFFFF, next = 2 (V1.8.3 here; the backup FSInfo sector
+  in a dump of a real player says the same). The main sector of that dump has free 0x5C4FB, next 0xE007, both filled in with
+  57,349 clusters in use, although only 4 are now. The other 57,345 are exactly the size of a firmware file (29,360,132
+  bytes): the hint was written with one on the volume, and deleting it did not change the hint. So a filled-in hint, as `--internal-dir` writes it, is what a volume filled
+  from a PC has, and 2 is what a volume has straight after the format.
+  The pull request's build also plays from `--internal-dir` without a card, as FAT16 with 32 KiB clusters and as FAT32
+  with 512-byte ones: index, list, playback, no audible gap.
+  The MUNIX player check now also plays from the internal storage without a card (players that list both volumes).

@@ -1083,7 +1083,26 @@ def check_m11b(munix):
 def check_player(munix):
     """The AP30 player preset (MUNIX docs/ap30-player.md): it plays a folder; paused, reset and started again
     with Play it goes on at the same place (the resume point, kept in PMU-SRAM); after a power cut it stays silent (that
-    RAM is lost). The file's pitch rises every half second, so the recording shows which part of it played."""
+    RAM is lost). The file's pitch rises every half second, so the recording shows which part of it played.
+    From the microSD card and, if the player lists both volumes, from the internal one without a card."""
+    keys = ("3.5s tap a\n5s tap a\n6.5s tap a\n", "3.5s tap a\n4.5s tap a\n5.5s tap a\n6.5s tap a\n")
+    # Folders, the folder, the track; from MUNIX 88ec004 on Folders lists the volumes first (microSD, internal)
+    ok, what = player_run(munix, "--sd-dir", keys[0])
+    if what is not None:                         # an older player: no list, the card only
+        return ok, what
+    ok, what = player_run(munix, "--sd-dir", keys[1])
+    if what is None:
+        return False, "no sound: the player never started the track"
+    if not ok:
+        return False, what
+    ok, internal = player_run(munix, "--internal-dir", keys[0])      # one volume: no list
+    if not ok:
+        return False, "internal storage: " + (internal or "no sound: the player never started the track")
+    return True, what + "; the same from the internal storage without a card"
+
+
+def player_run(munix, where, keys):
+    """One run of check_player with the file in the volume `where`: (passed, text), text None without any sound."""
     fs, step = 44100, 22050
     with tempfile.TemporaryDirectory() as d:
         card, sc, wav = os.path.join(d, "card"), os.path.join(d, "in.txt"), os.path.join(d, "o.wav")
@@ -1095,22 +1114,18 @@ def check_player(munix):
         with open(os.path.join(card, "STEPS", "STEPS.WAV"), "wb") as f:
             f.write(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + 2 * len(pcm), b"WAVE", b"fmt ", 16, 1, 2, fs, 4 * fs, 4, 16,
                                 b"data", 2 * len(pcm)) + pcm.tobytes())
-        # Folders, the folder, the track; from MUNIX 88ec004 on Folders lists the volumes first (microSD, internal)
-        for keys in ("3.5s tap a\n5s tap a\n6.5s tap a\n", "3.5s tap a\n4.5s tap a\n5.5s tap a\n6.5s tap a\n"):
-            with open(sc, "w") as f:
-                f.write("3s tap down\n" + keys + "10s tap play\n11s reset\n15s tap play\n18s power_cut\n22s tap play\n")
-            rc, log = run(os.path.join(munix, "build/ap30-player/AP30PLAY.IMG"), "24s",
-                          extra=["--sd-dir", card, "--input", sc, "--wav", wav])
-            raw = b""
-            if os.path.exists(wav):
-                with open(wav, "rb") as f:
-                    raw = f.read()
-            at = raw.find(b"data")
-            x = array.array("f", raw[at + 8:] if at >= 0 else b"")[0::2]
-            if len(x) and max(x) > 1e-4:
-                break
+        with open(sc, "w") as f:
+            f.write("3s tap down\n" + keys + "10s tap play\n11s reset\n15s tap play\n18s power_cut\n22s tap play\n")
+        rc, log = run(os.path.join(munix, "build/ap30-player/AP30PLAY.IMG"), "24s",
+                      extra=[where, card, "--input", sc, "--wav", wav])
+        raw = b""
+        if os.path.exists(wav):
+            with open(wav, "rb") as f:
+                raw = f.read()
+        at = raw.find(b"data")
+        x = array.array("f", raw[at + 8:] if at >= 0 else b"")[0::2]
     if not len(x) or max(x) <= 1e-4:
-        return False, "no sound: the player never started the track"
+        return False, None
     seen, n = [], fs // 20                       # the file's half second playing in each 50 ms of the recording
     for i in range(0, len(x) - n, n):
         w = x[i:i + n]
