@@ -840,7 +840,9 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   Checked: 30,000 random loops on x86-64, 6,000 each on ARM64 (qemu-user) and Windows (Wine), none differ; an error
   planted in the new code shows in 48 of 600; the boot and 10 s of playback, sound included, identical by default, with
   --jit-hot 1 and --no-jit; make test, make check, make check-official on the four versions. M10b's check takes placing
-  times from 3.0 ms on: MUNIX 5be04c5 brought them from 3.7 to 3.3 ms here, with the same emulator.
+  times from 3.0 ms on: 3.7 ms became 3.3 with MUNIX 5be04c5, with the same emulator. (Its author found the cause: not
+  that change itself, but the loop clearing the app's memory, which it moved to another alignment. With memset instead
+  the placing takes 1.8 ms; the check takes 1.6-2.2 as well.)
 * 2026-12-24, files on the internal storage (prompted by a third-party firmware that can now run without a card, from a user
   volume its installer formats as FAT16 with 32 KiB clusters). The volume builder makes FAT16 as well as FAT32, with a
   given cluster size; readers go by the cluster count alone, so a count outside the type's range is refused, as are more

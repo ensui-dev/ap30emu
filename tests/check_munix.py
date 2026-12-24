@@ -948,7 +948,8 @@ def check_m10a(munix):
 def check_m10b(munix):
     """M10b: apps from the card (MUNIX docs/m10b.md): the list and its refusals, the first five crash tests with the
     fault addresses and causes the device showed, and the load times (device, at 200 MHz with music: read 672-883 us,
-    placed 3.8-4.0 ms; MUNIX from 5be04c5 on places them faster, not yet timed on a device)."""
+    placed 3.8-4.0 ms. Most of the placing is clearing the app's memory: a loop in those images, whose
+    speed depends on its alignment, 3.3-3.7 ms here; memset in MUNIX after dda40ad, 1.8 ms here, not yet timed on a device)."""
     apps = os.path.join(munix, "build/m10b/apps")
     with tempfile.TemporaryDirectory() as d:
         card, sc = os.path.join(d, "card"), os.path.join(d, "in.txt")
@@ -969,7 +970,7 @@ def check_m10b(munix):
     bad += ["the log lacks '%s'" % w for w in ("FAULT PC 03020298 UNDEFINSTR", "FAULT PC 030202A8 DIVBYZERO",
                                                "FAULT PC 00000000 INVSTATE", "CRASH TEST: STACK", "RDERR 0") if w not in t2]
     loads = [(int(a), int(b)) for a, b in re.findall(r"READ (\d+) PLACE (\d+)", t1 + "\n" + t2)]
-    if not loads or any(not 200 <= r <= 1100 or not 3000 <= q <= 4200 for r, q in loads):
+    if not loads or any(not 200 <= r <= 1100 or not (1600 <= q <= 2200 or 3000 <= q <= 4200) for r, q in loads):
         bad.append("load times %s" % loads)
     if "HARDWARE" in log or "system reset" in log:
         bad.append("hardware warning or a reset")
