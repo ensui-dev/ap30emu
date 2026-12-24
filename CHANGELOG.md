@@ -7,6 +7,25 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+Music from the internal storage, timing closer to the player's, a faster JIT, and a fix for dimmed screens.
+
+In short, against 0.1.2:
+
+* `--internal-dir DIR` puts a folder on the player's internal storage: no microSD card needed.
+* A firmware that dims the screen (Aerogel) is shown dimmed, not at full brightness.
+* Faster: 20 s of the official firmware's start-up take 5.6 s instead of 8.6 s on a 2017 laptop (x86-64), and starting
+  up and playing a 24-bit 96 kHz FLAC, 41 s in all, 23 s instead of 27 s.
+* CPU, display and microSD timing fitted further to measurements on a player. Reading a file one sector at a time from
+  the card was up to twice as slow as on the player.
+* The official firmware's USB Audio mode is recognised (the USB audio chip's sound isn't emulated). Too long USB
+  transfers hang as on the player, and a cable pull follows the USB standard.
+* For testing firmware: `--power-cut` and `--write-log`, and in input scripts `reset`, `power_cut` and `microsd hang`.
+* Save states from 0.1.x don't load; what `--persist` saved does.
+
+In detail:
+
 * Fixed: the backlight followed the wrong pin-function register, so a firmware that dims it by PWM was shown at full
   brightness (Aerogel) unless it happened to set the same bits for another pin (the official firmware).
 * `--internal-dir DIR` puts a host folder on the internal storage, so a firmware can be used without a microSD card;
@@ -22,9 +41,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * USB: start-of-frame interrupts (GINTSTS.Sof), 8000 a second at high speed, 1000 at full speed. After a cable pull the
   player sees suspend 3 ms after the last SOF, as USB 2.0 has it, not at once. `make check` pulls the cable in newer
   MUNIX M13a images.
-* The JIT is faster on both hosts: 20 s of the official firmware take 29.3 G host instructions on x86-64 (45.1 before)
-  and about 30 % fewer CPU cycles, with the same instruction counts, frames and sound. A straight run is timed together
-  with the branch, load or store after it, literals are read directly, flags nobody reads aren't stored, and compiled
+* The JIT is faster on both hosts: 20 s of the official firmware take 29.3 G host instructions on x86-64 (45.1 before
+  this change) and about 30 % fewer CPU cycles, with the same instruction counts, frames and sound. A straight run is
+  timed together with the branch, load or store after it, literals are read directly, flags nobody reads aren't stored, and compiled
   blocks jump straight into each other.
 * CPU timing: a not-taken 16-bit conditional branch counted as an ordinary instruction for the fetch unit when it was
   the first one after a jump; its cost is now the same everywhere.
@@ -73,8 +92,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   (4.00 / 4.24 / 4.00 / 6.00 cycles at 200 MHz, device 4.00 / 4.25 / 4.01 / 5.98; before 2.99 / 2.99 / 3.00 / 4.74).
   T16's covers decode 4-6 % faster than on the device (before 4-8 %), T13 leaves 16.1 / 10.2 M rounds/s free (16.4 /
   9.3; before 17.9 / 11.8), M4D's busy loop is 300 % at 200 MHz as on the device (318), and core B's
-  set-up, whose variables lie in its code bank, takes 40.6 us at 48 MHz (45.3; before 32.0). The JITs are slower for
-  it: about 15 % on a firmware's start-up, 30 % on code that only computes. Save states of older versions don't load.
+  set-up, whose variables lie in its code bank, takes 40.6 us at 48 MHz (45.3; before 32.0). The JITs were
+  slower for it, about 15 % on a firmware's start-up; the faster JIT above more than makes up for that. Save states of
+  older versions don't load.
 * `make check` compares MUNIX T10's 34 cost rows with the device's (19 within 0.07 cycles, the others within their
   known differences).
 * microSD read timing: a read command that starts in the 4 KiB page of the last sector read takes 0.165 ms, not the full
