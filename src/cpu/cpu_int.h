@@ -126,30 +126,48 @@ void cpu_bkpt(core_t *c, unsigned imm);
 
 /* PC writes that may be an exception return or change the Thumb bit */
 void cpu_bx_write_pc(core_t *c, uint32_t v);
-/* fetch cycles a taken branch adds for its target: the target's word with its wait states, and the next word too
- * when the target is a 32-bit instruction straddling two words; sequential fetches are hidden by the prefetch
- * [measured: MUNIX T10, taken B.N / B.W to word-aligned and offset targets at 0 and 1 wait states, and the NOP
- * loop's cycles per pass]. A target outside the fetch region: its word only. */
-static inline unsigned cpu_refill(const core_t *c, uint32_t t)
+/* The fetch unit (fetch.c): what an instruction did, for core_t.fev; the costs by fetch-unit state (core_t.fs), one
+ * table per response cycle of the code's RAM. fs numbers the states between instructions; from an instruction's start
+ * step to its finish step, the ones within. */
+enum { FE_PLAIN, FE_DATA, FE_LOAD, FE_LOADM, FE_STORE, FE_STOREM, FE_NOTTAKEN,
+       FE_TAKEN, FE_RESET = FE_TAKEN + 2, FE_COUNT = FE_RESET + 2 };   /* TAKEN, RESET: + the new PC's halfword */
+#define FE_CYC 16                                /* the prefetch is idle well before */
+#define FS_MAX 256                               /* states between instructions (172 / 73 at 1 / 0 wait states) */
+#define FS_IN 128                                /* and within one (102 / 49) */
+struct fs_step { uint8_t fs, add; };             /* the next state, the cycles it adds */
+extern struct fetch_tab {
+    struct fs_step start[2][FS_MAX];             /* [32-bit instruction] waits for its words */
+    struct fs_step finish[FE_COUNT][FE_CYC][FS_IN];   /* [event][cycles it took] */
+    struct fs_step one[2][FS_MAX];               /* a register instruction of 1 cycle: start + finish, all its cycles */
+    struct fs_step taken[2][2][FS_MAX];          /* [32-bit][target's halfword] a taken branch of 2 cycles, all of them */
+    uint8_t loop[FS_IN];                        /* a pass of "subs; bne to it" that ends in its state, else 0 */
+    unsigned nstate, nin;
+} fetch_tab[2];
+void fetch_init(void);
+/* JITs: a run of k instructions (FSTEP each) in one lookup, all its cycles; *before = at most what all but the last take */
+#define FSTEP(wide, ev, cyc) ((uint16_t)((wide) | (cyc) << 1 | (ev) << 5))
+const struct fs_step *fetch_run(unsigned wait, const uint16_t *step, unsigned k, unsigned *before);
+static inline struct fetch_tab *fetch_tab_of(const core_t *c) { return &fetch_tab[c->fetch_wait != 0]; }
+static inline unsigned fetch_start(core_t *c, bool wide)
 {
-    unsigned w = c->fetch_wait;
-    uint32_t o = t - c->fetch_base;
-    if ((t & 2) && c->fetch_size && o < c->fetch_size - 1) {
-        uint16_t hw;
-        memcpy(&hw, c->fetch_ptr + o, 2);
-        if (hw >= 0xE800) return 1 + 2 * w;
-    }
-    return w;
+    struct fs_step s = fetch_tab_of(c)->start[wide][c->fs];
+    c->fs = s.fs;
+    c->fev = FE_PLAIN;
+    return s.add;
 }
+/* after cyc cycles from c->cycles */
+static inline unsigned fetch_finish(core_t *c, unsigned cyc)
+{
+    struct fs_step s = fetch_tab_of(c)->finish[c->fev][cyc < FE_CYC ? cyc : FE_CYC - 1][c->fs];
+    c->fs = s.fs;
+    if (c->fev >= FE_DATA && c->fev <= FE_STOREM) c->ls_end = c->cycles + cyc + s.add;
+    return s.add;
+}
+/* exception entry and return: the fetch starts anew, its time is in their cycles */
+static inline void fetch_reset(core_t *c) { c->fs = (c->r[15] >> 1) & 1; c->fev = (uint8_t)(FE_RESET + c->fs); }
 
-/* a taken branch (2 cycles in the handlers' counts) and its refill */
-static inline void cpu_branch(core_t *c, uint32_t v) { c->r[15] = v & ~1u; c->stall += cpu_refill(c, c->r[15]); }
-
-/* Sequential fetch: one word per 1 + the wait states, ahead of execution. 16-bit code takes a word per two
- * instructions, so it never waits at the RAMs' 0 or 1 wait state; a 32-bit instruction takes a whole word, so it
- * lasts at least 1 + the wait states [MUNIX T10: the 16-bit NOP loop runs one instruction per cycle at 0 and 1 wait
- * state]. The cost of an instruction of `wide` encoding that took `cyc` cycles: */
-static inline unsigned cpu_fetch_min(unsigned cyc, bool wide, unsigned fw) { return wide && cyc < 1 + fw ? 1 + fw : cyc; }
+/* a taken branch: 2 cycles in the handlers' counts, its target's fetch in the fetch unit's */
+static inline void cpu_branch(core_t *c, uint32_t v) { c->r[15] = v & ~1u; c->fev = (uint8_t)(FE_TAKEN + ((v >> 1) & 1)); }
 
 /* special registers */
 uint32_t cpu_mrs(core_t *c, unsigned sysm);
@@ -163,5 +181,7 @@ bool cpu_privileged(const core_t *c);
 /* execute one instruction at c->r[15]; returns the cycles it took (0 if it faulted) */
 unsigned exec_one(core_t *c);
 void exec_run(core_t *c, uint64_t target);
+/* JITs: a handler with the fetch unit's steps around it, added to c->cycles / c->stall */
+unsigned jit_step(core_t *c, uint32_t h1, uint32_t h2, exec_fn fn);
 
 #endif

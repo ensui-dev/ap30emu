@@ -748,6 +748,38 @@ def check_m12b(munix):
                                        "%d write commands, all inside the area" % len(runs))
 
 
+def check_t10(munix):
+    """T10's cost table (cycles per operation at 48 / 200 MHz) against the device's two runs: MUNIX
+    tests/results/2026-12-21-t10-ap30.toml and 2026-12-22-t10-ap30.toml. Rows still off have a wider margin."""
+    device = {
+        "A": (4.12, 15.51), "B1": (1.24, 2.26), "B2": (1.11, 1.25), "B3": (1.87, 3.48), "C1": (25.99, 28.98),
+        "C2": (21.00, 25.98), "D": (29.99, 36.98), "E1": (1.99, 3.99), "E2": (1.99, 4.25), "E3": (1.99, 4.01),
+        "E4": (2.87, 5.98), "F1": (8.37, 12.50), "F2": (7.76, 11.75), "F3": (9.37, 14.49), "F4": (8.75, 13.76),
+        "G0": (1.25, 1.25), "G1": (9.41, 7.26), "G2": (8.65, 5.76), "G3": (12.41, 12.12), "G4": (8.70, 7.63),
+        "H1": (1.00, 1.99), "H2": (2.99, 3.98), "H3": (2.99, 3.02), "H4": (3.25, 4.22), "H5": (1.00, 1.99),
+        "H5I": (2.99, 3.98), "H5M": (1.00, 2.01), "H6": (1.00, 2.00), "H6R": (1.00, 1.98), "H6C": (3.00, 3.13),
+        "H7": (2.25, 2.75), "H8": (3.62, 15.50), "H9": (19.99, 20.99), "H10": (5.87, 6.86),
+    }
+    margin = {"A": .06, "B3": .16, "C1": .05, "C2": .23, "D": .17, "F1": .07, "F2": .05, "F3": .06, "F4": .05,
+              "G1": .03, "G2": .07, "G3": .19, "G4": .21, "H6C": .05, "H7": .23}
+    with tempfile.TemporaryDirectory() as d:
+        sc, p1, p5 = (os.path.join(d, n) for n in ("t10.txt", "1.png", "5.png"))
+        with open(sc, "w") as f:
+            f.write("15.8s dump %s\n16s tap function\n16.4s tap function\n16.8s tap function\n17.4s tap function\n"
+                    "17.8s dump %s\n18s quit\n" % (p1, p5))
+        rc, log = run(os.path.join(munix, "build/t10/T10.IMG"), "60s", extra=["--input", sc])
+        if not (os.path.exists(p1) and os.path.exists(p5)):
+            return False, "no result pages (exit %d)" % rc
+        text = screentext.screen_text(p1, munix) + "\n" + screentext.screen_text(p5, munix)
+    got = {m[1]: (float(m[2]), float(m[3]))
+           for m in re.finditer(r"^([A-H]\d*[A-Z]?) .*?(\d+\.\d+) +(\d+\.\d+)$", text, re.M)}
+    bad = ["%s %s" % (k, "%.2f / %.2f (device %.2f / %.2f)" % (got[k] + v) if k in got else "missing")
+           for k, v in device.items()
+           if k not in got or any(abs(g - w) > max(0.07, w * margin.get(k, 0)) for g, w in zip(got[k], v))]
+    return not bad, "; ".join(bad) or "%d rows; %d of them within 0.07 cycles of the device" % (
+        len(device), sum(all(abs(g - w) <= 0.07 for g, w in zip(got[k], v)) for k, v in device.items()))
+
+
 CHECKS = [
     ("t0", "build/t0/T0.IMG", check_t0),
     ("t0k", "build/t0/T0.IMG", check_t0_keys),
@@ -767,6 +799,7 @@ CHECKS = [
     ("m7d", "build/m7d/M7D.IMG", check_m7d),
     ("m8a", "build/m8a/M8A.IMG", lambda m: m8_check(m, "m8a")),
     ("m8b", "build/m8b/M8B.IMG", lambda m: m8_check(m, "m8b")),
+    ("t10", "build/t10/T10.IMG", check_t10),
     ("m12b", "build/m12b/M12B.IMG", check_m12b),
 ]
 

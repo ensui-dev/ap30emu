@@ -202,38 +202,38 @@ static bool dp_op(core_t *c, unsigned op, uint32_t n, uint32_t m, bool sc, uint3
  *   directly after it 1 more (H9, PUSH + POP of 8 registers, 19.99 / 20.99). LDRD / STRD the same [inferred]. Only
  *   single accesses overlap (Cortex-M3 TRM), so a single load after a multiple one takes 3 [inferred].
  * The JITs emit the same rules inline. */
-static void ls_done(core_t *c, unsigned kind, unsigned t, unsigned k, bool wide)
-{
-    c->ls_kind = (uint8_t)kind;
-    c->ls_rt = (uint8_t)t;
-    c->ls_end = c->cycles + cpu_fetch_min(k + c->stall, wide, c->fetch_wait);
-}
+static bool in_code_bank(const core_t *c, uint32_t addr) { return addr - c->fetch_base < c->fetch_size; }
 
-/* after a single load of register t through base n / offset m (0xFF: none): its cycles, the stamps set */
-static unsigned ld_cost(core_t *c, unsigned t, unsigned n, unsigned m, bool wide)
+/* after a single load of register t at addr through base n / offset m (0xFF: none): its cycles, the stamps set
+ * (ls_end by fetch_finish) */
+static unsigned ld_cost(core_t *c, unsigned t, uint32_t addr, unsigned n, unsigned m)
 {
     unsigned k = 3;
     if (c->cycles == c->ls_end) {
         if (c->ls_kind != LS_LOAD) k = 2 + c->ls_kind;     /* 2 / 3 / 4: LS_STORE / _MULTI / _STORE_PEND */
         else if (c->ls_rt != n && c->ls_rt != m) k = 1;
     }
-    ls_done(c, LS_LOAD, t, k, wide);
+    c->ls_kind = LS_LOAD;
+    c->ls_rt = (uint8_t)t;
+    c->fev = in_code_bank(c, addr) ? FE_LOAD : FE_DATA;
     return k;
 }
 
-static unsigned st_cost(core_t *c, bool regoff, bool wide)
+static unsigned st_cost(core_t *c, uint32_t addr, bool regoff)
 {
     bool direct = c->cycles == c->ls_end;
     unsigned k = regoff ? 3 : 1 + (direct && c->ls_kind == LS_STORE_PEND);
-    ls_done(c, direct || regoff ? LS_STORE : LS_STORE_PEND, 0xFF, k, wide);
+    c->ls_kind = direct || regoff ? LS_STORE : LS_STORE_PEND;
+    c->fev = in_code_bank(c, addr) ? FE_STORE : FE_DATA;
     return k;
 }
 
-/* a multiple load / store of k cycles */
-static unsigned multi_cost(core_t *c, bool load, unsigned k, bool wide)
+/* a multiple load / store of k cycles from address a0 */
+static unsigned multi_cost(core_t *c, bool load, uint32_t a0, unsigned k)
 {
     if (load) k += c->cycles == c->ls_end ? c->ls_kind == LS_STORE_PEND : 1;
-    ls_done(c, load ? LS_MULTI : LS_STORE_PEND, 0xFF, k, wide);
+    c->ls_kind = load ? LS_MULTI : LS_STORE_PEND;
+    c->fev = !in_code_bank(c, a0) ? FE_DATA : load ? FE_LOADM : FE_STOREM;
     return k;
 }
 
@@ -267,11 +267,11 @@ static __attribute__((noinline)) unsigned pop16(core_t *c, uint32_t hw)
         if (list & (1u << i))
             c->r[i] = v[i];
     if (list & 0x8000) {
-        unsigned k = multi_cost(c, true, 4 + cnt, false);
+        unsigned k = multi_cost(c, true, a - 4, 4 + cnt);
         cpu_bx_write_pc(c, v[15]);
         return k;
     }
-    return multi_cost(c, true, 2 + cnt, false);
+    return multi_cost(c, true, a - 4, 2 + cnt);
 }
 
 static __attribute__((noinline)) unsigned ldm16(core_t *c, uint32_t hw)
@@ -290,7 +290,7 @@ static __attribute__((noinline)) unsigned ldm16(core_t *c, uint32_t hw)
             c->r[i] = v[i];
     if (!(hw & (1u << n)))
         c->r[n] = a;
-    return multi_cost(c, true, 2 + cnt, false);
+    return multi_cost(c, true, a - 4, 2 + cnt);
 }
 
 /* ---- 16-bit instructions -------------------------------------------------------------------- */
@@ -337,15 +337,15 @@ static unsigned op16_03(core_t *c, uint32_t hw, uint32_t h2)
         if (c->fetch_size && o < c->fetch_size - 1) { uint16_t h; memcpy(&h, c->fetch_ptr + o, 2); nx = h; }
         unsigned cond = (nx >> 8) & 15;
         if ((nx & 0xF0FF) == 0xD0FD && (cond == 1 || cond == 8)) {
-            uint64_t pass = 3 + c->fetch_wait;   /* SUBS (1) + taken Bcc (2) + its refill (a 16-bit target) */
+            unsigned pass = fetch_tab_of(c)->loop[c->fs];   /* 0: the fetch unit is not in step with the loop yet */
             uint64_t now = c->cycles + 1 + c->stall;
-            uint64_t budget = c->run_target > now ? (c->run_target - now) / pass : 0;
+            uint64_t budget = pass && c->run_target > now ? (c->run_target - now) / pass : 0;
             uint64_t k = r - 1 < budget ? r - 1 : budget;
             if (k) {
                 r -= (uint32_t)k;
                 c->r[rd] = r;
                 set_nzcv(c, r, 1, 0);            /* as after "subs" from r + 1: no borrow, no overflow */
-                c->stall += (unsigned)(k * pass);
+                c->cycles += k * pass;           /* not part of this instruction: the fetch unit is where it was */
                 c->insn_count += 2 * k;
                 c->loops_skipped += k;
             }
@@ -463,7 +463,7 @@ static unsigned op16_09(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t a = align4(c->insn_pc + 4) + (hw & 0xFF) * 4u;
     if (!mem_read(c, a, 4, &v)) return 0;
     c->r[BITS(hw, 10, 8)] = v;
-    return ld_cost(c, BITS(hw, 10, 8), 0xFF, 0xFF, false);
+    return ld_cost(c, BITS(hw, 10, 8), a, 0xFF, 0xFF);
     }
 }
 
@@ -478,16 +478,16 @@ static unsigned op16_0A(core_t *c, uint32_t hw, uint32_t h2)
     {                      /* load / store register offset */
     uint32_t a = c->r[rn] + c->r[rm], v;
     switch (BITS(hw, 11, 9)) {
-    case 0: return mem_write(c, a, 4, c->r[rd]) ? st_cost(c, true, false) : 0;
-    case 1: return mem_write(c, a, 2, c->r[rd]) ? st_cost(c, true, false) : 0;
-    case 2: return mem_write(c, a, 1, c->r[rd]) ? st_cost(c, true, false) : 0;
+    case 0: return mem_write(c, a, 4, c->r[rd]) ? st_cost(c, a, true) : 0;
+    case 1: return mem_write(c, a, 2, c->r[rd]) ? st_cost(c, a, true) : 0;
+    case 2: return mem_write(c, a, 1, c->r[rd]) ? st_cost(c, a, true) : 0;
     case 3: if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = sext(v, 8); break;
     case 4: if (!mem_read(c, a, 4, &v)) return 0; c->r[rd] = v; break;
     case 5: if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = v; break;
     case 6: if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = v; break;
     default: if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = sext(v, 16); break;
     }
-    return ld_cost(c, rd, rn, rm, false);
+    return ld_cost(c, rd, a, rn, rm);
     }
 }
 
@@ -500,7 +500,7 @@ static unsigned op16_0C(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     uint32_t a = c->r[rn] + BITS(hw, 10, 6) * 4u;
-    return mem_write(c, a, 4, c->r[rd]) ? st_cost(c, false, false) : 0;
+    return mem_write(c, a, 4, c->r[rd]) ? st_cost(c, a, false) : 0;
 }
 
 static unsigned op16_0D(core_t *c, uint32_t hw, uint32_t h2)
@@ -512,7 +512,7 @@ static unsigned op16_0D(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     { uint32_t v, a = c->r[rn] + BITS(hw, 10, 6) * 4u; if (!mem_read(c, a, 4, &v)) return 0; c->r[rd] = v;
-      return ld_cost(c, rd, rn, 0xFF, false); }
+      return ld_cost(c, rd, a, rn, 0xFF); }
 }
 
 static unsigned op16_0E(core_t *c, uint32_t hw, uint32_t h2)
@@ -524,7 +524,7 @@ static unsigned op16_0E(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     uint32_t a = c->r[rn] + BITS(hw, 10, 6);
-    return mem_write(c, a, 1, c->r[rd]) ? st_cost(c, false, false) : 0;
+    return mem_write(c, a, 1, c->r[rd]) ? st_cost(c, a, false) : 0;
 }
 
 static unsigned op16_0F(core_t *c, uint32_t hw, uint32_t h2)
@@ -536,7 +536,7 @@ static unsigned op16_0F(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     { uint32_t v, a = c->r[rn] + BITS(hw, 10, 6); if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = v;
-      return ld_cost(c, rd, rn, 0xFF, false); }
+      return ld_cost(c, rd, a, rn, 0xFF); }
 }
 
 static unsigned op16_10(core_t *c, uint32_t hw, uint32_t h2)
@@ -548,7 +548,7 @@ static unsigned op16_10(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     uint32_t a = c->r[rn] + BITS(hw, 10, 6) * 2u;
-    return mem_write(c, a, 2, c->r[rd]) ? st_cost(c, false, false) : 0;
+    return mem_write(c, a, 2, c->r[rd]) ? st_cost(c, a, false) : 0;
 }
 
 static unsigned op16_11(core_t *c, uint32_t hw, uint32_t h2)
@@ -560,7 +560,7 @@ static unsigned op16_11(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     { uint32_t v, a = c->r[rn] + BITS(hw, 10, 6) * 2u; if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = v;
-      return ld_cost(c, rd, rn, 0xFF, false); }
+      return ld_cost(c, rd, a, rn, 0xFF); }
 }
 
 static unsigned op16_12(core_t *c, uint32_t hw, uint32_t h2)
@@ -572,7 +572,7 @@ static unsigned op16_12(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     uint32_t a = c->r[13] + (hw & 0xFF) * 4u;
-    return mem_write(c, a, 4, c->r[BITS(hw, 10, 8)]) ? st_cost(c, false, false) : 0;
+    return mem_write(c, a, 4, c->r[BITS(hw, 10, 8)]) ? st_cost(c, a, false) : 0;
 }
 
 static unsigned op16_13(core_t *c, uint32_t hw, uint32_t h2)
@@ -584,7 +584,7 @@ static unsigned op16_13(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     { uint32_t v, a = c->r[13] + (hw & 0xFF) * 4u; if (!mem_read(c, a, 4, &v)) return 0; c->r[BITS(hw, 10, 8)] = v;
-      return ld_cost(c, BITS(hw, 10, 8), 13, 0xFF, false); }
+      return ld_cost(c, BITS(hw, 10, 8), a, 13, 0xFF); }
 }
 
 static unsigned op16_14(core_t *c, uint32_t hw, uint32_t h2)
@@ -643,7 +643,7 @@ static unsigned op16_16(core_t *c, uint32_t hw, uint32_t h2)
                 a += 4;
             }
         c->r[13] -= 4u * cnt;
-        return multi_cost(c, false, 1 + cnt, false);
+        return multi_cost(c, false, a - 4, 1 + cnt);
     }
     if (op == 0x33) {                        /* CPS: a CPSID + CPSIE pair takes 3 cycles (T10 H6C 3.00 / 3.13); the
                                                 second cycle is put on CPSIE [assumption: only the pair is measured] */
@@ -706,7 +706,7 @@ static unsigned op16_18(core_t *c, uint32_t hw, uint32_t h2)
             a += 4;
         }
     c->r[n] = a;
-    return multi_cost(c, false, 1 + cnt, false);
+    return multi_cost(c, false, a - 4, 1 + cnt);
     }
 }
 
@@ -825,11 +825,11 @@ static __attribute__((noinline)) unsigned ldst_multiple(core_t *c, uint32_t h1, 
             if (list & (1u << i))
                 c->r[i] = v[i];
         if (list & 0x8000) {
-            unsigned k = multi_cost(c, true, 4 + cnt, true);
+            unsigned k = multi_cost(c, true, a - 4, 4 + cnt);
             cpu_bx_write_pc(c, v[15]);
             return k;
         }
-        return multi_cost(c, true, 2 + cnt, true);
+        return multi_cost(c, true, a - 4, 2 + cnt);
     } else {
         if (list & 0x8000) return undef(c);
         for (unsigned i = 0; i < 15; i++)
@@ -840,7 +840,7 @@ static __attribute__((noinline)) unsigned ldst_multiple(core_t *c, uint32_t h1, 
         if (w)
             c->r[n] = wb;
     }
-    return multi_cost(c, false, 1 + cnt, true);
+    return multi_cost(c, false, a - 4, 1 + cnt);
 }
 
 static __attribute__((noinline)) unsigned ldst_dual_excl(core_t *c, uint32_t h1, uint32_t h2)
@@ -884,7 +884,7 @@ static __attribute__((noinline)) unsigned ldst_dual_excl(core_t *c, uint32_t h1,
         }
         if (w && n != 15)
             c->r[n] = addr;
-        return multi_cost(c, l, 3, true);
+        return multi_cost(c, l, a, 3);
     }
     if (op1 == 1 && op2 == 0) {                  /* STREXB / STREXH */
         if (op3 != 4 && op3 != 5) return undef(c);
@@ -1063,7 +1063,7 @@ static __attribute__((noinline)) unsigned branch_misc(core_t *c, uint32_t h1, ui
             switch (BITS(h2, 7, 4)) {
             case 2: c->excl_valid = false; return 1;     /* CLREX */
             case 4: case 5: return 1;                    /* DSB DMB */
-            case 6: c->stall += c->fetch_wait; return 3; /* ISB: the pipeline refilled (T10 H5I 2.99 / 3.98) */
+            case 6: c->stall += c->fetch_wait; fetch_reset(c); return 3; /* ISB: the pipeline refilled (T10 H5I 2.99 / 3.98) */
             default: return undef(c);
             }
         }
@@ -1122,12 +1122,12 @@ static __attribute__((noinline)) unsigned ldst_single(core_t *c, uint32_t h1, ui
         if (wb) c->r[n] = wbaddr;
         wr_load(c, t, v);
         if (t == 15) return 4;
-        return ld_cost(c, t, n == 15 ? 0xFF : n, regoff ? h2 & 0xF : 0xFF, true);
+        return ld_cost(c, t, addr, n == 15 ? 0xFF : n, regoff ? h2 & 0xF : 0xFF);
     }
     if (t == 15) return undef(c);
     if (!mem_write(c, addr, bytes, c->r[t])) return 0;
     if (wb) c->r[n] = wbaddr;
-    return st_cost(c, regoff, true);
+    return st_cost(c, addr, regoff);
 }
 
 static __attribute__((noinline)) unsigned dp_register(core_t *c, uint32_t h1, uint32_t h2)
@@ -1265,7 +1265,7 @@ static unsigned f_subs_imm8(core_t *c, uint32_t hw, uint32_t h2)
 
 #define BCC16(name, test) \
 static unsigned name(core_t *c, uint32_t hw, uint32_t h2) \
-{ if (test) { cpu_branch(c, c->insn_pc + 4 + sext((hw & 0xFF) << 1, 9)); return 2; } return 1; }
+{ if (test) { cpu_branch(c, c->insn_pc + 4 + sext((hw & 0xFF) << 1, 9)); return 2; } c->fev = FE_NOTTAKEN; return 1; }
 BCC16(f_beq, c->fz) BCC16(f_bne, !c->fz) BCC16(f_bcs, c->fc) BCC16(f_bcc, !c->fc)
 BCC16(f_bmi, c->fn) BCC16(f_bpl, !c->fn) BCC16(f_bvs, c->fv) BCC16(f_bvc, !c->fv)
 BCC16(f_bhi, c->fc && !c->fz) BCC16(f_bls, !(c->fc && !c->fz)) BCC16(f_bge, c->fn == c->fv)
@@ -1297,7 +1297,7 @@ static unsigned f_push(core_t *c, uint32_t hw, uint32_t h2)
         a += 4;
     }
     c->r[13] -= 4u * cnt;
-    return multi_cost(c, false, 1 + cnt, false);
+    return multi_cost(c, false, a - 4, 1 + cnt);
 }
 static unsigned f_pop(core_t *c, uint32_t hw, uint32_t h2) { return pop16(c, hw); }
 static unsigned f_nop(core_t *c, uint32_t hw, uint32_t h2) { return 1; }
@@ -1322,8 +1322,8 @@ static unsigned name(core_t *c, uint32_t h1, uint32_t h2) \
 { \
     uint32_t addr = c->r[h1 & 0xF] + (h2 & 0xFFF), v; \
     if (load) { if (!mem_read(c, addr, bytes, &v)) return 0; c->r[h2 >> 12] = sx ? sext(v, 8u * bytes) : v; \
-                return ld_cost(c, h2 >> 12, h1 & 0xF, 0xFF, true); } \
-    return mem_write(c, addr, bytes, c->r[h2 >> 12]) ? st_cost(c, false, true) : 0; \
+                return ld_cost(c, h2 >> 12, addr, h1 & 0xF, 0xFF); } \
+    return mem_write(c, addr, bytes, c->r[h2 >> 12]) ? st_cost(c, addr, false) : 0; \
 }
 LDST12(f_ldr12, 4, 1, 0) LDST12(f_ldrh12, 2, 1, 0) LDST12(f_ldrb12, 1, 1, 0) LDST12(f_ldrsh12, 2, 1, 1)
 LDST12(f_ldrsb12, 1, 1, 1) LDST12(f_str12, 4, 0, 0) LDST12(f_strh12, 2, 0, 0) LDST12(f_strb12, 1, 0, 0)
@@ -1622,6 +1622,14 @@ unsigned dc_it_step(core_t *c, uint32_t h1, uint32_t h2)
     return exec_in_it(c, resolve(h1, h2, wide), h1, h2);
 }
 
+unsigned jit_step(core_t *c, uint32_t h1, uint32_t h2, exec_fn fn)
+{
+    c->cycles += fetch_start(c, (h1 >> 11) >= 0x1D);
+    unsigned n = fn(c, h1, h2);
+    c->stall += fetch_finish(c, (n ? n : 1) + c->stall);
+    return n;
+}
+
 static inline __attribute__((always_inline)) unsigned exec_body(core_t *c)
 {
     uint32_t pc = c->r[15];
@@ -1654,6 +1662,7 @@ static inline __attribute__((always_inline)) unsigned exec_body(core_t *c)
         fn = resolve(h1, h2, wide);
     }
     c->r[15] = pc + (wide ? 4 : 2);
+    c->cycles += fetch_start(c, wide);
 
     unsigned cyc;
     if (__builtin_expect(c->itstate & 0xF, 0)) {
@@ -1663,8 +1672,7 @@ static inline __attribute__((always_inline)) unsigned exec_body(core_t *c)
         cyc = fn(c, h1, h2);
         c->insn_count++;
     }
-    if (cyc && wide && cyc + c->stall < 1u + c->fetch_wait)   /* cpu_fetch_min over the handler's cycles + stall */
-        cyc = 1u + c->fetch_wait - c->stall;
+    c->stall += fetch_finish(c, (cyc ? cyc : 1) + c->stall);
     return cyc;
 }
 
@@ -1684,16 +1692,18 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
     const uint32_t olim = fsz - 3;               /* instructions at offsets below olim have a whole entry */
     struct dc_entry *const lim = base + ((fsz - 2) >> 1);
     uint32_t pc = c->r[15];
-    const unsigned fw = c->fetch_wait;
+    const struct fetch_tab *const ft = fetch_tab_of(c);
     uint64_t now = c->cycles, count = 0;         /* flushed to the core before anything that may look */
     for (;;) {
         if (__builtin_expect(!e->fn, 0))
             dc_fill(c, e, (uint32_t)(e - base) * 2);
         uint32_t next = pc + (e->wide ? 4 : 2);
         if (e->kind == DC_SIMPLE) {
-            const unsigned step = e->wide ? 2 : 1, cost = e->wide ? 1 + fw : 1;   /* cpu_fetch_min(1, ...) */
+            const unsigned step = e->wide ? 2 : 1;
+            const struct fs_step s = ft->one[e->wide][c->fs];
             e->fn(c, e->h1, e->h2);              /* fields read before the call are not reloaded after it */
-            now += cost;
+            now += s.add;
+            c->fs = s.fs;
             count++;
             e += step;
             pc = next;
@@ -1705,7 +1715,9 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
             c->insn_pc = pc;
             c->r[15] = next;
             c->stall = 0;
-            now += cpu_fetch_min(e->fn(c, e->h1, e->h2), e->wide, fw) + c->stall;   /* + a taken branch's refill */
+            now += fetch_start(c, e->wide);
+            unsigned n = e->fn(c, e->h1, e->h2);
+            now += n + fetch_finish(c, n);
             count++;
             pc = c->r[15];
             if (pc == next) {
@@ -1721,14 +1733,15 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
             }
             continue;
         }
-        c->cycles = now;
+        c->cycles = now + fetch_start(c, e->wide);
         c->insn_count += count + 1;
         count = 0;
         c->insn_pc = pc;
         c->r[15] = next;
         c->stall = 0;
         unsigned n = e->fn(c, e->h1, e->h2);
-        now = c->cycles + cpu_fetch_min((n ? n : 1) + c->stall, e->wide, fw);
+        now = c->cycles + (n ? n : 1) + c->stall;
+        now += fetch_finish(c, (unsigned)(now - c->cycles));
         c->cycles = now;
         if (__builtin_expect((n == 0) | !c->tbit | (now >= target) | c->arb | (c->state != CORE_RUN) |
                              (c->fetch_size != fsz), 0))
@@ -1751,8 +1764,10 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
             c->insn_pc = pc;
             c->r[15] = next;
             c->stall = 0;
+            c->cycles += fetch_start(c, e->wide);
             n = exec_in_it(c, resolve(e->h1, e->h2, e->wide), e->h1, e->h2);   /* counts the instruction */
-            now = c->cycles + cpu_fetch_min((n ? n : 1) + c->stall, e->wide, fw);
+            now = c->cycles + (n ? n : 1) + c->stall;
+            now += fetch_finish(c, (unsigned)(now - c->cycles));
             c->cycles = now;
             if (__builtin_expect((n == 0) | !c->tbit | (now >= target) | c->arb | (c->state != CORE_RUN) |
                                  (c->fetch_size != fsz), 0))

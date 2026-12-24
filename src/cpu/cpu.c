@@ -263,6 +263,7 @@ int32_t mem_fetch16_slow(core_t *c, uint32_t addr)
         c->fetch_base = r->base;
         c->fetch_size = r->size;
         c->fetch_ptr = r->ram->data + r->ram_off;
+        if (c->fetch_wait != r->ram->wait) c->fs = (addr >> 1) & 1;   /* the states are per wait state */
         c->fetch_wait = r->ram->wait;
         c->fetch_ram = r->ram;
         c->fetch_dc = dc_for_region(r->ram, r->ram_off);
@@ -439,6 +440,7 @@ static void exc_return(core_t *c, uint32_t excret)
     sp_in(c);
     c->excl_valid = false;
     c->exit_pending = (uint8_t)exc_exit_cycles(c);   /* charged before the next instruction, or tail-chaining instead */
+    fetch_reset(c);
     /* level-sensitive lines still asserted pend again */
     for (unsigned i = 0; i < IRQ_LINES; i++)
         if (c->irq_level[i] && !c->active[EXC_IRQ0 + i])
@@ -454,7 +456,7 @@ void cpu_bx_write_pc(core_t *c, uint32_t v)
     }
     c->tbit = v & 1;
     c->r[15] = v & ~1u;
-    c->stall += cpu_refill(c, c->r[15]);
+    c->fev = (uint8_t)(FE_TAKEN + ((v >> 1) & 1));
 }
 
 /* configurable faults escalate to HardFault when disabled or masked */
@@ -985,6 +987,8 @@ void cpu_reset(core_t *c, uint32_t vtor)
     c->r[14] = 0xFFFFFFFFu;
     c->r[15] = pc & ~1u;
     c->tbit = pc & 1;
+    fetch_init();
+    fetch_reset(c);
 }
 
 unsigned cpu_step(core_t *c)
@@ -1108,6 +1112,8 @@ void cpu_state(st_t *st, core_t *c)
     if (!st->err) {                              /* save and load: the code caches restart cold (state.c) */
         c->fetch_size = c->data_size = c->data2_size = 0;   /* fast paths refill on the next access */
         c->fetch_dc = 0;
+        fetch_init();
+        if (c->fs >= fetch_tab_of(c)->nstate) c->fs = 0;    /* a damaged file */
         c->arb = true;
     }
 }

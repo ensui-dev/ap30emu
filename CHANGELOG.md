@@ -7,6 +7,16 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* CPU timing: the fetch unit. The prefetch holds three words and fetches one per 1 + response cycle; a taken branch
+  waits for the fetch in progress before its own, a not-taken one has fetched its target for nothing, and data
+  accesses to the RAM bank the code runs from take turns with the fetch. MUNIX T10's branch rows are now the device's
+  (4.00 / 4.24 / 4.00 / 6.00 cycles at 200 MHz, device 4.00 / 4.25 / 4.01 / 5.98; before 2.99 / 2.99 / 3.00 / 4.74).
+  T16's covers decode 4-6 % faster than on the device (before 4-8 %), T13 leaves 16.1 / 10.2 M rounds/s free (16.4 /
+  9.3; before 17.9 / 11.8), M4D's busy loop is 300 % at 200 MHz as on the device (318), and
+  core B's set-up, whose variables lie in its code bank, takes 40.6 us at 48 MHz (45.3; before 32.0). The JITs are slower for it:
+  about 15 % on a firmware's start-up, 30 % on code that only computes. Save states of older versions don't load.
+* `make check` compares MUNIX T10's 34 cost rows with the device's (19 within 0.07 cycles, the others within their
+  known differences).
 * microSD read timing: a read command that starts in the 4 KiB page of the last sector read takes 0.2 ms, not the full
   access time of 0.65-0.8 ms: the card still holds the page. A firmware that reads a file one sector at a time was up to
   twice as slow as on the player with the same card (one library step 2822 ms, now 1532; player 1517). Larger reads and
@@ -42,8 +52,7 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   pairs 3.25 / 3.25, 4.22 / 4.25; PUSH + POP of 8 registers 19.99 / 20.00, 20.99 / 21.00; load, add, store 5.87 /
   5.87, 6.86 / 6.87; ISB 2.99 / 3, 3.98 / 4. Whole programs: MUNIX M2's core-to-core round
   trip 715 ticks (device 726, before 641), M3's echo 41.5 us (42.2) and core-B restart 291 us (295), M4D's DMA band
-  249.8 fps (247.5, before 262.4), T16's cover decoding 4-8 % faster than on the device. Not modelled yet: code / data contention in one
-  SRAM bank, and what the fetch in progress costs a taken branch.
+  249.8 fps (247.5, before 262.4), T16's cover decoding 4-8 % faster than on the device.
 * Core A's stores to APB peripherals take the bridge one at a time, 2 x (core clock / pclk) cycles each, and a
   later APB access waits for the store before it (MUNIX T10 H8, 8 stores to a UART register back to back: 3.62 /
   15.49 cycles each at 48 / 200 MHz, device 3.62 / 15.50, before 1 / 1). T10's core-B start, from READY to core A

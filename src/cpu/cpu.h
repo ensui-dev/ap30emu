@@ -116,6 +116,7 @@ struct core {
      * follows it directly), what it was (LS_*), the register a single load loaded */
     uint64_t ls_end;
     uint8_t ls_kind, ls_rt;
+    uint8_t fs, fev;                             /* the fetch unit's state, what the instruction did (cpu_int.h) */
     uint32_t *prof_pc;                           /* --profile: PC samples every ~1000 cycles */
     uint64_t prof_n, prof_cap;
     uint64_t prof_left;                          /* --profile: running cycles until the next sample (0 = a full period) */

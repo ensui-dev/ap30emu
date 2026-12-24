@@ -55,10 +55,15 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
   and 100 MHz; tests/results/2026-12-21-t10-ap30.toml in MUNIX):
   * loads 2 cycles + the SRAM's response cycle when its bit is set; stores 2 (write buffer). A read from an APB
     peripheral costs 1 + 2 x (core clock / pclk) cycles more (AMBA APB: setup and access phases, one pclk each).
-  * fetch: sequential fetches are hidden by the prefetch; a 32-bit instruction lasts at least 1 + the code RAM's
-    response cycle (one word per instruction); a taken branch costs 2 + the target's refill (cpu_refill: the
-    target word's response cycle, and a second word for a 32-bit target across a word boundary, read from the
-    target at run time).
+  * fetch (src/cpu/fetch.c): a prefetch of three words, one word per 1 + W cycles (W = the code RAM's response
+    cycle); an instruction starts the cycle after its last word arrived. A taken branch (2 cycles) puts its target's
+    address out in its first cycle, behind a fetch already accepted, and empties the buffer; a not-taken 16-bit
+    conditional branch has fetched its target for nothing. A load from the bank the code runs from takes the bank for
+    1 + W cycles, a store for one (from the write buffer, whatever W) and the fetch after a store waits one more.
+    The model's distinguishable states are few (73 / 172 between instructions at W = 0 / 1), so fetch_init() walks
+    them once and numbers them: the core carries a number (core_t.fs), and every instruction is a look-up when it
+    starts (its wait) and one when it ends (by its cycles and what it did). The JITs keep the number in a register
+    and look up a straight run, or a taken branch, in one step (fetch_run).
   * exceptions: entry 12 + 2 x the code's response cycle (vector read, handler refill), tail-chaining 7 + 2 x, a
     return 11 + 1 x; SVC and faults pay the entry like interrupts.
   * across the bridge between the system domain and core B's (core A to HIGHRAM; core B to the system RAMs and
@@ -76,10 +81,8 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
     2 x (core clock / pclk) cycles; a later APB store or load waits for it (core_t.apb_busy; T10 H8, 8 stores to a
     UART register back to back: 3.62 / 15.49 cycles each at 48 / 200 MHz, device 3.62 / 15.50). Core B's APB
     accesses keep their bridge fit.
-  Not modelled yet: code / data contention in one SRAM bank (T10 B3 loads +0.6 / +1.2, H7 stores +1.1 / +1.5 at W
-  = 0 / 1; core B's start-up, whose bss lies in its code bank, comes out 25-60 % short), and the fetch a taken branch
-  has to wait for (T10 E1-E4 at W = 1: 4.00 / 4.25 / 4.01 / 5.98, emulated 2.99 / 2.99 / 3.00 / 4.74). See the note of
-  2026-12-24 below.
+  Open: accesses to the code's bank still cost less than on the device (T10 B3 loads 1.62 / 2.99 cycles, device 1.87 /
+  3.48; H7 stores 1.75 / 2.49, device 2.25 / 2.75), and an interrupt's entry and return cost more at 48 MHz (T10 C2).
 * Later, optional `--parallel`: core B on its own host thread with larger quanta (faster, not bit-reproducible).
 * Throttle: real time (GUI default) or as fast as possible (headless default).
 
@@ -690,8 +693,14 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   and 12.4 / 11.8 M rounds/s (16.4, 9.3). One moved away: M3's core-B start 34.5 / 32.2 us (36.2). Core B's READY
   doorbell arrives while core A is still switching to its idle task, so the figure depends on how the two overlap,
   and core B's part is too short (its bss in its code bank, below).
-  A separate prototype of the fetch unit (three words of prefetch, one fetch per 1 + W cycles, a branch target's fetch
-  waits for the one in progress) gives all four branch rows E1-E4 to 0.02 cycles, and M4D's busy-loop ratio as on the
-  device (300 %, now 318). With data accesses taking the code's bank as well it brings the covers to 92 / 209 / 508 /
-  149 / 114 / 279 / 310, but T10's H7 (stores to the code bank, device 2.25 / 2.75) comes out at 1.50 / 2.99, so that
-  part is not understood. Not in the emulator yet: both JITs would need the prefetch state per instruction.
+* 2026-12-24, the fetch unit (section 3). What was left after the hand-over: taken branches at W = 1 (T10 E1-E4 4.00 /
+  4.25 / 4.01 / 5.98 cycles, emulated 2.99 / 2.99 / 3.00 / 4.74) and accesses to the code's bank (B3, H7). The buffer
+  size is fixed by E4 (two words would give 5.12); the store's single cycle by H7, whose totals per 8 stores, 18 and
+  22 cycles, leave no room for 1 + W each. Now: E1-E4 4.00 / 4.24 / 4.00 / 6.00; B2 at W = 1 1.25 (device 1.25,
+  before 1.12: the loop's branch waits for the last fetch). Images not used for the fit, before / now (device): T16 ms
+  per cover 92 / 92 (96), 197 / 205 (215), 492 / 505 (526), 144 / 148 (154), 115 / 114 (123), 264 / 274 (287), 301 /
+  309 (321); T13 FREE 17.9 / 16.1 (16.4) and 11.8 / 10.2 (9.3) M rounds/s; M4D busy loop 318 / 300 % (300); M3 core-B
+  start 32.2 / 35.0 us (36.2); M2 round trip 715 / 716 ticks (726); core B from its first instruction to READY in
+  T10's split (MUNIX 434fb9a, which the device ran), clearing 784 bytes in its code bank, at 48 / 100 / 200 MHz: 32.0 /
+  40.6 us (45.3), 15.3 / 19.5 (21.5), 11.0 / 14.5 (17.5). Instruction counts (HIFIYF23, 20 s): 1,627,612,804
+  -> 1,491,584,231, the same frame; x86-64, ARM64 (qemu-user) and Windows (Wine) alike in all three modes.
