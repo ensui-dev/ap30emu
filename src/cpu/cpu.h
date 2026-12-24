@@ -92,6 +92,7 @@ struct core {
     uint8_t fetch_wait;                          /* wait cycles of that region */
     struct dc_entry *fetch_dc;                   /* decoded entries for address fetch_base (or NULL) */
     struct ram *fetch_ram;
+    bool fetch_plain;                            /* its words can be read without bus_access: no bridge, all banks clocked */
     /* data fast path: the last RAM region a load / store went to */
     uint8_t *data_ptr;                           /* data fast path: two RAM regions, most recent first */
     uint32_t data_base, data_size;
@@ -105,6 +106,7 @@ struct core {
     bool data2_writable;
     struct ram *data2_ram;
     uint32_t data2_ramoff;
+    uint16_t data_var, data2_var;                /* for the JITs: (wait, + 2 for the region the code runs from) * 256 */
     bool unalign_trp;                            /* CCR.UNALIGN_TRP: misaligned accesses take the slow path */
     unsigned ntrace;                             /* --trace-pc: addresses that log the registers when reached */
 #define CPU_MAX_TRACE 32

@@ -47,14 +47,20 @@ LOG_MACRO = """
 """
 
 
-def run(body, handlers=None, steps=200000, pre=None):
+def run(body, handlers=None, steps=200000, pre=None, jit=None):
+    """jit: True compiles at the first arrival, False interprets only, None as the emulator does by default"""
     m = Machine()
+    if jit is not None:
+        m.jit(jit)
     img = asm.program(LOG_MACRO + body, handlers)
     m.write(LOG, b"\0" * 0x100)
     if pre:
         pre(m)
     m.boot(img)
+    before = m.jit_blocks()
     n, state = m.run(steps)
+    if jit and before == m.jit_blocks() != -1:
+        raise AssertionError("the JIT compiled nothing")
     return m, state
 
 
@@ -227,13 +233,16 @@ f32:
   movs r0, #0
   add.w r0, r0, #1
   bx lr
-""", pre=(lambda m: m.jit(1)) if jit else None)
+""", jit=jit)
         self.assertEqual((st, bkpt_imm(m)), ("held", 0))
         self.assertEqual((m.reg(4), m.reg(5), m.reg(6), m.reg(7)), (1, 1, 2, 3))
 
     def test_code_rewritten_after_running_jit(self):
         # the same with the JIT compiling at the first arrival: compiled blocks must be dropped too
         self.test_code_rewritten_after_running(jit=True)
+
+    def test_jit_same_as_interpreter_in_random_loops(self):
+        self.assertEqual(jit_loops.check(600), [])
 
     def test_jit_block_ending_in_bl_rewritten(self):
         # a compiled block whose last instruction is a BL; the BL is rewritten to call the next function. The block
@@ -261,9 +270,47 @@ fa:
 fb:
   movs r0, #2
   bx lr
-""", pre=(lambda m: m.jit(1)) if jit else None)
+""", jit=jit)
             self.assertEqual((st, bkpt_imm(m)), ("held", 0))
             self.assertEqual((m.reg(4), m.reg(5)), (1, 2), "jit" if jit else "interpreter")
+
+    def test_jit_blocks_that_jump_to_a_rewritten_one(self):
+        # a loop of blocks joined by plain branches, which jump straight into each other: from pass 20 on "step" is
+        # rewritten before each jump to it and adds 2 and 1 in turn; the literal it reads changes as well
+        for jit in (False, True):
+            m, st = run("""
+  movs r0, #0
+  movs r5, #0
+  movs r6, #0
+  adr r1, step
+  adr r2, lit
+  ldr r3, =0x3001       @ "adds r0, #1"
+top:
+  adds r5, #1
+  cmp r5, #20
+  blo go
+  eor r3, r3, #3        @ #1 <-> #2
+  strh r3, [r1]
+  str r5, [r2]
+go:
+  b step
+  .align 2
+step:
+  adds r0, #1
+  ldr r4, lit
+  adds r6, r6, r4
+  b next
+  .align 2
+  .word 0, 0            @ (a store beside a block's end drops it as well)
+lit:
+  .word 0
+next:
+  cmp r5, #60
+  bne top
+  bkpt #0
+""", jit=jit)
+            self.assertEqual((st, bkpt_imm(m)), ("held", 0))
+            self.assertEqual((m.reg(0), m.reg(6)), (19 + 21 * 2 + 20, sum(range(20, 61))), "jit" if jit else "interpreter")
 
     def test_countdown_skip_is_exact(self):
         # "subs r0, r0, #1; bne" loops are skipped in whole passes; the result must equal single-stepping
@@ -343,7 +390,7 @@ fb:
   subs r6, #1
   bne 1b
   bkpt #0
-""" % (r0 & 0xFFFF, r0 >> 16, r1 & 0xFFFF, r1 >> 16, insns), pre=(lambda m: m.jit(1)) if jit else None)
+""" % (r0 & 0xFFFF, r0 >> 16, r1 & 0xFFFF, r1 >> 16, insns), jit=jit)
             self.assertEqual((st, bkpt_imm(m)), ("held", 0))
             return m.lib.ct_cycles(m.h)
 
@@ -1395,6 +1442,7 @@ class ApeEncoder(unittest.TestCase):
                                         % (ch, bits, version, level))
 
 
+import jit_loops  # noqa: E402
 import jit_smoke  # noqa: E402
 
 

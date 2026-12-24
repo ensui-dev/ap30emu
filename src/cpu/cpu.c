@@ -92,6 +92,12 @@ static bool data_fault(core_t *c, uint32_t addr)
     return false;
 }
 
+static void data_vars(core_t *c)                 /* after a change of a cached region: core_t.data_var */
+{
+    c->data_var = (uint16_t)((c->data_wait + 2 * (c->data_base == c->fetch_base)) << 8);
+    c->data2_var = (uint16_t)((c->data2_wait + 2 * (c->data2_base == c->fetch_base)) << 8);
+}
+
 static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool write)
 {
     region_t *r = bus_lookup(c->map, addr);
@@ -114,7 +120,7 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
         else
             c->stall += r->xstore;               /* across the bridge: the store waits for it */
         if (r->ram->gated_banks || c->nwatch) c->data_size = c->data2_size = 0;  /* bank gating / watchpoints */
-        else if (r->xload | r->xstore) {}        /* across the bridge: never on the inline paths */
+        else if (r->xload | r->xstore | ((r->base | r->size) & 3)) {}   /* across the bridge: never on the inline paths */
         else {
         if (c->data_base != r->base || !c->data_size) {   /* keep the previous region as the second entry */
             c->data2_ptr = c->data_ptr; c->data2_base = c->data_base; c->data2_size = c->data_size;
@@ -128,6 +134,7 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
         c->data_size = r->size;
         c->data_wait = r->ram->wait;
         c->data_writable = r->kind == REG_RAM;
+        data_vars(c);
         }
         uint8_t *p = r->ram->data + r->ram_off + (addr - r->base);
         if (write) {
@@ -266,6 +273,8 @@ int32_t mem_fetch16_slow(core_t *c, uint32_t addr)
         if (c->fetch_wait != r->ram->wait) c->fs = (addr >> 1) & 1;   /* the states are per wait state */
         c->fetch_wait = r->ram->wait;
         c->fetch_ram = r->ram;
+        c->fetch_plain = !(r->xload | r->ram->gated_banks | c->nwatch);
+        data_vars(c);
         c->fetch_dc = dc_for_region(r->ram, r->ram_off);
         return hwv;
     }

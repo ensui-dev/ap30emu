@@ -27,6 +27,7 @@ ct_t *ct_new(void)
     cpu_init(&t->e->core[0], t->e, 0, "core", t->e->map[0]);
     bus_map_dev(t->e->map[0], scs_device(&t->e->core[0]));
     core_t *c = &t->e->core[0];
+    fetch_init();                                /* cpu_reset() does it on the way ct_boot() takes */
     c->state = CORE_RUN;
     c->tbit = true;
     c->ccr = 1u << 9;
@@ -117,6 +118,8 @@ uint64_t ct_run_seq(ct_t *t, uint64_t n)
     c->tbit = true;
     c->msp = c->r[13];
     c->arb = false;
+    c->cycles += 100;                            /* nothing left over from the run before: the same cycles each time */
+    fetch_reset(c);
     return ct_run(t, n);
 }
 
@@ -126,6 +129,20 @@ void ct_set_jit(ct_t *t, int on)
     t->e->no_jit = !on;
     t->e->jit_hot = 1;
 }
+
+/* blocks compiled so far, by all machines; -1: no JIT on this host */
+int64_t ct_jit_blocks(void)
+{
+#if defined(JIT_X64) || defined(JIT_ARM64)
+    uint64_t n, bytes;
+    jit_stats(&n, &bytes);
+    return (int64_t)n;
+#else
+    return -1;
+#endif
+}
+
+void ct_set_wait(ct_t *t, unsigned w) { t->ram->wait = (uint8_t)w; t->e->core[0].fetch_size = 0; t->e->core[0].data_size = t->e->core[0].data2_size = 0; }
 
 /* Execute one instruction at r15. Returns 0 if it completed without taking an
  * exception, else the exception number taken (or 255 for halt / lockup). */

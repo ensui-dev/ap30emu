@@ -150,6 +150,12 @@ void fetch_init(void);
 /* JITs: a run of k instructions (FSTEP each) in one lookup, all its cycles; *before = at most what all but the last take */
 #define FSTEP(wide, ev, cyc) ((uint16_t)((wide) | (cyc) << 1 | (ev) << 5))
 const struct fs_step *fetch_run(unsigned wait, const uint16_t *step, unsigned k, unsigned *before);
+/* the same, with a last instruction whose cost is one of four: v[i] = FLAST(event, cycles), table i at i * FS_MAX;
+ * late: cycles more (or fewer) when it has to wait for its words, for k = 0 (a load / store that then no longer
+ * comes directly after the one before) */
+#define FLAST(ev, cyc) ((uint16_t)((ev) << 8 | (cyc)))
+const struct fs_step *fetch_run_last(unsigned wait, const uint16_t *step, unsigned k, bool wide, const uint16_t v[4],
+                                     int late);
 static inline struct fetch_tab *fetch_tab_of(const core_t *c) { return &fetch_tab[c->fetch_wait != 0]; }
 static inline unsigned fetch_start(core_t *c, bool wide)
 {

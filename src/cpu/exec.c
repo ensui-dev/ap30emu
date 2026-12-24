@@ -738,6 +738,7 @@ static unsigned op16_1A(core_t *c, uint32_t hw, uint32_t h2)
     if (cond == 15) { cpu_svc(c); return 0; }
     if (in_it(c)) return undef(c);
     if (cond_pass(c, cond)) { cpu_branch(c, c->insn_pc + 4 + sext((hw & 0xFF) << 1, 9)); return 2; }
+    c->fev = FE_NOTTAKEN;
     return 1;
     }
 }

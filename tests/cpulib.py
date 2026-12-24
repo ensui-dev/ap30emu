@@ -30,6 +30,8 @@ class Core:
             ("ct_step", [ctypes.c_void_p], ctypes.c_int),
             ("ct_run_seq", [ctypes.c_void_p, ctypes.c_uint64], ctypes.c_uint64),
             ("ct_set_jit", [ctypes.c_void_p, ctypes.c_int], None),
+            ("ct_set_wait", [ctypes.c_void_p, ctypes.c_uint], None),
+            ("ct_jit_blocks", [], ctypes.c_int64),
             ("ct_cycles", [ctypes.c_void_p], ctypes.c_uint64),
         ]:
             f = getattr(L, name)
@@ -41,6 +43,8 @@ class Core:
         if self.h:
             self.lib.ct_free(self.h)
             self.h = None
+
+    __del__ = close                              # the JIT serves a limited number of RAMs at a time
 
     def write(self, addr, data):
         self.lib.ct_write(self.h, addr, bytes(data), len(data))
@@ -82,6 +86,12 @@ class Core:
 
     def jit(self, on):
         self.lib.ct_set_jit(self.h, 1 if on else 0)
+
+    def jit_blocks(self):
+        return self.lib.ct_jit_blocks()
+
+    def wait(self, states):
+        self.lib.ct_set_wait(self.h, states)
 
     def run_seq(self, n):
         return self.lib.ct_run_seq(self.h, n)

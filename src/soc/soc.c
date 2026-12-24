@@ -272,7 +272,7 @@ void soc_cross_costs(soc_t *s)
                 r->xstore = xcost(sys_st, b, a, 1);
             }
         }
-        s->emu->core[k].data_size = s->emu->core[k].data2_size = 0;
+        s->emu->core[k].fetch_size = s->emu->core[k].data_size = s->emu->core[k].data2_size = 0;
     }
 }
 

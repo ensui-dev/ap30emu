@@ -211,3 +211,40 @@ const struct fs_step *fetch_run(unsigned wait, const uint16_t *step, unsigned k,
     if (before) *before = r->before;
     return r->t;
 }
+
+struct flast { struct flast *next; uint16_t v[4], step[64]; uint8_t k, w, wide; int8_t late; struct fs_step t[4][FS_MAX]; };
+
+const struct fs_step *fetch_run_last(unsigned wait, const uint16_t *step, unsigned k, bool wide, const uint16_t v[4],
+                                     int late)
+{
+    static struct flast *hash[1024];
+    const unsigned w = wait != 0;
+    const struct fetch_tab *t = &fetch_tab[w];
+    uint32_t h = (uint32_t)(late + 8) * 4 + w * 2 + wide;
+    for (unsigned i = 0; i < k; i++) h = h * 31 + step[i];
+    for (unsigned i = 0; i < 4; i++) h = h * 31 + v[i];
+    struct flast **head = &hash[(h ^ h >> 10) & 1023], *r;
+    for (r = *head; r; r = r->next)
+        if (r->k == k && r->w == w && r->wide == wide && r->late == late && !memcmp(r->v, v, sizeof r->v) &&
+            !memcmp(r->step, step, k * sizeof *step)) break;
+    if (!r) {
+        r = calloc(1, sizeof *r);
+        if (!r || k >= sizeof r->step / sizeof r->step[0]) abort();
+        r->k = (uint8_t)k; r->w = (uint8_t)w; r->wide = wide; r->late = (int8_t)late;
+        memcpy(r->v, v, sizeof r->v);
+        memcpy(r->step, step, k * sizeof *step);
+        const struct fs_step *run = k ? fetch_run(wait, step, k, 0) : 0;
+        for (unsigned i = 0; i < 4; i++) {
+            unsigned ev = v[i] >> 8;
+            for (unsigned a = 0; a < t->nstate; a++) {
+                struct fs_step p = run ? run[a] : (struct fs_step){ (uint8_t)a, 0 }, q = t->start[wide][p.fs];
+                unsigned cyc = (unsigned)((v[i] & 0xFF) + (q.add ? late : 0));
+                struct fs_step e = t->finish[ev][cyc < FE_CYC ? cyc : FE_CYC - 1][q.fs];
+                r->t[i][a] = (struct fs_step){ e.fs, (uint8_t)(p.add + q.add + cyc + e.add) };
+            }
+        }
+        r->next = *head;
+        *head = r;
+    }
+    return r->t[0];
+}

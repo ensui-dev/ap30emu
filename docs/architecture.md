@@ -64,7 +64,8 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
     The model's distinguishable states are few (110 / 229 between instructions at W = 0 / 1), so fetch_init() walks
     them once and numbers them: the core carries a number (core_t.fs), and every instruction is a look-up when it
     starts (its wait) and one when it ends (by its cycles and what it did). The JITs keep the number in a register
-    and look up a straight run, or a taken branch, in one step (fetch_run).
+    and look up a straight run (fetch_run), or a run and the branch, load or store after it (fetch_run_last), in one
+    step.
   * exceptions: entry 12 + 2 x the code's response cycle (vector read, handler refill), tail-chaining 7 + 2 x, a
     return 11 + 1 x; SVC and faults pay the entry like interrupts.
   * across the bridge between the system domain and core B's (core A to HIGHRAM; core B to the system RAMs and
@@ -792,3 +793,28 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   GPIO0_12 takes the CS43198's path away. A USB/IP client sees the device go. Save-state format 5.
   Checked: the four official versions through "USB Audio", back and into File Transfer; MUNIX b92ceeb's images, and M8a,
   M8b, T13, T16, M13a and the player of 7b63f4d; the same USB log, instruction count and frame with JIT, --no-jit, ARM64 (qemu-user) and Windows (Wine).
+* 2026-12-24, faster JITs. The fetch unit's model had made them slower: a table look-up per instruction or run, and more
+  for a load's wait. Now, in jit_x64.c and jit_arm64.c alike:
+  - a run of register-only instructions (fixed-cost 32-bit data processing included) and the branch, load or store
+    that ends it are one look-up. The region a load or store hits picks one of four variants of the table; bus_access
+    keeps that choice ready with each cached region (core_t.data_var). Whether a load or store comes directly after
+    another is known when the block is compiled, but for a block's first instruction, which checks;
+  - a literal in the RAM the code runs from is read from its host address, its cycles known (core_t.fetch_plain: no
+    bridge, no gated bank, no watchpoint);
+  - N, Z, C and V are stored only if something may read them before they are set again within the run, and a branch
+    right after the instruction that set them uses the host's flags;
+  - src/cpu/jit_link.h: an exit to a known address is a jump, patched into the target's block when there is one for the
+    same mapping, and patched back when that block is dropped or replaced.
+  20 s of V1.8.3, x86-64: 45.1 -> 29.3 G host instructions, 20.1 -> 14.0 G CPU cycles (best of three runs). ARM64 speed:
+  not measured, no such host here.
+  Found on the way: a not-taken 16-bit B<c> run by the generic handler (the first instruction after a jump) didn't tell
+  the fetch unit about its useless fetch; libcputest never filled the fetch unit's tables, so blocks took no time there
+  and diff_unicorn's cycle comparison said nothing; the test programs' machines were never freed, and a JIT serves 32
+  RAMs, so from the 33rd program on nothing was compiled. Test machines are freed now, and a JIT case in which nothing
+  is compiled fails.
+  Tests: tests/jit_loops.py, random loops run by both, 600 of them in make test; run_tests
+  test_jit_blocks_that_jump_to_a_rewritten_one (fails without the patching back; the random loops don't catch that).
+  Checked: V1.8.3, 20 s with a fixed --rtc, the same instruction count and frame by default, with --jit-hot 1 and with
+  --no-jit; the first two also on Windows (Wine), and 6 s of it on ARM64 (qemu-user), as is the rewriting test program;
+  random loops without a difference: 30,000 on x86-64, 6,000 on ARM64; make test; make check with MUNIX e24047b's
+  images; make check-official on the four versions.

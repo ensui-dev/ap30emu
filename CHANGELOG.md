@@ -7,6 +7,15 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* The JIT is faster on both hosts: 20 s of the official firmware take 29.3 G host instructions on x86-64 (45.1 before)
+  and about 30 % fewer CPU cycles, with the same instruction counts, frames and sound. A straight run is timed together
+  with the branch, load or store after it, literals are read directly, flags nobody reads aren't stored, and compiled
+  blocks jump straight into each other.
+* CPU timing: a not-taken 16-bit conditional branch counted as an ordinary instruction for the fetch unit when it was
+  the first one after a jump; its cost is now the same everywhere.
+* `make test` compares the JIT with the interpreter on random loops (`tests/jit_loops.py`: registers, memory, flags and
+  cycles). Its JIT cases now fail if nothing was compiled: after 32 test programs in one process the JIT had silently
+  stopped, so later cases tested the interpreter twice.
 * USB audio mode: the switch in the USB data lines (GPIO0_14). When the firmware hands the cable to the board's USB
   audio chip, the built-in PC finds that chip (`0bda:4a35`; its sound isn't emulated), and the player's own port again
   when the firmware takes the cable back. Before, the PC kept asking the player and gave up. `make check-official`
