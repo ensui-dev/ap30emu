@@ -669,20 +669,21 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         nd[nnd++] = bcond(NE);                   /* not directly after a load / store */
         ldb(X17, OFF(ls_kind));
         sub_imm(false, true, ZR, X17, LS_LOAD);
-        uint8_t *after_ld = bcond(EQ);
+        uint8_t *after_ld = bcond(CS);           /* or LS_LOAD_WB */
         add_imm(false, false, X15, X17, 2);
         nd[nnd++] = b_fwd();
         patch(after_ld, bp);
         ldb(X17, OFF(ls_rt));                    /* the address uses its register: 3 */
         if (d->mode != 2) { sub_imm(false, true, ZR, X17, d->n); nd[nnd++] = bcond(EQ); }
         if (d->mode == 1) { sub_imm(false, true, ZR, X17, d->m); nd[nnd++] = bcond(EQ); }
-        movw(X15, 1);
+        if (d->wbmode) movw(X15, 2);             /* not pipelined */
+        else { ldb(X17, OFF(ls_kind)); sub_imm(false, false, X15, X17, LS_LOAD - 1); }   /* 1, after LS_LOAD_WB 2 */
         for (unsigned i = 0; i < nnd; i++) patch(nd[i], bp);
         rrr(OP_ADD, X6, X6, X15, 0);             /* + the region's wait */
         emit_bank(FE_LOAD);
         emit_ffinish(FE_DATA);
         ldst(3, false, false, XCYC, XC, OFF(ls_end));
-        movw(X17, LS_LOAD); stb(X17, OFF(ls_kind));
+        movw(X17, d->wbmode ? LS_LOAD_WB : LS_LOAD); stb(X17, OFF(ls_kind));
         movw(X17, d->t); stb(X17, OFF(ls_rt));
         add_ins(1);
         iv->field[0] = 0;
@@ -883,6 +884,13 @@ static unsigned emit_dp32(unsigned jop, uint32_t h1, uint32_t h2)
             return 0;
         bool sgn = !(op & 0x20);
         ld(X0, n); ld(X1, m);
+        for (unsigned i = 0; i < 2; i++) {       /* lmul_cycles to W6 */
+            if (sgn) sbfm(X3, X0 + i, 0, 15); else ubfm(X3, X0 + i, 0, 15);
+            rrr(OP_SUBS, ZR, X3, X0 + i, 0);
+            cset(i ? X3 : X6, NE);
+        }
+        rrr(OP_ADD, X6, X6, X3, 0);
+        add_imm(false, false, X6, X6, LMUL_BASE(sgn, op & 0x40));
         if (op & 0x40) {                         /* X2 = RdHi:RdLo; SMADDL / UMADDL X0, W0, W1, X2 */
             ld(X2, lo); ld(X3, d);
             ins(0xAA000000u | (X3 << 16) | (32u << 10) | (X2 << 5) | X2);   /* ORR X2, X2, X3, LSL #32 */
@@ -892,7 +900,7 @@ static unsigned emit_dp32(unsigned jop, uint32_t h1, uint32_t h2)
         st(X0, lo);
         ins(0xD360FC00u | (X0 << 5) | X0);       /* LSR X0, X0, #32 */
         st(X0, d);                               /* hi after lo, as the handler */
-        return (op & 0x40) ? 5 : 4;
+        return LMUL_VAR;
     }
     if (jop == JOP_DPREG) {                      /* LSL / LSR / ASR / ROR by register, without S */
         unsigned m = h2 & 0xF, type = BITS(h1, 6, 5);
@@ -1318,8 +1326,14 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         if (jop >= JOP_DPSH && jop <= JOP_DPPLAIN) {   /* 32-bit data processing, long multiplies */
             unsigned cyc = emit_dp32(jop, h1, h2);
             if (cyc) {
-                uint16_t dp = FSTEP(1, FE_PLAIN, cyc);
-                emit_frun(fetch_run(fw, &dp, 1, 0));
+                if (cyc == LMUL_VAR) {
+                    movw(X13, 0);
+                    emit_fstart(true);
+                    emit_ffinish(FE_PLAIN);
+                } else {
+                    uint16_t dp = FSTEP(1, FE_PLAIN, cyc);
+                    emit_frun(fetch_run(fw, &dp, 1, 0));
+                }
                 add_ins(1);
                 cmp_cyc_tgt();
                 keep[nkeep++] = (struct fix){ bcond(CS), next, 0 };

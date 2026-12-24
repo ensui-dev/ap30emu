@@ -300,7 +300,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   processing inline for dp_shifted / dp_modimm (AND / BIC / ORR / ORN / EOR / ADD / SUB / RSB, MOV / MVN and the
   test forms, with or without S; logical S takes C from the shifter or the immediate's rotation and keeps V),
   dp_register's shifts by register without S (counts of 32 and more as ARM: 0, or all sign for ASR) and the long
-  multiplies SMULL / UMULL / SMLAL / UMLAL (4 / 5 cycles, RdLo written before RdHi as the handler). Hot in the
+  multiplies SMULL / UMULL / SMLAL / UMLAL (RdLo written before RdHi as the handler). Hot in the
   playback profile: LSL.W by register 2.6 M/s, SMLAL 2.0 M/s, SUBS.W / RSB.W / TST.W #imm 2.1 M/s. Host instructions
   now 11.8 G for the 3 s of playback (21.4 G before both rounds) and 32.2 G for the 20 s boot (61.3 G); counts,
   WAV and frame identical as before; diff_unicorn --seq 40 x 4000 with three seeds: 0 mismatches.
@@ -524,10 +524,10 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   2026-12-23, what that fit stands for: M6a's CMD17s read sectors 97 apart with a 10 ms sleep every 8 reads; T11 read
   consecutive sectors, 8 or more per command, on the same card and paid the same first-block time per command.
   2026-12-24, the card's read buffer (sdcard buffer_ps): a read command that starts in the 4 KiB page of the last
-  sector read takes 200 us instead of the access time. Basis, all on that one 512 GB card: M6a and T11 never start two
+  sector read takes 165 us instead of the access time. Basis, all on that one 512 GB card: M6a and T11 never start two
   commands in the same 4 KiB and paid the full time; a third-party firmware that verifies its index with ~2300
-  consecutive CMD17s took 1517 ms per list step, emulated 2822 ms with the full time for each and 1532 with the
-  buffer. 200 us is fitted to that one figure; T11's 8-sector commands rule out a page over 4 KiB, a smaller one with
+  consecutive CMD17s took 1517 ms per list step, emulated 2822 ms with the full time for each and 1518 with the
+  buffer. 165 us is fitted to that one figure (200 us, 1532 ms, before the CPU's fetch unit and divides); T11's 8-sector commands rule out a page over 4 KiB, a smaller one with
   a shorter time would fit as well. A write empties the buffer [?]. T11 and M6a emulate as before
   [inferred; per-command times to be measured: MUNIX T22].
   2026-12-22: the default since MUNIX T11 (read rate by command size on the same card), with the pause between
@@ -720,3 +720,19 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   20 s: 1,491,584,231 -> 1,448,495,709 instructions, the same frame, the three modes alike.
   T10 C2 (an interrupt's entry + return 21.00 / 25.98 cycles, emulated 25.5 / 28.5) stays open: with SVC at 26 / 29 the
   two totals don't say where the pended interrupt is taken between the store, the DSB and the ISB.
+* 2026-12-24, audio decoding. A player's log of a third-party firmware gives the longest decode step per 5 s; the same
+  image and files here were 9-14 % too short on core B (200 MHz, code and data in different banks), against 4-6 % for
+  T16. Counting core B's instructions for five files (FLAC 16-bit, 24-bit and 24-bit / 96 kHz, MP3) led to two rules the
+  Cortex-M3 TRM (DDI 0337G, table 18-1 and 18.3) has and the model did not:
+  - SMULL / UMULL take 3-5 and UMLAL / SMLAL 4-7 cycles by the operands' sizes, SMLAL one more than UMLAL. Now 3 / 4 / 5
+    (SMLAL) plus one for each operand that doesn't fit 16 bits [inferred: the TRM gives the ranges only]. Nothing was
+    fitted here. 24-bit audio has one wide operand (6), 16-bit audio none (5, as before).
+  - a load with base update isn't pipelined: 2 cycles, not 1, directly after another load, and the load after it as well
+    [the latter inferred]. The TRM's exception (1 cycle when the next instruction reads no register) is not modelled.
+  Longest step in ms, before / now (player): 24-bit FLACs 26.1-26.8 / 27.8-29.3 (28.2-30.2) and 24.9-27.1 / 27.3-29.7
+  (29.6-30.6), MP3 5.45 / 5.70 (6.23), 16-bit FLAC 3.52 / 3.51 (3.84), 96 kHz FLAC 4.45 / 4.54 (4.91). T10's rows have
+  neither case and stay; T16 206 / 506 / 149 / 276 / 309 ms on five covers (1 more each). What is left, 3 % on the
+  24-bit files and 8-9 % on the others, fits several unrelated instruction classes equally well, so no rule was made of
+  it; it needs rows of its own on a device (shifted operands, long multiplies, base updates, addresses just computed).
+  HIFIYF23, 20 s: 1,448,495,709 -> 1,448,495,473 instructions, the same frame; 11 s of 24-bit playback alike on x86-64,
+  ARM64 (qemu-user) and Windows (Wine). Test: test_cycles_by_operand_size_and_base_update.

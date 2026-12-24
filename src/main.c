@@ -571,22 +571,22 @@ bad:
          * 32: 11173 / 10668, 128: 17262 / 17459, 256: 19722 / 19531, 256 spinning 19940 / 19971). M6b's single pass
          * measured 18929 against 19954 [card variance between runs: inferred]. --sd-read-latency US replaces the
          * microSD's first-block time. [measured fit]
-         * A read command that starts in the 4 KiB page of the last sector read takes 200 us instead: M6a (sectors 97
+         * A read command that starts in the 4 KiB page of the last sector read takes 165 us instead: M6a (sectors 97
          * apart) and T11 (8 sectors or more per command, so a new page each time) paid the full time, but a firmware
          * verifying a file with ~2300 consecutive single-sector reads on the same card took 1517 ms, against 2822
-         * emulated with the full time for each and 1532 so. [inferred; not measured per command] */
+         * emulated with the full time for each and 1518 so. [inferred; not measured per command] */
         if (k) {
             cards[k].access_ps[0] = cards[k].access_ps[1] = 100 * PS_PER_US;
             cards[k].block_gap_ps = 3000 * 1000ull;
         } else if (sd_access_us) {
             cards[k].access_ps[0] = cards[k].access_ps[1] = (uint64_t)sd_access_us * PS_PER_US;
-            cards[k].buffer_ps = (uint64_t)(sd_access_us < 200 ? sd_access_us : 200) * PS_PER_US;
+            cards[k].buffer_ps = (uint64_t)(sd_access_us < 165 ? sd_access_us : 165) * PS_PER_US;
             cards[k].block_gap_ps = 550 * 1000ull;
         } else {
             cards[k].access_ps[0] = 805 * PS_PER_US;
             cards[k].access_ps[1] = 650 * PS_PER_US;
             cards[k].access_clk = 198;
-            cards[k].buffer_ps = 200 * PS_PER_US;
+            cards[k].buffer_ps = 165 * PS_PER_US;
             cards[k].block_gap_ps = 550 * 1000ull;
         }
         s->card[k] = &cards[k];

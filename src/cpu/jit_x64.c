@@ -650,7 +650,7 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         uint8_t *nd = j8(J_NE);
         op2(0x0F, 0xB6, 0, OFF(ls_kind));        /* movzx eax, byte [ls_kind] */
         b1(0x83); b1(0xF8); b1(LS_LOAD);         /* cmp eax, LS_LOAD */
-        uint8_t *after_ld = j8(J_E);
+        uint8_t *after_ld = j8(J_AE);            /* or LS_LOAD_WB */
         b1(0x83); b1(0xC0); b1(2);               /* add eax, 2 */
         b1(0xEB); uint8_t *st = bp; b1(0);       /* jmp short */
         p8(after_ld);
@@ -658,14 +658,18 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         b1(0xB8); b4(3);                         /* mov eax, 3 */
         if (d->mode != 2) { op1(0x80, 7, OFF(ls_rt)); b1(d->n); dep[ndep++] = j8(J_E); }   /* address uses its register */
         if (d->mode == 1) { op1(0x80, 7, OFF(ls_rt)); b1(d->m); dep[ndep++] = j8(J_E); }
-        b1(0xB8); b4(1);                         /* mov eax, 1 */
+        if (d->wbmode) { b1(0xB8); b4(2); }      /* mov eax, 2: not pipelined */
+        else {
+            op2(0x0F, 0xB6, 0, OFF(ls_kind));    /* movzx eax, byte [ls_kind] */
+            b1(0x83); b1(0xE8); b1(LS_LOAD - 1); /* sub eax, 2: 1, after LS_LOAD_WB 2 */
+        }
         p8(nd); p8(st);
         for (unsigned i = 0; i < ndep; i++) p8(dep[i]);
         b1(0x01); b1(0xC2);                      /* add edx, eax: + the region's wait */
         emit_bank(FE_LOAD);
         emit_ffinish(FE_DATA);
         b1(0x4C); op1(0x89, 4, OFF(ls_end));     /* mov [ls_end], r12 */
-        mov_mem8(OFF(ls_kind), LS_LOAD); mov_mem8(OFF(ls_rt), d->t);
+        mov_mem8(OFF(ls_kind), d->wbmode ? LS_LOAD_WB : LS_LOAD); mov_mem8(OFF(ls_rt), d->t);
         add_r13(1);
         iv->field[0] = 0;
     } else {
@@ -911,6 +915,12 @@ static unsigned emit_dp32(unsigned jop, uint32_t h1, uint32_t h2)
         bool sgn = !(op & 0x20);
         if (sgn) { b1(0x48); op1(0x63, 0, R(n)); b1(0x48); op1(0x63, 1, R(m)); }   /* movsxd rax / rcx, [r] */
         else { op1(0x8B, 0, R(n)); op1(0x8B, 1, R(m)); }                         /* mov eax / ecx (zero-extended) */
+        unsigned ext = sgn ? 0xBF : 0xB7;                                           /* lmul_cycles to edi: */
+        b1(0x0F); b1(ext); b1(0xD0); b1(0x39); b1(0xC2);                            /* movsx / movzx edx, ax; cmp edx, eax */
+        b1(0x0F); b1(0x95); b1(0xC2); b1(0x0F); b1(0xB6); b1(0xD2);                 /* setne dl; movzx edx, dl */
+        b1(0x0F); b1(ext); b1(0xF9); b1(0x39); b1(0xCF);                            /* movsx / movzx edi, cx; cmp edi, ecx */
+        b1(0x40); b1(0x0F); b1(0x95); b1(0xC7); b1(0x40); b1(0x0F); b1(0xB6); b1(0xFF);   /* setne dil; movzx edi, dil */
+        b1(0x8D); b1(0x7C); b1(0x3A); b1(LMUL_BASE(sgn, op & 0x40));                /* lea edi, [rdx + rdi + base] */
         b1(0x48); b1(0x0F); b1(0xAF); b1(0xC1);                                     /* imul rax, rcx */
         if (op & 0x40) {                                                            /* + RdHi:RdLo */
             op1(0x8B, 2, R(d));                                                     /* mov edx, [hi] */
@@ -922,7 +932,7 @@ static unsigned emit_dp32(unsigned jop, uint32_t h1, uint32_t h2)
         st_eax(lo);
         b1(0x48); b1(0xC1); b1(0xE8); b1(32);                                       /* shr rax, 32 */
         st_eax(d);                                                                  /* hi after lo, as the handler */
-        return (op & 0x40) ? 5 : 4;
+        return LMUL_VAR;
     }
     if (jop == JOP_DPREG) {                      /* LSL / LSR / ASR / ROR by register, without S */
         unsigned m = h2 & 0xF, type = BITS(h1, 6, 5);
@@ -1343,8 +1353,14 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         if (jop >= JOP_DPSH && jop <= JOP_DPPLAIN) {   /* 32-bit data processing, long multiplies */
             unsigned cyc = emit_dp32(jop, h1, h2);
             if (cyc) {
-                uint16_t dp = FSTEP(1, FE_PLAIN, cyc);
-                emit_frun(fetch_run(fw, &dp, 1, 0));
+                if (cyc == LMUL_VAR) {
+                    b1(0x89); b1(0xFA); b1(0x31); b1(0xFF);   /* mov edx, edi; xor edi, edi */
+                    emit_fstart(true);
+                    emit_ffinish(FE_PLAIN);
+                } else {
+                    uint16_t dp = FSTEP(1, FE_PLAIN, cyc);
+                    emit_frun(fetch_run(fw, &dp, 1, 0));
+                }
                 add_r13(1);
                 cmp_r12_r14();
                 keep[nkeep++] = (struct fix){ jcc(J_AE), next, 0 };

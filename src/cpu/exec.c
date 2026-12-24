@@ -193,6 +193,8 @@ static bool dp_op(core_t *c, unsigned op, uint32_t n, uint32_t m, bool sc, uint3
  *   (its address phase overlaps the data phase before it), unless its address uses the register just loaded: then as
  *   after a hand-over. T10 at W = 0 / 1: B1 (loads in a row) 1.24 / 2.26, H2 (each address the last load's result)
  *   2.99 / 3.98.
+ *   A load that updates its base isn't pipelined, nor is the load after it: 2 instead of the 1 (Cortex-M3 TRM; the
+ *   load after it [inferred]).
  * - A store with an immediate offset: 1 cycle; the write buffer hides its wait states and its hand-over, but the
  *   access directly after it pays for the hand-over: a store 1 cycle (B2 1.11 / 1.26), a load 2, for the store has to
  *   leave the bus first (H10 5.87 / 6.86 per load + ADDS + store; H4, store + load pairs in a row, 3.25 / 4.22: only
@@ -206,14 +208,14 @@ static bool in_code_bank(const core_t *c, uint32_t addr) { return addr - c->fetc
 
 /* after a single load of register t at addr through base n / offset m (0xFF: none): its cycles, the stamps set
  * (ls_end by fetch_finish) */
-static unsigned ld_cost(core_t *c, unsigned t, uint32_t addr, unsigned n, unsigned m)
+static unsigned ld_cost(core_t *c, unsigned t, uint32_t addr, unsigned n, unsigned m, bool wb)
 {
     unsigned k = 3;
     if (c->cycles == c->ls_end) {
-        if (c->ls_kind != LS_LOAD) k = 2 + c->ls_kind;     /* 2 / 3 / 4: LS_STORE / _MULTI / _STORE_PEND */
-        else if (c->ls_rt != n && c->ls_rt != m) k = 1;
+        if (c->ls_kind < LS_LOAD) k = 2 + c->ls_kind;      /* 2 / 3 / 4: LS_STORE / _MULTI / _STORE_PEND */
+        else if (c->ls_rt != n && c->ls_rt != m) k = wb || c->ls_kind == LS_LOAD_WB ? 2 : 1;
     }
-    c->ls_kind = LS_LOAD;
+    c->ls_kind = wb ? LS_LOAD_WB : LS_LOAD;
     c->ls_rt = (uint8_t)t;
     c->fev = in_code_bank(c, addr) ? FE_LOAD : FE_DATA;
     return k;
@@ -463,7 +465,7 @@ static unsigned op16_09(core_t *c, uint32_t hw, uint32_t h2)
     uint32_t a = align4(c->insn_pc + 4) + (hw & 0xFF) * 4u;
     if (!mem_read(c, a, 4, &v)) return 0;
     c->r[BITS(hw, 10, 8)] = v;
-    return ld_cost(c, BITS(hw, 10, 8), a, 0xFF, 0xFF);
+    return ld_cost(c, BITS(hw, 10, 8), a, 0xFF, 0xFF, false);
     }
 }
 
@@ -487,7 +489,7 @@ static unsigned op16_0A(core_t *c, uint32_t hw, uint32_t h2)
     case 6: if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = v; break;
     default: if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = sext(v, 16); break;
     }
-    return ld_cost(c, rd, a, rn, rm);
+    return ld_cost(c, rd, a, rn, rm, false);
     }
 }
 
@@ -512,7 +514,7 @@ static unsigned op16_0D(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     { uint32_t v, a = c->r[rn] + BITS(hw, 10, 6) * 4u; if (!mem_read(c, a, 4, &v)) return 0; c->r[rd] = v;
-      return ld_cost(c, rd, a, rn, 0xFF); }
+      return ld_cost(c, rd, a, rn, 0xFF, false); }
 }
 
 static unsigned op16_0E(core_t *c, uint32_t hw, uint32_t h2)
@@ -536,7 +538,7 @@ static unsigned op16_0F(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     { uint32_t v, a = c->r[rn] + BITS(hw, 10, 6); if (!mem_read(c, a, 1, &v)) return 0; c->r[rd] = v;
-      return ld_cost(c, rd, a, rn, 0xFF); }
+      return ld_cost(c, rd, a, rn, 0xFF, false); }
 }
 
 static unsigned op16_10(core_t *c, uint32_t hw, uint32_t h2)
@@ -560,7 +562,7 @@ static unsigned op16_11(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     { uint32_t v, a = c->r[rn] + BITS(hw, 10, 6) * 2u; if (!mem_read(c, a, 2, &v)) return 0; c->r[rd] = v;
-      return ld_cost(c, rd, a, rn, 0xFF); }
+      return ld_cost(c, rd, a, rn, 0xFF, false); }
 }
 
 static unsigned op16_12(core_t *c, uint32_t hw, uint32_t h2)
@@ -584,7 +586,7 @@ static unsigned op16_13(core_t *c, uint32_t hw, uint32_t h2)
 
     (void)sf; (void)rd; (void)rn; (void)rm; (void)cy; (void)ov; (void)r;
     { uint32_t v, a = c->r[13] + (hw & 0xFF) * 4u; if (!mem_read(c, a, 4, &v)) return 0; c->r[BITS(hw, 10, 8)] = v;
-      return ld_cost(c, BITS(hw, 10, 8), a, 13, 0xFF); }
+      return ld_cost(c, BITS(hw, 10, 8), a, 13, 0xFF, false); }
 }
 
 static unsigned op16_14(core_t *c, uint32_t hw, uint32_t h2)
@@ -1122,7 +1124,7 @@ static __attribute__((noinline)) unsigned ldst_single(core_t *c, uint32_t h1, ui
         if (wb) c->r[n] = wbaddr;
         wr_load(c, t, v);
         if (t == 15) return 4;
-        return ld_cost(c, t, addr, n == 15 ? 0xFF : n, regoff ? h2 & 0xF : 0xFF);
+        return ld_cost(c, t, addr, n == 15 ? 0xFF : n, regoff ? h2 & 0xF : 0xFF, wb);
     }
     if (t == 15) return undef(c);
     if (!mem_write(c, addr, bytes, c->r[t])) return 0;
@@ -1189,6 +1191,14 @@ static unsigned div_cycles(uint32_t n, uint32_t d)
     return n < d ? 2 : 2 + ((unsigned)(__builtin_clz(d) - __builtin_clz(n) + 1) * 10 + 31) / 32;
 }
 
+/* SMULL / UMULL 3-5 cycles, UMLAL / SMLAL 4-7 by the operands' sizes, SMLAL one more than UMLAL (Cortex-M3 TRM): one for
+ * each operand that doesn't fit 16 bits [inferred] */
+static unsigned lmul_cycles(uint32_t n, uint32_t m, bool sgn, bool acc)
+{
+    unsigned wide = sgn ? (n != (uint32_t)(int16_t)n) + (m != (uint32_t)(int16_t)m) : (n >> 16 != 0) + (m >> 16 != 0);
+    return LMUL_BASE(sgn, acc) + wide;
+}
+
 static __attribute__((noinline)) unsigned long_mul_div(core_t *c, uint32_t h1, uint32_t h2)
 {
     unsigned op1 = BITS(h1, 6, 4), op2 = BITS(h2, 7, 4);
@@ -1218,9 +1228,10 @@ static __attribute__((noinline)) unsigned long_mul_div(core_t *c, uint32_t h1, u
     default:
         return undef(c);
     }
+    unsigned cyc = lmul_cycles(c->r[n], c->r[m], !(op1 & 2), op1 & 4);   /* before the results: they may overwrite them */
     c->r[lo] = (uint32_t)r;
     c->r[hi] = (uint32_t)(r >> 32);
-    return (op1 & 4) ? 5 : 4;
+    return cyc;
 }
 
 static unsigned exec32_nocp(core_t *c, uint32_t h1, uint32_t h2)
@@ -1330,7 +1341,7 @@ static unsigned name(core_t *c, uint32_t h1, uint32_t h2) \
 { \
     uint32_t addr = c->r[h1 & 0xF] + (h2 & 0xFFF), v; \
     if (load) { if (!mem_read(c, addr, bytes, &v)) return 0; c->r[h2 >> 12] = sx ? sext(v, 8u * bytes) : v; \
-                return ld_cost(c, h2 >> 12, addr, h1 & 0xF, 0xFF); } \
+                return ld_cost(c, h2 >> 12, addr, h1 & 0xF, 0xFF, false); } \
     return mem_write(c, addr, bytes, c->r[h2 >> 12]) ? st_cost(c, addr, false) : 0; \
 }
 LDST12(f_ldr12, 4, 1, 0) LDST12(f_ldrh12, 2, 1, 0) LDST12(f_ldrb12, 1, 1, 0) LDST12(f_ldrsh12, 2, 1, 1)

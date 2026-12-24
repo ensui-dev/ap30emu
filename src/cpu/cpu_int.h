@@ -35,9 +35,12 @@ enum {
 };
 unsigned dc_jop(exec_fn fn);
 /* core_t.ls_kind, the last access: a store that is done, a multiple load, a store whose bus hand-over the next access
- * still has to wait for, a single load. A single load directly after any but the last takes 2 + the value (ld_cost in
- * exec.c, and the JITs) */
-enum { LS_STORE = 0, LS_MULTI = 1, LS_STORE_PEND = 2, LS_LOAD = 3 };
+ * still has to wait for, a single load, one that also updates its base. A single load directly after one of the first
+ * three takes 2 + the value (ld_cost in exec.c, and the JITs) */
+enum { LS_STORE = 0, LS_MULTI = 1, LS_STORE_PEND = 2, LS_LOAD = 3, LS_LOAD_WB = 4 };
+/* a long multiply's cycles with both operands within 16 bits, + 1 for each that isn't (lmul_cycles in exec.c) */
+#define LMUL_BASE(sgn, acc) ((acc) ? 4u + ((sgn) ? 1u : 0u) : 3u)
+#define LMUL_VAR 0xFF                            /* the JITs' emit_dp32: its cycles are in a register */
 uint32_t dc_expand_imm(uint32_t h1, uint32_t h2);
 unsigned dc_it_step(core_t *c, uint32_t h1, uint32_t h2);   /* an instruction inside an IT block */          /* Thumb-2 modified immediate (no carry) */
 

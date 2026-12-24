@@ -327,6 +327,38 @@ fb:
         self.assertEqual(bkpt_imm(m), 6)
         self.assertTrue(m.cfsr() & (1 << 25))
 
+    def test_cycles_by_operand_size_and_base_update(self):
+        # cycles that depend on the values: 300 rounds each, against the same loop with the cheapest form
+        def cycles(insns, r0, r1, jit):
+            m, st = run("""
+  movw r0, #%#x
+  movt r0, #%#x
+  movw r1, #%#x
+  movt r1, #%#x
+  movw r6, #300
+1:movs r2, #0
+  movs r3, #0
+  movw r5, #0x4000
+%s
+  subs r6, #1
+  bne 1b
+  bkpt #0
+""" % (r0 & 0xFFFF, r0 >> 16, r1 & 0xFFFF, r1 >> 16, insns), pre=(lambda m: m.jit(1)) if jit else None)
+            self.assertEqual((st, bkpt_imm(m)), ("held", 0))
+            return m.lib.ct_cycles(m.h)
+
+        for jit in (False, True):
+            for op, base in (("smull", 3), ("umull", 3), ("smlal", 5), ("umlal", 4)):
+                neg = 0xFFFF8000 if op[0] == "s" else 0xFFFF        # the last value of 16 bits
+                none = cycles("  mla r4, r0, r1, r0\n  mla r4, r0, r1, r0\n", 7, 7, jit)     # 2 cycles
+                for r0, r1, wide in ((7, neg, 0), (0x10000, 7, 1), (7, 0xFFFF0000, 1), (0x12345, 0x89ABCDEF, 2)):
+                    c = cycles("  %s r2, r3, r0, r1\n" % op * 2, r0, r1, jit)
+                    self.assertEqual(c - none, 300 * 2 * (base + wide - 2), (op, hex(r0), hex(r1), jit))
+            pair = cycles("  ldr.w r2, [r5, #4]\n  ldr.w r3, [r5, #8]\n", 0, 0, jit)
+            first = cycles("  ldr.w r2, [r5, #4]!\n  ldr.w r3, [r5, #4]\n", 0, 0, jit)
+            second = cycles("  ldr.w r2, [r5, #4]\n  ldr.w r3, [r5, #8]!\n", 0, 0, jit)
+            self.assertEqual((first - pair, second - pair), (300, 300), jit)
+
     def test_nested_preemption_and_basepri(self):
         m, st = run("""
   ldr r0, =0xE000E400

@@ -7,6 +7,12 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* CPU timing, two rules of the Cortex-M3 TRM that were missing. Long multiplies cost by their operands: SMULL / UMULL
+  3-5, UMLAL 4-6, SMLAL 5-7 cycles, one for each operand that doesn't fit 16 bits (the TRM gives the ranges, the step
+  is inferred; before 4 / 5 for all). A load that updates its base register isn't pipelined, nor is the load after it: 2
+  cycles where a plain one takes 1. Decoding audio was too fast: the longest decode step of a third-party firmware
+  playing two 24-bit FLACs, 28.2-30.2 and 29.6-30.6 ms on the player, takes 27.8-29.3 and 27.3-29.7 ms (before
+  26.1-26.8 and 24.9-27.1); MP3 5.7 ms (6.2; before 5.4). 16-bit and 96 kHz FLACs stay 8-9 % too fast.
 * CPU timing: SDIV / UDIV by both operands, 2 cycles for a quotient of 0 to 12 for one of 32 bits, as the Cortex-M3 TRM
   describes (it went by the divisor alone, about 4 cycles too many in typical code). In the RAM bank the code runs from,
   a data access waits one more cycle when the bank's last access was a fetch. MUNIX T10 at 48 / 200 MHz: loads from that
@@ -23,10 +29,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   it: about 15 % on a firmware's start-up, 30 % on code that only computes. Save states of older versions don't load.
 * `make check` compares MUNIX T10's 34 cost rows with the device's (19 within 0.07 cycles, the others within their
   known differences).
-* microSD read timing: a read command that starts in the 4 KiB page of the last sector read takes 0.2 ms, not the full
+* microSD read timing: a read command that starts in the 4 KiB page of the last sector read takes 0.165 ms, not the full
   access time of 0.65-0.8 ms: the card still holds the page. A firmware that reads a file one sector at a time was up to
-  twice as slow as on the player with the same card (one library step 2822 ms, now 1532; player 1517). Larger reads and
-  scattered single sectors take as long as before. `--sd-read-latency US` below 200 applies to both.
+  twice as slow as on the player with the same card (one library step 2822 ms, now 1518; player 1517). Larger reads and
+  scattered single sectors take as long as before. `--sd-read-latency US` below 165 applies to both.
 * CS43198: the volume / mute ramp steps with the serial clock. With I2S1 TX stopped a ramp in progress stands still,
   and PDN_DONE, which waits for its end, does not come until TX runs again (it ended by time alone). As on a device:
   Aerogel stopping TX before the power-down never saw PDN_DONE within 100 ms at a rate change, and saw it after 25 and
