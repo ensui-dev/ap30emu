@@ -353,7 +353,7 @@ int main(void)
     CHECK(disk_load_overlay(d3, cow, err, sizeof err) == -1, "overlay refused for a different base");
 
     disk_t *v = disk_new("vol", 1 << 20);
-    fat32_make_volume(v, 0, 1 << 20, 2048, "TEST");
+    CHECK(fat_make_volume(v, 0, 1 << 20, 2048, 32, 0, "TEST", err, sizeof err) == 0, "FAT32 volume");
     uint8_t b[512];
     disk_read(v, 0, b, 1);
     CHECK(b[510] == 0x55 && b[511] == 0xAA && b[446 + 4] == 0x0C, "MBR");
@@ -372,62 +372,106 @@ int main(void)
     for (uint32_t i = 0; i < 300000; i++) fputc((int)(i * 7 & 0xFF), f);
     fclose(f);
     f = fopen(f2, "wb"); fputs("hello\n", f); fclose(f);
-    unsigned nfiles = 0;
-    disk_t *t = disk_new("tree", 1u << 17);
-    CHECK(fat32_make_volume_from_dir(t, 0, 1u << 17, 2048, tree, err, sizeof err, &nfiles) == 0 && nfiles == 2,
-          "volume from a directory tree");
-    {   /* read notes.txt back through the FAT (its data shares a disk chunk with the root directory) */
-        uint8_t bs[512], ent[512], data[512];
-        disk_read(t, 2048, bs, 1);
-        unsigned spc = bs[13], rsvd = bs[14] | bs[15] << 8;
-        uint32_t fatsz = bs[36] | bs[37] << 8 | bs[38] << 16 | (uint32_t)bs[39] << 24;
-        uint64_t data0 = 2048 + rsvd + 2ull * fatsz;
-        disk_read(t, data0, ent, 1);
-        bool found = false;
-        for (int i = 0; i < 512; i += 32) {
-            if (ent[i] == 0) break;
-            if (ent[i + 11] == 0x0F || ent[i + 11] & 0x18) continue;
-            uint32_t cl = (uint32_t)(ent[i + 20] | ent[i + 21] << 8) << 16 | (uint32_t)(ent[i + 26] | ent[i + 27] << 8);
-            uint32_t size = ent[i + 28] | ent[i + 29] << 8 | ent[i + 30] << 16 | (uint32_t)ent[i + 31] << 24;
-            if (size != 6) continue;
-            disk_read(t, data0 + (uint64_t)(cl - 2) * spc, data, 1);
-            found = !memcmp(data, "hello\n", 6);
+    /* FAT32 and FAT16, default and given cluster sizes */
+    static const struct { unsigned bits, cluster; uint32_t nsect; } fmt[] = {
+        { 32, 0, 1u << 17 }, { 32, 2048, 1u << 20 }, { 16, 0, 1u << 17 }, { 16, 32768, 442368 },
+    };
+    for (unsigned q = 0; q < 4; q++) {
+        const uint32_t ns = fmt[q].nsect;
+        unsigned nfiles = 0;
+        disk_t *t = disk_new("tree", ns);
+        CHECK(fat_make_volume_from_dir(t, 0, ns, 2048, fmt[q].bits, fmt[q].cluster, tree, "TREE", "test", err, sizeof err,
+                                       &nfiles) == 0 && nfiles == 2, "volume from a directory tree");
+        {   /* read notes.txt back through the root directory (its data can share a disk chunk with it) */
+            uint8_t bs[512], ent[512], data[512];
+            disk_read(t, 2048, bs, 1);
+            unsigned spc = bs[13], rsvd = bs[14] | bs[15] << 8, rootsec = (bs[17] | bs[18] << 8) / 16;
+            uint32_t fatsz = bs[22] | bs[23] << 8;
+            if (!fatsz) fatsz = bs[36] | bs[37] << 8 | bs[38] << 16 | (uint32_t)bs[39] << 24;
+            CHECK((rootsec == 32) == (fmt[q].bits == 16) && (!fmt[q].cluster || spc * 512 == fmt[q].cluster), "boot sector fields");
+            uint64_t root = 2048 + rsvd + 2ull * fatsz, data0 = root + rootsec;
+            disk_read(t, root, ent, 1);
+            bool found = false;
+            for (int i = 0; i < 512; i += 32) {
+                if (ent[i] == 0) break;
+                if (ent[i + 11] == 0x0F || ent[i + 11] & 0x18) continue;
+                uint32_t cl = (uint32_t)(ent[i + 20] | ent[i + 21] << 8) << 16 | (uint32_t)(ent[i + 26] | ent[i + 27] << 8);
+                uint32_t size = ent[i + 28] | ent[i + 29] << 8 | ent[i + 30] << 16 | (uint32_t)ent[i + 31] << 24;
+                if (size != 6) continue;
+                disk_read(t, data0 + (uint64_t)(cl - 2) * spc, data, 1);
+                found = !memcmp(data, "hello\n", 6);
+            }
+            CHECK(found, "root-level file data reads back through the directory");
         }
-        CHECK(found, "root-level file data reads back through the FAT");
+        f = fopen(img, "wb");
+        for (uint64_t lba = 2048; lba < ns; lba++) {
+            uint8_t sec[512];
+            disk_read(t, lba, sec, 1);
+            bool zero = true;
+            for (int i = 0; i < 512 && zero; i++) zero = !sec[i];
+            if (zero) fseek(f, 512, SEEK_CUR); else fwrite(sec, 512, 1, f);
+        }
+        fflush(f);
+        if (compat_truncate(fileno(f), (uint64_t)(ns - 2048) * 512)) {}
+        fclose(f);
+        if (access("/usr/bin/fsck.fat", X_OK) == 0) {
+            char cmd[600];
+            snprintf(cmd, sizeof cmd, "/usr/bin/fsck.fat -n '%s' > /dev/null 2>&1", img);
+            bool ok = system(cmd) == 0;
+            if (!ok) { snprintf(cmd, sizeof cmd, "/usr/bin/fsck.fat -n -v '%s' 2>&1 | tail -25", img); if (system(cmd)) {} }
+            CHECK(ok, "fsck.fat accepts the volume");
+        } else {
+            printf("skip fsck.fat (not installed)\n");
+        }
+        disk_free(t);
     }
-    f = fopen(img, "wb");
-    for (uint64_t lba = 2048; lba < (1u << 17); lba++) {
-        uint8_t sec[512];
-        disk_read(t, lba, sec, 1);
-        bool zero = true;
-        for (int i = 0; i < 512 && zero; i++) zero = !sec[i];
-        if (zero) fseek(f, 512, SEEK_CUR); else fwrite(sec, 512, 1, f);
+    {   /* a FAT16 root directory holds 512 entries: refused, not cut short; so are cluster counts of another FAT type */
+        char many[440], name[520];
+        snprintf(many, sizeof many, "%s/many", dir);
+        mkdir(many, 0700);
+        for (int i = 0; i < 256; i++) { snprintf(name, sizeof name, "%s/f%03d", many, i); fclose(fopen(name, "wb")); }
+        disk_t *t = disk_new("many", 442368);
+        CHECK(fat_make_volume_from_dir(t, 0, 442368, 64, 16, 0, many, "MANY", "test", err, sizeof err, 0) == -1 &&
+              strstr(err, "513 directory entries"), "too many entries for a FAT16 root directory: refused");
+        CHECK(fat_make_volume_from_dir(t, 0, 442368, 64, 32, 0, many, "MANY", "test", err, sizeof err, 0) == 0, "FAT32: fine");
+        disk_free(t);
+        for (int i = 0; i < 256; i++) { snprintf(name, sizeof name, "%s/f%03d", many, i); unlink(name); }
+        rmdir(many);
+        struct fat_geom g;
+        CHECK(fat_geometry(442304, 16, 65536, &g, err, sizeof err) == -1 && fat_geometry(442304, 16, 2048, &g, err, sizeof err) == -1 &&
+              fat_geometry(442304, 32, 4096, &g, err, sizeof err) == -1 && fat_geometry(442304, 32, 3000, &g, err, sizeof err) == -1 &&
+              fat_geometry(442304, 16, 32768, &g, err, sizeof err) == 0 && g.clusters == 6909, "cluster sizes that make another FAT type");
     }
-    fflush(f);
-    if (compat_truncate(fileno(f), (uint64_t)((1u << 17) - 2048) * 512)) {}
-    fclose(f);
-    if (access("/usr/bin/fsck.fat", X_OK) == 0) {
-        char cmd[600];
-        snprintf(cmd, sizeof cmd, "/usr/bin/fsck.fat -n '%s' > /dev/null 2>&1", img);
-        if (system(cmd)) { snprintf(cmd, sizeof cmd, "/usr/bin/fsck.fat -n -v '%s' 2>&1 | tail -25", img); if (system(cmd)) {} }
-        snprintf(cmd, sizeof cmd, "/usr/bin/fsck.fat -n '%s' > /dev/null 2>&1", img);
-        CHECK(system(cmd) == 0, "fsck.fat accepts the volume");
-    } else {
-        printf("skip fsck.fat (not installed)\n");
+    {   /* an overlay taken over up to a sector only */
+        disk_t *p = disk_new("test", 8192);
+        disk_add_file(p, 0, backing, 0, 8192, err, sizeof err);
+        uint64_t id = disk_base_id(p);
+        uint8_t w[512];
+        memset(w, 0x5A, sizeof w);
+        disk_write(p, 100, w, 1);
+        disk_write(p, 4096, w, 1);
+        CHECK(disk_save_overlay(p, cow, err, sizeof err) == 0, "overlay for the part test");
+        disk_t *o = disk_new("test", 8192);      /* another base */
+        CHECK(disk_load_overlay(o, cow, err, sizeof err) == -1, "refused as a whole");
+        CHECK(disk_load_overlay_below(o, cow, id, 4096, err, sizeof err) == 1, "the part below a sector");
+        uint8_t r1[512], r2[512];
+        disk_read(o, 100, r1, 1); disk_read(o, 4096, r2, 1);
+        CHECK(r1[7] == 0x5A && r2[7] == 0, "only that part is taken");
+        disk_free(p); disk_free(o);
     }
     unlink(img); unlink(f1); unlink(f2); rmdir(sub); rmdir(tree);
-    disk_free(t);
 
     unlink(backing); unlink(cow); rmdir(dir);
-    /* FAT32 geometry: the FAT has an entry for every cluster (+2), and the layout fits the volume, at many sizes */
-    {
+    /* geometry: the FAT has an entry for every cluster (+2), and the layout fits the volume, at many sizes */
+    for (unsigned bits = 16; bits <= 32; bits += 16) {
         unsigned bad = 0, n = 0;
-        for (uint64_t vs = 131072; vs <= 536870912ull; vs += vs / 97 + 4093, n++) {
-            unsigned spc; uint32_t fatsz, cl;
-            fat32_geometry(vs, &spc, &fatsz, &cl);
-            if ((uint64_t)fatsz * (SECTOR / 4) < (uint64_t)cl + 2 || 32 + 2ull * fatsz + (uint64_t)cl * spc > vs) bad++;
+        for (uint64_t vs = 131072; vs <= (bits == 32 ? 536870912ull : 4194304ull); vs += vs / 97 + 4093, n++) {
+            struct fat_geom g;
+            if (fat_geometry(vs, bits, 0, &g, err, sizeof err)) { bad++; continue; }
+            if ((uint64_t)g.fatsz * (SECTOR / (bits / 8)) < (uint64_t)g.clusters + 2 ||
+                g.rsvd + g.rootsec + 2ull * g.fatsz + (uint64_t)g.clusters * g.spc > vs) bad++;
         }
-        CHECK(n > 500 && bad == 0, "FAT32 geometry: FAT covers every cluster at 64 MiB .. 256 GiB");
+        CHECK(n > 200 && bad == 0, "FAT geometry: the FAT covers every cluster at 64 MiB .. 256 GiB (FAT16: 2 GiB)");
     }
 
     printf("all storage checks passed\n");

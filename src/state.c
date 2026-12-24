@@ -126,7 +126,7 @@ static void compat(st_t *st, soc_t *s, disk_t *disks[2])
     if (g.usb != c.usb)
         st_fail(st, "saved with %s, this run has %s", g.usb < 3 ? usb[g.usb] : "another USB setting", usb[c.usb]);
     else if (memcmp(g.card, c.card, 2) || memcmp(g.disk, c.disk, 2))
-        st_fail(st, "saved with other cards (--microsd / --sd / --sd-dir / --emmc)");
+        st_fail(st, "saved with other cards (--microsd / --sd / --sd-dir / --emmc / --internal-dir)");
     else if (g.disk_id[0] != c.disk_id[0])
         st_fail(st, "saved with another microSD (other card image or folder contents)");
     else if (g.disk_id[1] != c.disk_id[1])

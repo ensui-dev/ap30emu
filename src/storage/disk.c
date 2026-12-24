@@ -232,6 +232,11 @@ uint64_t disk_base_id(disk_t *d)
 
 int disk_load_overlay(disk_t *d, const char *path, char *err, int errlen)
 {
+    return disk_load_overlay_below(d, path, disk_base_id(d), d->nsect, err, errlen);
+}
+
+int disk_load_overlay_below(disk_t *d, const char *path, uint64_t base_id, uint64_t limit, char *err, int errlen)
+{
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     char magic[8];
@@ -241,7 +246,7 @@ int disk_load_overlay(disk_t *d, const char *path, char *err, int errlen)
         fclose(f);
         return -1;
     }
-    if (hdr[0] != d->nsect || hdr[1] != disk_base_id(d)) {
+    if (hdr[0] != d->nsect || hdr[1] != base_id) {
         snprintf(err, (size_t)errlen, "%s: saved for a different %s (other image, dump or size); move it away to start fresh",
                  path, d->name);
         fclose(f);
@@ -257,6 +262,7 @@ int disk_load_overlay(disk_t *d, const char *path, char *err, int errlen)
             fclose(f);
             return -1;
         }
+        if (chunk * CHUNK_SECT >= limit) { free(c); continue; }
         uint8_t **slot = layer_slot(&d->overlay, chunk);
         if (*slot) free(*slot); else d->overlay.nchunks++;
         *slot = c;

@@ -7,6 +7,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* `--internal-dir DIR` puts a host folder on the internal storage, so a firmware can be used without a microSD card;
+  `--internal-fs fat32[:CLUSTER]` or `fat16[:CLUSTER]` picks the file system. The official firmware formats the
+  internal storage on its first start (the log says so): start it once with `--persist`, then add `--internal-dir`.
+* `--sd-fs fat32:CLUSTER` sets the cluster size of a FAT32 card. Cluster sizes that would make the volume another FAT type
+  are refused.
 * Playback runs faster: while both cores work, a compiled block finishes its time slice itself instead of leaving the
   last few instructions to the interpreter. Decoding 24-bit 96 kHz FLAC takes 13 % fewer host instructions, with the same
   results.

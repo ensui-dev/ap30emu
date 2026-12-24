@@ -317,6 +317,20 @@ def main():
             ("playback: no hardware warning", not warnings(log3) - allowed),
             ("playback: no audible underrun (the FIFO never runs dry mid-sound)", not audible_underruns(log3)),
         ]
+        # the same from the internal storage without a card (the only entry in the browser), on the settings of the first
+        # boots, whose own file must stay as it is
+        with open(f("internal.cow"), "rb") as fh:
+            before = fh.read()
+        for fs in ("fat32", "fat16:32K"):
+            _, logi = run(image, d, "42s", PLAY.replace("18s tap down\n", ""), ["--internal-dir", music, "--internal-fs", fs,
+                                                                              "--wav", f("int-%s.wav" % fs[:5])])
+            out = f("int-%s-2.wav" % fs[:5])
+            rate, left, right = analyse(out) if os.path.exists(out) else (0, (0, 0), (0, 0))
+            checks.append(("playback from the internal storage (%s), no card" % fs,
+                           rate == 44100 and abs(left[0] - 440) < 2 and abs(right[0] - 660) < 2 and
+                           "firmware formatted it" not in logi and not warnings(logi) - allowed))
+        with open(f("internal.cow"), "rb") as fh:
+            checks.append(("--internal-dir leaves the saved player as it was", fh.read() == before))
         if all(shutil.which(t) for t in ("flac", "ffmpeg", "lame")):
             checks += codecs(image, d, allowed)
         else:

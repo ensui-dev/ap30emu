@@ -58,11 +58,16 @@ static const char USAGE[] =
         "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (up to 32; debugging)\n"
         "  --watch A[,A..]     log every store that changes one of these words, or write to this register (up to 16; slow)\n"
         "  --sd-dir DIR        microSD card built from a host directory (FAT32, long names; implies --microsd)\n"
+        "  --internal-dir DIR  the internal storage's user volume built from a host directory (216 MiB). The official\n"
+        "                      firmware formats that volume on its first start: start it once with --persist, then add\n"
+        "                      this (the settings are taken over, the player saved in --persist is not changed)\n"
+        "  --internal-fs FS    its file system: fat32[:CLUSTER] (default, 512-byte clusters) or fat16[:CLUSTER]\n"
         "  --sd-read-latency US  microSD read access time before a command's first block, in microseconds (default:\n"
         "                      fitted to a card MUNIX M6a and T11 measured, ~0.9 / 0.73 ms per single-block read at 24 /\n"
         "                      48 MHz; 'm6a' names the default)\n"
-        "  --sd-fs FS          file system of the built card (--sd-dir, --microsd): fat32 (default) or exfat[:CLUSTER]\n"
-        "                      (cluster size such as 32K or 128K; default by card size; files contiguous, NoFatChain)\n"
+        "  --sd-fs FS          file system of the built card (--sd-dir, --microsd): fat32[:CLUSTER] (default) or\n"
+        "                      exfat[:CLUSTER] (cluster size such as 32K or 128K; default by card size; exFAT: files\n"
+        "                      contiguous, NoFatChain)\n"
         "  --export-sd FILE / --export-emmc FILE   at exit, write the card / internal flash as seen by the\n"
         "                      firmware (base + its writes) to a sparse raw image\n"
         "  --profile FILE      write core A / B PC samples (every 997 running cycles) as 'core pc' lines\n"
@@ -174,7 +179,30 @@ typedef struct {
     unsigned ncuts, next;
     uint64_t run_lba, run_n;
     emu_time_t run_t;
+    uint64_t boot_lba;                           /* --internal-dir: the boot sector of its volume, until it's written */
 } storage_hooks_t;
+
+/* a file system option: bits 16 / 32 for FAT, 0 for exFAT; the cluster size in bytes (0 = by volume size) */
+typedef struct { unsigned bits, cluster; } fs_opt_t;
+
+static int parse_fs(const char *v, fs_opt_t *fs)
+{
+    size_t n = strcspn(v, ":");
+    unsigned long k = 0;
+    if (n == 5 && !strncmp(v, "fat32", 5)) fs->bits = 32;
+    else if (n == 5 && !strncmp(v, "fat16", 5)) fs->bits = 16;
+    else if (n == 5 && !strncmp(v, "exfat", 5)) fs->bits = 0;
+    else return -1;
+    if (v[n]) {
+        char *end;
+        k = strtoul(v + n + 1, &end, 10);
+        if (*end == 'K' || *end == 'k') { k <<= 10; end++; }
+        else if (*end == 'M' || *end == 'm') { k <<= 20; end++; }
+        if (*end || !k || k > (32ul << 20)) return -1;
+    }
+    fs->cluster = (unsigned)k;
+    return 0;
+}
 
 static void hooks_flush(storage_hooks_t *h)
 {
@@ -187,6 +215,11 @@ static void hooks_flush(storage_hooks_t *h)
 static void hook_write(void *ctx, sdcard_t *c, uint64_t lba)
 {
     storage_hooks_t *h = ctx;
+    if (h->boot_lba && lba == h->boot_lba) {
+        emu_log(h->e, LOG_WARN, "internal storage: the firmware formatted it, the files from --internal-dir are gone (the "
+                "official firmware does so on its first start: start it once with --persist, then add --internal-dir)");
+        h->boot_lba = 0;
+    }
     if (!h->log) return;
     if (c->blocks_done == 0 || !h->run_n || lba != h->run_lba + h->run_n) {    /* a new command, or not contiguous */
         hooks_flush(h);
@@ -247,9 +280,9 @@ int main(int argc, char **argv)
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
     double speed = 0;
-    bool sd_exfat = false;
+    fs_opt_t sd_fs = { 32, 0 }, internal_fs = { 32, 0 };
+    const char *internal_dir = 0;
     unsigned sd_access_us = 0;
-    unsigned sd_cluster = 0;
     const char *usb_end = "charger", *trace_devs = 0, *usbip_addr = 0;
     bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
     const char *profile_path = 0;
@@ -303,18 +336,14 @@ int main(int argc, char **argv)
             i++;
         }
         else if (!strcmp(a, "--sd-fs") && v) {
-            if (!strcmp(v, "fat32")) sd_exfat = false;
-            else if (!strncmp(v, "exfat", 5) && (!v[5] || v[5] == ':')) {
-                sd_exfat = true;
-                if (v[5]) {
-                    char *end;
-                    unsigned long k = strtoul(v + 6, &end, 10);
-                    if (*end == 'K' || *end == 'k') { k <<= 10; end++; }
-                    else if (*end == 'M' || *end == 'm') { k <<= 20; end++; }
-                    if (*end || !k) return fail("--sd-fs: a cluster size like exfat:32K, not \"%s\"", v);
-                    sd_cluster = (unsigned)k;
-                }
-            } else return fail("--sd-fs: fat32 or exfat[:CLUSTER], not \"%s\"", v);
+            if (parse_fs(v, &sd_fs) || sd_fs.bits == 16)
+                return fail("--sd-fs: fat32[:CLUSTER] or exfat[:CLUSTER] with a cluster size like 32K, not \"%s\"", v);
+            i++;
+        }
+        else if (!strcmp(a, "--internal-dir") && v) { internal_dir = v; i++; }
+        else if (!strcmp(a, "--internal-fs") && v) {
+            if (parse_fs(v, &internal_fs) || !internal_fs.bits)
+                return fail("--internal-fs: fat32[:CLUSTER] or fat16[:CLUSTER] with a cluster size like 32K, not \"%s\"", v);
             i++;
         }
         else if (!strcmp(a, "--export-sd") && v) { export_path[0] = v; i++; }
@@ -483,6 +512,7 @@ bad:
     script_t *script = 0;
     if (input_path && !(script = script_load(input_path, cerr, sizeof cerr))) { fprintf(stderr, "ap30emu: %s\n", cerr); return 1; }
     if (!image) { usage(stderr); return 1; }
+    if (internal_dir && emmc_path) return fail("--internal-dir builds the internal storage; it can't go into a dump (--emmc)");
 
     emu_t *e = emu_new();
     e->ram_random = ram_random;
@@ -515,7 +545,13 @@ bad:
         if (disk_add_file(disks[1], 0, emmc_path, 0, n, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
     } else {
         disks[1] = disk_new("internal flash", AP30_FLASH_SECTORS);
-        if (ap30_flash_from_image(disks[1], image, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
+        unsigned nfiles = 0;
+        if (ap30_flash_from_image(disks[1], image, internal_dir, internal_fs.bits, internal_fs.cluster, derr, sizeof derr, &nfiles))
+            return fail(internal_dir ? "the internal storage (--internal-dir): %s" : "the internal storage: %s", derr);
+        if (internal_dir) {
+            emu_log(e, LOG_INFO, "internal storage: %u files from %s (FAT%u)", nfiles, internal_dir, internal_fs.bits);
+            hooks[1].boot_lba = AP30_USER_LBA + AP30_USER_PART;
+        }
     }
     if (sd_path) {
         FILE *f = fopen(sd_path, "rb");
@@ -527,30 +563,44 @@ bad:
         disks[0] = disk_new("microSD", n);
         if (disk_add_file(disks[0], 0, sd_path, 0, n, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
     } else if (sd_dir) {
-        uint64_t n = fat32_size_for_dir(sd_dir, sd_exfat ? sd_cluster : 0);
+        uint64_t n = fat32_size_for_dir(sd_dir, sd_fs.cluster, sd_fs.bits);
         unsigned nfiles = 0;
         disks[0] = disk_new("microSD", n);
-        int brc = sd_exfat ? exfat_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, sd_cluster, derr, sizeof derr, &nfiles)
-                           : fat32_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, derr, sizeof derr, &nfiles);
+        int brc = sd_fs.bits ? fat_make_volume_from_dir(disks[0], 0, n, 8192, 32, sd_fs.cluster, sd_dir, "AP30EMU SD", "microSD",
+                                                        derr, sizeof derr, &nfiles)
+                             : exfat_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, sd_fs.cluster, derr, sizeof derr, &nfiles);
         if (brc) {
             fail("the microSD folder (--sd-dir): %s", derr);
             return 1;
         }
         emu_log(e, LOG_INFO, "microSD: %u files from %s, %llu MiB card (%s)", nfiles, sd_dir, (unsigned long long)(n >> 11),
-                sd_exfat ? "exFAT" : "FAT32");
+                sd_fs.bits ? "FAT32" : "exFAT");
     } else {
-        disks[0] = disk_new("microSD", 2097152);                 /* 1 GiB */
-        if (!sd_exfat) fat32_make_volume(disks[0], 0, 2097152, 8192, "MICROSD");
-        else if (exfat_make_volume_from_dir(disks[0], 0, 2097152, 8192, 0, sd_cluster, derr, sizeof derr, 0))
+        uint64_t n = sd_fs.bits ? fat32_size_for_dir(0, sd_fs.cluster, true) : 2097152;   /* 1 GiB, more for large clusters */
+        disks[0] = disk_new("microSD", n);
+        if (sd_fs.bits ? fat_make_volume(disks[0], 0, n, 8192, 32, sd_fs.cluster, "MICROSD", derr, sizeof derr)
+                       : exfat_make_volume_from_dir(disks[0], 0, n, 8192, 0, sd_fs.cluster, derr, sizeof derr, 0))
             return fail("the microSD card (--sd-fs): %s", derr);
     }
     for (int k = 0; k < 2; k++) {
         if (persist) {
             /* one overlay per microSD card (keyed by its base), one for the internal flash */
-            if (k) snprintf(cowpath[k], sizeof cowpath[k], "%s/internal.cow", persist);
-            else snprintf(cowpath[k], sizeof cowpath[k], "%s/microsd-%016llx.cow", persist,
+            if (k && !internal_dir) snprintf(cowpath[k], sizeof cowpath[k], "%s/internal.cow", persist);
+            else snprintf(cowpath[k], sizeof cowpath[k], "%s/%s-%016llx.cow", persist, k ? "internal" : "microsd",
                           (unsigned long long)disk_base_id(disks[k]));
             int lr = disk_load_overlay(disks[k], cowpath[k], derr, sizeof derr);
+            if (k && internal_dir && !lr) {      /* the folder's first run: the settings of the player in DIR, not its files */
+                disk_t *plain = disk_new("internal flash", AP30_FLASH_SECTORS);
+                char from[600];
+                snprintf(from, sizeof from, "%s/internal.cow", persist);
+                if (ap30_flash_from_image(plain, image, 0, 32, 0, derr, sizeof derr, 0)) return fail("%s", derr);
+                lr = disk_load_overlay_below(disks[k], from, disk_base_id(plain), AP30_USER_LBA, derr, sizeof derr);
+                disk_free(plain);
+                if (lr > 0) {
+                    emu_log(e, LOG_INFO, "internal storage: the settings from %s (its files are not used)", from);
+                    lr = 0;
+                }
+            }
             if (lr < 0) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
             if (lr > 0) emu_log(e, LOG_INFO, "%s: %llu KiB of earlier writes loaded from %s", disk_name(disks[k]),
                                 (unsigned long long)(disk_overlay_bytes(disks[k]) >> 10), cowpath[k]);

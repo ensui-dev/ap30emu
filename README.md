@@ -114,12 +114,17 @@ folder tree, long names kept; nothing is copied into memory), then Files -> SD C
 with a long press of A), select a file, long-press A. `--export-sd FILE` / `--export-emmc FILE` write the card or
 the internal flash as the firmware left them, as sparse raw images.
 
+To play from the internal storage instead, start the firmware once with `--persist DIR` (its first start formats that
+storage), quit at the menu, then add `--internal-dir ~/Music/some-album` (216 MiB; Files -> the only entry). The
+settings are taken over from the first run; the player saved there is not changed.
+
 ## Save states
 F11 saves the whole machine (both cores, memory, devices, the panel, the DAC, the cards and what the firmware wrote
 to them) to `ap30emu.state` (`--state FILE` for another file); F10 loads it. Headless: `--save-state T:FILE` saves
 at emulated time T, `--load-state FILE` starts from a state, and all times (`--until`, `--dump-*`, the input
 script) then count from it. A loaded run continues exactly as the run that saved it. A state belongs to one
-emulator build, one image, the same cards (`--sd`, `--sd-dir`, `--microsd`, `--emmc`) and the same USB setting; a
+emulator build, one image, the same cards (`--sd`, `--sd-dir`, `--microsd`, `--emmc`,
+`--internal-dir`) and the same USB setting; a
 mismatch is refused before anything changes. With `--usb pc` the computer is part of the state; with `--usbip` it
 plugs the device in again after a load (a client can't be saved). Boot once to a menu or into a track, save, and start there every time.
 

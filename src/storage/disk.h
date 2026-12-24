@@ -37,6 +37,8 @@ int disk_export(disk_t *d, const char *path, char *err, int errlen);
 /* overlay persistence: `base_id` identifies the base the overlay belongs to (a mismatch refuses the load) */
 uint64_t disk_base_id(disk_t *d);
 int disk_load_overlay(disk_t *d, const char *path, char *err, int errlen);   /* 1 = loaded, 0 = no file, -1 error */
+/* only the part below sector `limit` of an overlay saved for the base `base_id` of the same size */
+int disk_load_overlay_below(disk_t *d, const char *path, uint64_t base_id, uint64_t limit, char *err, int errlen);
 int disk_save_overlay(disk_t *d, const char *path, char *err, int errlen);
 
 #endif

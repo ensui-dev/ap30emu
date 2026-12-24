@@ -841,3 +841,14 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   planted in the new code shows in 48 of 600; the boot and 10 s of playback, sound included, identical by default, with
   --jit-hot 1 and --no-jit; make test, make check, make check-official on the four versions. M10b's check takes placing
   times from 3.0 ms on: MUNIX 5be04c5 brought them from 3.7 to 3.3 ms here, with the same emulator.
+* 2026-12-24, files on the internal storage (prompted by a third-party firmware that can now run without a card, from a user
+  volume its installer formats as FAT16 with 32 KiB clusters). The volume builder makes FAT16 as well as FAT32, with a
+  given cluster size; readers go by the cluster count alone, so a count outside the type's range is refused, as are more
+  than 512 entries in a FAT16 root directory. `--internal-dir DIR` builds the user volume from a folder,
+  `--internal-fs` picks the format. V1.8.3 and the other official versions format that volume on the first start (both
+  FATs, 3416 sectors): the settings partition is empty then, as after a factory reset. So with `--persist` a folder's first
+  run takes the part below the user volume from internal.cow, and its own writes go to internal-<base>.cow; without
+  such settings the firmware's formatting is reported.
+  Checked: fsck.fat on four formats, an independent reader in run_tests on four formats (every byte, long and
+  non-ASCII names, a folder of 300 files); check_official plays from FAT32 and from FAT16 with 32 KiB clusters, no
+  card in, on the four versions, and compares internal.cow before and after.

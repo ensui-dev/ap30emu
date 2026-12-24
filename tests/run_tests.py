@@ -1360,6 +1360,81 @@ def host_tree(d):
     return out
 
 
+def fat_tree(path, start):
+    """{path: bytes, or None for a folder} of the FAT16 / FAT32 volume at sector `start` of a raw image: a reader of its
+    own, from the FAT specification"""
+    with open(path, "rb") as fh:
+        fh.seek(start * 512)
+        img = fh.read()
+    spc, rsvd, nfats, nroot, fat16, = img[13], *struct.unpack_from("<HBH", img, 14), struct.unpack_from("<H", img, 22)[0]
+    size = struct.unpack_from("<I", img, 32)[0]
+    fatsz = fat16 or struct.unpack_from("<I", img, 36)[0]
+    root, data = rsvd + nfats * fatsz, rsvd + nfats * fatsz + nroot // 16
+    count = (size - data) // spc
+    assert (count >= 65525) == (not fat16) and count >= 4085, "cluster count and FAT type disagree"
+    fat = struct.unpack_from("<%d%s" % (count + 2, "H" if fat16 else "I"), img, rsvd * 512)
+    end = 0xFFF8 if fat16 else 0x0FFFFFF8
+
+    def chain(c):
+        out = b""
+        while 2 <= c < end:
+            out += img[(data + (c - 2) * spc) * 512:(data + (c - 1) * spc) * 512]
+            c = fat[c]
+        return out
+
+    out = {}
+
+    def walk(buf, prefix):
+        name = b""
+        for i in range(0, len(buf), 32):
+            e = buf[i:i + 32]
+            if not e[0]:
+                break
+            if e[11] == 0x0F:
+                name = e[1:11] + e[14:26] + e[28:32] + name
+                continue
+            long, name = name.decode("utf-16-le").split("\0")[0], b""
+            if e[11] & 8 or e[0] == 0x2E:
+                continue
+            c = struct.unpack_from("<H", e, 20)[0] << 16 | struct.unpack_from("<H", e, 26)[0]
+            if e[11] & 0x10:
+                out[prefix + long] = None
+                walk(chain(c), prefix + long + "/")
+            else:
+                out[prefix + long] = chain(c)[:struct.unpack_from("<I", e, 28)[0]]
+
+    walk(img[root * 512:data * 512] if fat16 else chain(struct.unpack_from("<I", img, 44)[0]), "")
+    return out
+
+
+@unittest.skipUnless(HAVE_EMU, "build/ap30emu missing")
+class InternalDir(unittest.TestCase):
+    def test_internal_dir_holds_the_folder(self):
+        user = 0x84000                           # the user volume's first sector, its partition 0x40 further
+        with tempfile.TemporaryDirectory() as d:
+            src, img, flash = (os.path.join(d, n) for n in ("src", "t.img", "flash.img"))
+            os.makedirs(os.path.join(src, "Music", "Many"))
+            files = {"readme.txt": b"hello FAT\n", "empty.bin": b"", "Music/A\u00e7\u00e3o \u00e9.flac": bytes(range(256)) * 300,
+                     "Music/" + "L" * 200 + ".txt": b"long name\n"}
+            files.update(("Music/Many/track number %03d.txt" % i, b"%d" % i) for i in range(300))   # a folder of many clusters
+            for name, data in files.items():
+                with open(os.path.join(src, name), "wb") as fh:
+                    fh.write(data)
+            with open(img, "wb") as fh:
+                fh.write(mkfw.image_of_code(jit_smoke.CODE))
+            run = lambda *a: subprocess.run([*EMU, img, "--headless", "--until", "0.01s", *a],  # noqa: E731
+                                            capture_output=True, text=True, errors="replace", timeout=120)
+            for fs in ((), ("--internal-fs", "fat32:2K"), ("--internal-fs", "fat16"), ("--internal-fs", "fat16:32K")):
+                p = run("--internal-dir", src, *fs, "--export-emmc", flash)
+                self.assertIn("304 files from", p.stderr)
+                self.assertEqual(fat_tree(flash, user + 0x40), host_tree(src), fs)
+            for bad, why in ((("--internal-fs", "fat32:32K"), "FAT32 needs 65525"), (("--internal-fs", "fat16:64K"), "FAT16 needs 4085"),
+                             (("--internal-fs", "exfat"), "--internal-fs"), (("--emmc", flash), "--emmc")):
+                p = run("--internal-dir", src, *bad)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(why, p.stderr)
+
+
 @unittest.skipUnless(HAVE_EMU, "build/ap30emu missing")
 class SdExfat(unittest.TestCase):
     def test_sd_dir_as_exfat_holds_the_folder(self):

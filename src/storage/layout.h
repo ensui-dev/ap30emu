@@ -1,25 +1,30 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) the ap30emu contributors */
-/* Disk contents the emulator generates: FAT32 volumes, the AP30 internal-flash layout. */
+/* Disk contents the emulator generates: FAT and exFAT volumes, the AP30 internal-flash layout. */
 #ifndef AP30EMU_LAYOUT_H
 #define AP30EMU_LAYOUT_H
 
+#include <stdbool.h>
 #include "disk.h"
 
-/* MBR with one FAT32 partition at `part_off` sectors, formatted, label `label` (<= 11 chars) */
-void fat32_make_volume(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off, const char *label);
+/* Geometry of a FAT16 / FAT32 volume of vsect sectors (2 FATs): sectors per cluster, reserved and FAT16 root directory
+ * sectors, FAT size in sectors, data clusters. cluster_bytes 0 = Microsoft's default for the size. The FAT always holds an
+ * entry for every cluster (plus the two reserved ones). -1 with `err` when the clusters would make it another FAT type. */
+struct fat_geom { unsigned bits, spc, rsvd, rootsec; uint32_t fatsz, clusters; };
+int fat_geometry(uint64_t vsect, unsigned bits, unsigned cluster_bytes, struct fat_geom *g, char *err, int errlen);
 
-/* FAT32 geometry for a volume of vsect sectors (32 reserved sectors, 2 FATs): sectors per cluster, FAT size in
- * sectors, data clusters. The FAT always holds an entry for every cluster (plus the two reserved ones). */
-void fat32_geometry(uint64_t vsect, unsigned *spc, uint32_t *fatsz, uint32_t *clusters);
+/* MBR with one FAT16 / FAT32 partition at `part_off` sectors, formatted, label `label` (<= 11 chars) */
+int fat_make_volume(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off, unsigned bits, unsigned cluster_bytes,
+                    const char *label, char *err, int errlen);
 
-/* card size (sectors) for the files under `dir`: at least 1 GiB, powers of two */
-/* a power-of-two card size (sectors, at least 1 GiB) that holds DIR with clusters of CLUSTER_BYTES (0: the
- * default for its file system) */
-uint64_t fat32_size_for_dir(const char *dir, unsigned cluster_bytes);
-/* MBR + FAT32 holding a copy of the host directory tree (long names; file data read from the host files) */
-int fat32_make_volume_from_dir(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off, const char *dir,
-                               char *err, int errlen, unsigned *files);
+/* a power-of-two card size (sectors, at least 1 GiB) that holds DIR (NULL: nothing) with clusters of CLUSTER_BYTES (0: the
+ * default for its file system); fat32: also enough clusters for FAT32 */
+uint64_t fat32_size_for_dir(const char *dir, unsigned cluster_bytes, bool fat32);
+/* fat_make_volume + a copy of the host directory tree (long names; file data read from the host files); `what` names the
+ * volume in messages */
+int fat_make_volume_from_dir(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off, unsigned bits,
+                             unsigned cluster_bytes, const char *dir, const char *label, const char *what, char *err, int errlen,
+                             unsigned *files);
 
 /* MBR + exFAT (exfat.c) holding a copy of the host directory tree (dir NULL: empty); cluster_bytes 0 = Microsoft's
  * default for the size; files and folders contiguous with NoFatChain */
@@ -35,6 +40,9 @@ int exfat_make_volume_from_dir(disk_t *d, uint64_t start, uint64_t nsect, uint64
 #define AP30_FW1_LBA         0x2000u
 #define AP30_FW2_LBA         0x11000u
 #define AP30_USER_LBA        0x84000u
-int ap30_flash_from_image(disk_t *d, const char *image_path, char *err, int errlen);
+#define AP30_USER_PART       0x40u
+/* user_dir: a host directory for the user volume (NULL: empty), as FAT16 / FAT32 (user_bits, user_cluster: see fat_geometry) */
+int ap30_flash_from_image(disk_t *d, const char *image_path, const char *user_dir, unsigned user_bits, unsigned user_cluster,
+                          char *err, int errlen, unsigned *files);
 
 #endif
