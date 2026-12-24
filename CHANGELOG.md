@@ -7,6 +7,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* microSD read timing: a read command that starts in the 4 KiB page of the last sector read takes 0.2 ms, not the full
+  access time of 0.65-0.8 ms: the card still holds the page. A firmware that reads a file one sector at a time was up to
+  twice as slow as on the player with the same card (one library step 2822 ms, now 1532; player 1517). Larger reads and
+  scattered single sectors take as long as before. `--sd-read-latency US` below 200 applies to both.
 * CS43198: the volume / mute ramp steps with the serial clock. With I2S1 TX stopped a ramp in progress stands still,
   and PDN_DONE, which waits for its end, does not come until TX runs again (it ended by time alone). As on a device:
   Aerogel stopping TX before the power-down never saw PDN_DONE within 100 ms at a rate change, and saw it after 25 and

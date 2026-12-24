@@ -68,6 +68,17 @@ static void push_words(unsigned nwords, uint32_t base)
     }
 }
 
+/* CMD17 of one sector: us from the end of the command to DTO */
+static unsigned read_us(uint32_t lba)
+{
+    static uint32_t b[128];
+    wr(0x44, 0xFFFFFFFF);
+    cmd(17, lba, RESP | DATA);
+    emu_time_t t0 = e->now;
+    if (read_words(b, 128) || b[0] != lba * 0x10000u) { printf("FAIL read of sector %u\n", (unsigned)lba); exit(1); }
+    return (unsigned)((e->now - t0) / PS_PER_US);
+}
+
 static unsigned cuts;
 static bool cut_torn;
 static void on_cut(void *ctx, sdcard_t *c, bool torn) { (void)ctx; (void)c; cuts++; cut_torn = torn; }
@@ -133,6 +144,22 @@ int main(void)
     cmd(17, 100, RESP | DATA);
     CHECK(read_words(buf, 128) == 0, "CMD17 data and DTO");
     CHECK(buf[0] == 100u * 0x10000 && buf[127] == 100u * 0x10000 + 127, "CMD17 content");
+
+    /* the card's read buffer: a read that starts in the 4 KiB page of the last sector read is fast */
+    card.access_ps[0] = card.access_ps[1] = 800 * PS_PER_US;
+    card.buffer_ps = 200 * PS_PER_US;
+    CHECK(read_us(200) > 800, "read buffer: a new page takes the access time");
+    CHECK(read_us(201) < 300 && read_us(207) < 300 && read_us(201) < 300, "read buffer: the same page is fast");
+    CHECK(read_us(208) > 800, "read buffer: the next page takes the access time");
+    CHECK(read_us(200) > 800, "read buffer: only the last page is kept");
+    wr(0x20, 1024);
+    cmd(18, 214, RESP | DATA | AUTOSTOP);
+    CHECK(read_words(buf, 256) == 0, "read buffer: CMD18 over sectors 214-215");
+    run_us(100);
+    wr(0x44, 0xFFFFFFFF);
+    wr(0x20, 512);
+    CHECK(read_us(213) < 300 && read_us(216) > 800, "read buffer: CMD18 leaves its last page, not the one after");
+    card.access_ps[0] = card.access_ps[1] = card.buffer_ps = 0;
     wr(0x44, 0xFFFF);
     wr(0x20, 2048);
     cmd(18, 200, RESP | DATA | AUTOSTOP);

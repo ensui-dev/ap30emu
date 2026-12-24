@@ -334,7 +334,8 @@ static void start_data(mshc_t *m, int dir, emu_time_t now)
     if (dir == DATA_READ) {
         m->tbbcnt = 0;
         sdcard_t *c = card(m);                   /* read access time of the first block (set in main.c) */
-        emu_time_t acc = c ? (emu_time_t)c->access_ps[c->hs] + cycles_ps(m, c->access_clk) : 100 * PS_PER_US;
+        emu_time_t acc = !c ? 100 * PS_PER_US : c->buffer_hit ? (emu_time_t)c->buffer_ps
+                                              : (emu_time_t)c->access_ps[c->hs] + cycles_ps(m, c->access_clk);
         data_schedule(m, now + acc);
     } else {
         m->tbbcnt = m->fcount * 4;               /* the host may fill the FIFO before the command */

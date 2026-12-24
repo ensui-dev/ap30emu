@@ -40,6 +40,12 @@ typedef struct sdcard {
     uint64_t block_gap_ps;                       /* card-side pause before each further block of a multi-block read */
     uint64_t access_ps[2];                       /* read access time of the first block: default / high speed mode */
     uint32_t access_clk;                         /* + this many card clocks (the SD spec's NSAC part) */
+    /* the card's read buffer: it keeps the 4 KiB page of the last sector read, and a read command that starts in
+     * that page takes buffer_ps instead of the access time (0 = no such buffer). A write empties it. */
+    uint64_t buffer_ps;
+#define SDCARD_PAGE 8                            /* sectors */
+    uint64_t buffer_page;                        /* page number + 1, 0 = empty */
+    bool buffer_hit;                             /* the read command in progress started in the buffer */
     /* power cut (--power-cut): after cut_at bytes of write data (0 = none) the card loses power: the sector in
      * progress keeps the bytes it received over its old contents, everything after is lost; then on_cut runs */
     uint64_t bytes_in, cut_at;

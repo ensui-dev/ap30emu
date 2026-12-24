@@ -50,6 +50,8 @@ void sdcard_power_cycle(sdcard_t *c)
     c->acmd41_polls = 0;
     c->status_err = 0;
     c->data_dir = DATA_NONE;
+    c->buffer_page = 0;
+    c->buffer_hit = false;
     c->dead = c->ecc_fail = false;               /* torn sectors stay unreadable until written */
 }
 
@@ -137,6 +139,7 @@ static void start_ext(sdcard_t *c, const uint8_t *data, unsigned len)
     c->blk_len = len;
     c->blk_pos = 0;
     c->ext_len = len;
+    c->buffer_hit = false;
     c->data_dir = DATA_READ;
     c->state = ST_DATA;
 }
@@ -162,6 +165,7 @@ static bool load_block(sdcard_t *c)
     }
     disk_read(c->disk, c->lba, c->blk, 1);
     c->reads++;
+    c->buffer_page = c->lba / SDCARD_PAGE + 1;
     c->blk_len = 512;
     c->blk_pos = 0;
     return true;
@@ -297,6 +301,7 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
         c->multi = idx == 18;
         c->blocks_done = 0;
         c->ext_len = 0;
+        c->buffer_hit = c->buffer_ps && c->buffer_page == c->lba / SDCARD_PAGE + 1;
         load_block(c);                           /* an unreadable first block: R1 bit 19 in this response */
         resp[0] = r1(c);
         c->data_dir = DATA_READ;
@@ -368,6 +373,7 @@ bool sdcard_write_byte(sdcard_t *c, uint8_t b)
         if (c->lba < disk_sectors(c->disk)) {
             disk_write(c->disk, c->lba, c->blk, 1);
             c->writes++;
+            c->buffer_page = 0;
             int bi = bad_index(c, c->lba);
             if (bi >= 0) c->bad[bi] = c->bad[--c->nbad];   /* written again: readable */
             if (c->on_write) c->on_write(c->cb_ctx, c, c->lba);

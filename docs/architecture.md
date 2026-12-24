@@ -516,10 +516,13 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   which the internal flash matches) so existing timings stay comparable; one card measured, other cards differ.
   2026-12-23, what that fit stands for: M6a's CMD17s read sectors 97 apart with a 10 ms sleep every 8 reads; T11 read
   consecutive sectors, 8 or more per command, on the same card and paid the same first-block time per command.
-  Consecutive single-sector CMD17s are not measured. A third-party firmware that verifies its index that way (~2300
-  commands) took 1517 ms per list step on an AP30 with another library of the same size and a card not yet
-  identified; emulated 2822 ms at the default; runs at 100-300 us per command put 1517 ms at about
-  0.27 [to be measured: MUNIX T22].
+  2026-12-24, the card's read buffer (sdcard buffer_ps): a read command that starts in the 4 KiB page of the last
+  sector read takes 200 us instead of the access time. Basis, all on that one 512 GB card: M6a and T11 never start two
+  commands in the same 4 KiB and paid the full time; a third-party firmware that verifies its index with ~2300
+  consecutive CMD17s took 1517 ms per list step, emulated 2822 ms with the full time for each and 1532 with the
+  buffer. 200 us is fitted to that one figure; T11's 8-sector commands rule out a page over 4 KiB, a smaller one with
+  a shorter time would fit as well. A write empties the buffer [?]. T11 and M6a emulate as before
+  [inferred; per-command times to be measured: MUNIX T22].
   2026-12-22: the default since MUNIX T11 (read rate by command size on the same card), with the pause between
   blocks refitted from 4.1 to 0.55 us: T11 measured / emulated KiB/s 4007 / 4001, 11173 / 10668, 17262 / 17459,
   19722 / 19531 at 8 / 32 / 128 / 256 sectors per command, 19940 / 19971 spinning; the internal flash 8000 / 8000,
