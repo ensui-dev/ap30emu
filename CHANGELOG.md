@@ -7,6 +7,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* SD reads: the CMD12 that stops a read has no busy phase (20 us before, a guess). Small files read through MUNIX's
+  driver on the player in 672, 673, 883 or 1091 us, whole steps of its sleep; now 672, 674, 883 and 1092, before 691,
+  693, 900 and 1111. The internal flash's pause between blocks is 3.15 us (3.0). MUNIX T11, the image the player ran:
+  internal 8 sectors per command 8000 KiB/s (player 8000, before 7927), 256 spinning 19697 (19696).
+* `make check` runs MUNIX M10a, M10b, T11 and T12 and compares them with the device's results.
 * CPU timing, two rules of the Cortex-M3 TRM that were missing. Long multiplies cost by their operands: SMULL / UMULL
   3-5, UMLAL 4-6, SMLAL 5-7 cycles, one for each operand that doesn't fit 16 bits (the TRM gives the ranges, the step
   is inferred; before 4 / 5 for all). A load that updates its base register isn't pipelined, nor is the load after it: 2

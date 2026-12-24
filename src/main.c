@@ -563,12 +563,12 @@ bad:
         if (hooks[k].ncuts) cards[k].cut_at = hooks[k].cuts[0];
         cards[k].torn_mode = (uint8_t)torn_mode;
         /* Read timing. The internal flash: 100 us before a command's first block (MUNIX M6a R1: CMD17 185 / 160 us at
-         * 24 / 48 MHz, emulated 183 / 175) and 3 us between blocks (M6b R1's DMA rate, 19.8 MB/s for 16 x 256
-         * sectors; T11 at 256 sectors spinning: 19696 KiB/s measured, 19692 emulated). The microSD (the 512 GB card
-         * M6a, M6b and T11 measured): 805 / 650 us + 198 card clocks before the first block in default / High Speed
+         * 24 / 48 MHz, emulated 183 / 175) and 3.15 us between blocks (T11 at 256 sectors per command, spinning:
+         * 19696 KiB/s measured, 19697 emulated). The microSD (the 512 GB
+         * card M6a, M6b and T11 measured): 805 / 650 us + 198 card clocks before the first block in default / High Speed
          * mode (M6a's CMD17 11190 / 905 / 730 us at 400 kHz / 24 / 48 MHz, emulated 11189 / 899 / 732) and 0.55 us
-         * between blocks, fitted to T11 (DMA, 48 MHz, KiB/s measured / emulated: 8 sectors per command 4007 / 4001,
-         * 32: 11173 / 10668, 128: 17262 / 17459, 256: 19722 / 19531, 256 spinning 19940 / 19971). M6b's single pass
+         * between blocks, fitted to T11 (DMA, 48 MHz, KiB/s measured / emulated: 8 sectors per command 4007 / 4101,
+         * 32: 11173 / 10669, 128: 17262 / 17427, 256: 19722 / 19693, 256 spinning 19940 / 20004). M6b's single pass
          * measured 18929 against 19954 [card variance between runs: inferred]. --sd-read-latency US replaces the
          * microSD's first-block time. [measured fit]
          * A read command that starts in the 4 KiB page of the last sector read takes 165 us instead: M6a (sectors 97
@@ -577,7 +577,7 @@ bad:
          * emulated with the full time for each and 1518 so. [inferred; not measured per command] */
         if (k) {
             cards[k].access_ps[0] = cards[k].access_ps[1] = 100 * PS_PER_US;
-            cards[k].block_gap_ps = 3000 * 1000ull;
+            cards[k].block_gap_ps = 3150 * 1000ull;
         } else if (sd_access_us) {
             cards[k].access_ps[0] = cards[k].access_ps[1] = (uint64_t)sd_access_us * PS_PER_US;
             cards[k].buffer_ps = (uint64_t)(sd_access_us < 165 ? sd_access_us : 165) * PS_PER_US;

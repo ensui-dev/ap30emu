@@ -280,8 +280,8 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
             bool wr = c->state == ST_RCV;
             sdcard_data_end(c);
             if (wr) c->state = ST_PRG;           /* the received blocks are programmed: busy, then tran */
+            *busy = wr;                          /* a stopped read has nothing to program: no busy */
         }
-        *busy = true;
         return RESP_SHORT;
     case 13:
         if ((arg >> 16) != c->rca) break;

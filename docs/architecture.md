@@ -537,7 +537,15 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   18929 against 19954 now (the 4.1 us had been fitted to it; T11 takes the best of three). PIO reads on the card
   measured 8523 (M6b) against 10934: the card is slower when the host stops its clock with a full FIFO, which is not
   modelled [open].
-  With it, HIFIYF05 / 18 (WAV, FLAC, ALAC, APE) and HIFIYF26 (FLAC) started playback 5 s late in check_official:
+  2026-12-24, no busy after the CMD12 that stops a read (20 us before, a guess). MUNIX's driver sleeps in 200 us
+  steps while a transfer runs, so the time of one short read is a whole number of steps plus the fixed cost around
+  them: M10b's and M11b's app loads took 672, 673, 883 and 1091 us on the device; the same images here, over a sweep
+  of the access time, 672, 674, 883 and 1092 without the busy, 691, 693, 900 and 1111 with it [measured]. The internal
+  flash's pause between blocks refitted from 3.0 to 3.15 us. T11, the image the device ran, measured / emulated:
+  internal 8000 / 8000, 16000 / 16189, 18287 / 18553, 19350 / 19367, spinning 19696 / 19697; microSD 4007 / 4101,
+  11173 / 10669, 17262 / 17427, 19722 / 19693, spinning 19940 / 20004. The same loads show that the card's access
+  time varies from read to read (about 370 to over 600 us for a small file); one fixed time is modelled [open: T22].
+  With the access time of 2026-12-22, HIFIYF05 / 18 (WAV, FLAC, ALAC, APE) and HIFIYF26 (FLAC) started playback 5 s late in check_official:
   core B's handshake (0x66) and next read request (0x6b) go out back to back on mailbox channel 2; core A reads the
   card inside its mailbox interrupt with SysTick held off, so a tick due during the 0.7 ms read is taken right after
   the reply, the handshake is overwritten and the player waits out its 5 s timeout (a 100 us read made a pending tick

@@ -199,6 +199,15 @@ int main(void)
         wr(0x18, 1);
     }
 
+    /* a read stopped by CMD12: nothing to program, so no busy */
+    wr(0x44, 0xFFFF);
+    wr(0x20, 1024);
+    cmd(18, 40, RESP | DATA);
+    CHECK(read_words(buf, 256) == 0 && buf[128] == 41u * 0x10000, "CMD18: two blocks");
+    cmd(12, 0, RESP | STOP);
+    CHECK(!(rd(0x48) & (1u << 9)), "CMD12 after a read: no data_busy");
+    wr(0x44, 0xFFFF);
+
     /* write sector 5 with the FIFO filled before the command (as the stock driver does) */
     wr(0x20, 512);
     for (unsigned i = 0; i < 32; i++) wr(0x200, 0xA5000000u + i);

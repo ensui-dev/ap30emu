@@ -780,6 +780,100 @@ def check_t10(munix):
         len(device), sum(all(abs(g - w) <= 0.07 for g, w in zip(got[k], v)) for k, v in device.items()))
 
 
+def check_t11(munix):
+    """T11: read rates of both storage devices by command size (KiB/s) against the device's run (MUNIX
+    tests/results/2026-12-21-t11-ap30.toml). The driver sleeps in 200 us steps while a transfer runs, so the small
+    reads land on whole steps that also depend on what else wakes the CPU (the device ran an older image): 12 %; the
+    spinning row is the plain transfer time: 1 %."""
+    device = {"INTERNAL": (8000, 16000, 18287, 19350, 19696), "MICROSD": (4007, 11173, 17262, 19722, 19940)}
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "p.png")
+        rc, log = run(os.path.join(munix, "build/t11/T11.IMG"), "56s", extra=["--microsd", "--dump-frame", "55s:" + p])
+        text = screentext.screen_text(p, munix) if os.path.exists(p) else ""
+    bad = [] if "TUNING  DONE" in text else ["not done"]
+    for name, want in device.items():
+        part = text[text.find(name):] if name in text else ""
+        rows = [int(m) for m in re.findall(r"^\d+ SECT.* (\d+)$", part, re.M)[:5]]
+        if len(rows) != 5 or any(abs(g - w) > w * (0.01 if i == 4 else 0.12) for i, (g, w) in enumerate(zip(rows, want))):
+            bad.append("%s %s (device %s)" % (name, rows, list(want)))
+        else:
+            device[name] = rows
+    if "HARDWARE" in log:
+        bad.append("hardware warning")
+    return not bad, "; ".join(bad) or "8 / 32 / 128 / 256 sectors, 256 spinning: internal %s, microSD %s KiB/s" % tuple(
+        " / ".join(map(str, device[k])) for k in ("INTERNAL", "MICROSD"))
+
+
+def check_t12(munix):
+    """T12: wake-ups at rest in both input modes as on the device (2002 / 202 task switches, 10000 / 0 wheel samples
+    per second, 100 slow ticks), and a turn of 12 detents each way counted in LOW-WAKE without one lost."""
+    with tempfile.TemporaryDirectory() as d:
+        sc, p = os.path.join(d, "in.txt"), [os.path.join(d, "%d.png" % i) for i in range(4)]
+        with open(sc, "w") as f:
+            f.write("5s dump %s\n5.2s tap a\n9s dump %s\n9.2s wheel +12\n11.5s dump %s\n12s wheel -12\n14.5s dump %s\n" % tuple(p))
+        rc, log = run(os.path.join(munix, "build/t12/T12.IMG"), "15s", extra=["--input", sc])
+        text = [screentext.screen_text(x, munix) if os.path.exists(x) else "" for x in p]
+    bad = []
+    for i, want in enumerate((("MODE FIXED", "TASK SWITCHES/S 2002", "WHEEL SAMPLES/S 10000", "EDGE IRQS/S     0"),
+                              ("MODE LOW-WAKE", "TASK SWITCHES/S 202", "WHEEL SAMPLES/S 0", "SLOW TICKS/S    100"),
+                              ("WHEEL DETENTS 12  INVALID 0",), ("WHEEL DETENTS 0  INVALID 0",))):
+        bad += ["page %d lacks '%s'" % (i + 1, w) for w in want if w not in text[i]]
+    return not bad, "; ".join(bad) or ("at rest 2002 / 202 task switches and 10000 / 0 wheel samples per second as on "
+                                       "the device; 12 detents each way, none lost")
+
+
+def check_m10a(munix):
+    """M10a: unprivileged tasks, every mode in turn (MUNIX docs/m10a.md, pass criteria; the device: 13 of 13, no
+    reset, lateness 45-55 us at rest and through the modes)."""
+    with tempfile.TemporaryDirectory() as d:
+        sc, p = os.path.join(d, "in.txt"), os.path.join(d, "p.png")
+        with open(sc, "w") as f:
+            f.write("2s tap play\n19s dump %s\n" % p)
+        rc, log = run(os.path.join(munix, "build/m10a/M10A.IMG"), "20s", extra=["--input", sc])
+        text = screentext.screen_text(p, munix) if os.path.exists(p) else ""
+    late = re.search(r"LATE (\d+)", text)
+    bad = ["the page lacks '%s'" % w for w in ("PREV 00", "BOOT 1", "PASS 13 OF 13") if w not in text]
+    if "system reset" in log:
+        bad.append("the image reset itself")
+    if not late or int(late.group(1)) > 1000:
+        bad.append("heartbeat %s us late" % (late.group(1) if late else "?"))
+    return not bad, "; ".join(bad) or "13 of 13 modes end as expected, no reset; heartbeat %s us late at worst" % late.group(1)
+
+
+def check_m10b(munix):
+    """M10b: apps from the card (MUNIX docs/m10b.md): the list and its refusals, the first five crash tests with the
+    fault addresses and causes the device showed, and the load times (device, at 200 MHz with music: read 672-883 us,
+    placed 3.8-4.0 ms)."""
+    apps = os.path.join(munix, "build/m10b/apps")
+    with tempfile.TemporaryDirectory() as d:
+        card, sc = os.path.join(d, "card"), os.path.join(d, "in.txt")
+        p1, p2 = os.path.join(d, "1.png"), os.path.join(d, "2.png")
+        subprocess.run([sys.executable, "-I", os.path.join(munix, "tools/m10b_card.py"), card, "--apps", apps],
+                       capture_output=True, check=True, timeout=60)
+        with open(sc, "w") as f:
+            f.write("3s tap a\n4s tap a\n5.5s dump %s\n" % p1)
+            for k in range(1, 5):                # start the crash test again, pick test k
+                f.write("%ds tap a\n" % (3 * k + 3))
+                f.write("".join("%d.%ds tap down 40ms\n" % (3 * k + 3, 5 + j) for j in range(k)))
+                f.write("%d.5s tap a\n" % (3 * k + 4))
+            f.write("19s tap function\n20s dump %s\n" % p2)
+        rc, log = run(os.path.join(munix, "build/m10b/M10B.IMG"), "21s", extra=["--sd-dir", card, "--input", sc])
+        t1, t2 = (screentext.screen_text(p, munix) if os.path.exists(p) else "" for p in (p1, p2))
+    bad = ["page 1 lacks '%s'" % w for w in ("PREV 00", "BOOT 1", "NOT AN APP", "WRONG ABI", "FAULT PC 03020280 PRECISERR")
+           if w not in t1]
+    bad += ["the log lacks '%s'" % w for w in ("FAULT PC 03020298 UNDEFINSTR", "FAULT PC 030202A8 DIVBYZERO",
+                                               "FAULT PC 00000000 INVSTATE", "CRASH TEST: STACK", "RDERR 0") if w not in t2]
+    loads = [(int(a), int(b)) for a, b in re.findall(r"READ (\d+) PLACE (\d+)", t1 + "\n" + t2)]
+    if not loads or any(not 200 <= r <= 1100 or not 3400 <= q <= 4200 for r, q in loads):
+        bad.append("load times %s" % loads)
+    if "HARDWARE" in log or "system reset" in log:
+        bad.append("hardware warning or a reset")
+    return not bad, "; ".join(bad) or ("list and refusals; five crash tests end with the device's fault addresses; "
+                                       "loads read in %d-%d us, placed in %.1f-%.1f ms" % (
+                                           min(r for r, q in loads), max(r for r, q in loads),
+                                           min(q for r, q in loads) / 1000, max(q for r, q in loads) / 1000))
+
+
 CHECKS = [
     ("t0", "build/t0/T0.IMG", check_t0),
     ("t0k", "build/t0/T0.IMG", check_t0_keys),
@@ -799,7 +893,11 @@ CHECKS = [
     ("m7d", "build/m7d/M7D.IMG", check_m7d),
     ("m8a", "build/m8a/M8A.IMG", lambda m: m8_check(m, "m8a")),
     ("m8b", "build/m8b/M8B.IMG", lambda m: m8_check(m, "m8b")),
+    ("m10a", "build/m10a/M10A.IMG", check_m10a),
+    ("m10b", "build/m10b/M10B.IMG", check_m10b),
     ("t10", "build/t10/T10.IMG", check_t10),
+    ("t11", "build/t11/T11.IMG", check_t11),
+    ("t12", "build/t12/T12.IMG", check_t12),
     ("m12b", "build/m12b/M12B.IMG", check_m12b),
 ]
 
