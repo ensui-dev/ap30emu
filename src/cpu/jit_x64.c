@@ -439,6 +439,12 @@ static bool multi_decode(unsigned jop, uint32_t h1, uint32_t h2, struct ldst *d)
 }
 
 /* returns true when the instruction ends the block (a loaded PC) */
+static void multi_stamp(bool load)               /* multi_cost's stamps, r12 = the end */
+{
+    b1(0x4C); op1(0x89, 4, OFF(ls_end));         /* mov [ls_end], r12 */
+    mov_mem8(OFF(ls_kind), load ? LS_MULTI : LS_STORE_PEND);
+}
+
 static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, struct inval *iv,
                        struct fix *keep, unsigned *nkeep)
 {
@@ -466,6 +472,13 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
             b1(0x8B); b1(0x44); b1(0x0E); b1(4 * k++);                      /* mov eax, [rsi + rcx + off] */
             st_eax(i);
         }
+        b1(0x31); b1(0xC0);                                                 /* xor eax, eax: multi_cost's hand-over */
+        b1(0x4C); op1(0x3B, 4, OFF(ls_end));                                /* cmp r12, [ls_end] */
+        b1(0x75); b1(9);                                                    /* jne: 1 */
+        op1(0x80, 7, OFF(ls_kind)); b1(LS_STORE_PEND);                      /* (7 bytes) */
+        b1(0x75); b1(5);                                                    /* jne: 0 */
+        b1(0xB8); b4(1);                                                    /* mov eax, 1 */
+        b1(0x49); b1(0x01); b1(0xC4);                                       /* add r12, rax */
         b1(0x49); b1(0x01); b1(0xD4);                                       /* add r12, rdx: the wait once (burst) */
     } else {
         unsigned k = 0;
@@ -481,6 +494,7 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
         b1(0x83); b1(0xE0); b1(0xFE);                                       /* and eax, ~1 */
         st_eax(15);
         add_r12(4 + d->cnt);
+        multi_stamp(true);
         emit_refill_eax();
         add_r13(1);
         sl->back = bp;                           /* the handler path comes back here too: PC is in the core */
@@ -488,6 +502,7 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
         return true;
     }
     add_r12((d->load ? 2 : 1) + d->cnt);         /* exec.c pop16 / ldm16 / ldst_multiple */
+    multi_stamp(d->load);
     add_r13(1);
     if (!d->load) {                              /* ram_written over the stored words */
         b1(0x49); b1(0x8B); b1(0x80); b4((uint32_t)offsetof(ram_t, codepg));   /* mov rax, [r8 + codepg] */
@@ -527,10 +542,9 @@ static unsigned wmin(unsigned cyc, bool wide) { return wide && cyc < 1 + cx.fw ?
 static uint8_t *j8(unsigned cc) { b1(0x70 | cc); uint8_t *f = bp; b1(0); return f; }
 static void p8(uint8_t *f) { *f = (uint8_t)(bp - (f + 1)); }
 
-/* exec.c ld_cost / st_cost inline: wide = a 32-bit instruction, use = the next instruction reads the loaded register
- * (ldst_next_reads, decided when compiling) */
+/* exec.c ld_cost / st_cost inline: wide = a 32-bit instruction */
 static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, struct inval *iv,
-                      struct fix *keep, unsigned *nkeep, bool wide, bool use)
+                      struct fix *keep, unsigned *nkeep, bool wide)
 {
     if (d->mode == 2) { b1(0xB8); b4(d->imm); }
     else {
@@ -546,28 +560,6 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
             if (d->wbmode == 1) { b1(0x41); b1(0x89); b1(0xC3); }   /* mov r11d, eax: pre-indexed */
         }
     }
-    if (d->load) {                               /* edi = the stamps' adjustment: -1 pipelined, +1 after a store there */
-        b1(0x31); b1(0xFF);                      /* xor edi, edi */
-        b1(0x4C); op1(0x3B, 4, OFF(ls_end));     /* cmp r12, [ls_end]: this load follows a load / store directly */
-        uint8_t *nd0 = jcc(J_NE);
-        op1(0x80, 7, OFF(ls_load)); b1(0);
-        uint8_t *after_st = jcc(J_E);
-        uint8_t *nd[2]; unsigned nnd = 0;
-        if (d->mode != 2) { op1(0x80, 7, OFF(ls_rt)); b1(d->n); nd[nnd++] = jcc(J_E); }   /* address uses its register */
-        if (d->mode == 1) { op1(0x80, 7, OFF(ls_rt)); b1(d->m); nd[nnd++] = jcc(J_E); }
-        b1(0xBF); b4(0xFFFFFFFFu);               /* mov edi, -1 */
-        uint8_t *nd2 = jmp_fwd();
-        patch(after_st, bp);
-        b1(0x41); b1(0x89); b1(0xC2);            /* mov r10d, eax */
-        b1(0x41); b1(0xC1); b1(0xEA); b1(2);     /* shr r10d, 2 */
-        b1(0x44); op1(0x3B, 2, OFF(ls_word));    /* cmp r10d, [ls_word] */
-        uint8_t *nd3 = jcc(J_NE);
-        b1(0xBF); b4(1);                         /* mov edi, 1 */
-        patch(nd0, bp); patch(nd2, bp); patch(nd3, bp);
-        for (unsigned i = 0; i < nnd; i++) patch(nd[i], bp);
-    } else {
-        b1(0x41); b1(0x89); b1(0xC2);            /* mov r10d, eax: the stored word, for the stamp */
-    }
     emit_region(d, sl);
     if (d->load) {
         switch (d->size) {
@@ -578,8 +570,23 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         b1(0x04); b1(0x0E);                      /* eax, [rsi + rcx] */
         if (d->wbmode) { b1(0x44); op1(0x89, 3, R(d->n)); }   /* mov [r n], r11d: before r t (t wins) */
         st_eax(d->t);
-        b1(0x01); b1(0xFA);                      /* add edx, edi: the region's wait + the adjustment */
-        b1(0x83); b1(0xC2); b1(2 + use);         /* add edx, 2 (+ 1 load-use) */
+        b1(0xB8); b4(3);                         /* mov eax, 3 */
+        b1(0x4C); op1(0x3B, 4, OFF(ls_end));     /* cmp r12, [ls_end]: directly after a load / store */
+        uint8_t *nd = j8(J_NE);
+        op2(0x0F, 0xB6, 0, OFF(ls_kind));        /* movzx eax, byte [ls_kind] */
+        b1(0x83); b1(0xF8); b1(LS_LOAD);         /* cmp eax, LS_LOAD */
+        uint8_t *after_ld = j8(J_E);
+        b1(0x83); b1(0xC0); b1(2);               /* add eax, 2 */
+        b1(0xEB); uint8_t *st = bp; b1(0);       /* jmp short */
+        p8(after_ld);
+        uint8_t *dep[2]; unsigned ndep = 0;
+        b1(0xB8); b4(3);                         /* mov eax, 3 */
+        if (d->mode != 2) { op1(0x80, 7, OFF(ls_rt)); b1(d->n); dep[ndep++] = j8(J_E); }   /* address uses its register */
+        if (d->mode == 1) { op1(0x80, 7, OFF(ls_rt)); b1(d->m); dep[ndep++] = j8(J_E); }
+        b1(0xB8); b4(1);                         /* mov eax, 1 */
+        p8(nd); p8(st);
+        for (unsigned i = 0; i < ndep; i++) p8(dep[i]);
+        b1(0x01); b1(0xC2);                      /* add edx, eax: + the region's wait */
         if (wide && cx.fw) {                     /* cpu_fetch_min */
             b1(0x83); b1(0xFA); b1(1 + cx.fw);   /* cmp edx, 1 + fw */
             uint8_t *f = j8(J_AE);
@@ -588,7 +595,7 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         }
         b1(0x49); b1(0x01); b1(0xD4);            /* add r12, rdx */
         b1(0x4C); op1(0x89, 4, OFF(ls_end));     /* mov [ls_end], r12 */
-        mov_mem8(OFF(ls_load), 1); mov_mem8(OFF(ls_rt), d->t);
+        mov_mem8(OFF(ls_kind), LS_LOAD); mov_mem8(OFF(ls_rt), d->t);
         add_r13(1);
         iv->field[0] = 0;
     } else {
@@ -597,12 +604,31 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         if (d->size == 1) b1(0x40);              /* REX: dil */
         b1(d->size == 1 ? 0x88 : 0x89); b1(0x3C); b1(0x0E);   /* mov [rsi + rcx], edi / di / dil */
         if (d->wbmode) { b1(0x44); op1(0x89, 3, R(d->n)); }   /* mov [r n], r11d */
-        unsigned k = d->mode == 1 ? 3 : 1;       /* register offset 3, immediate 1 (st_cost) */
-        add_r12(wide && k < 1 + cx.fw ? 1 + cx.fw : k);
+        if (d->mode == 1) {                      /* st_cost: a register offset */
+            b1(0xBA); b4(cx.fw > 2 && wide ? 1 + cx.fw : 3);   /* mov edx, 3 */
+            mov_mem8(OFF(ls_kind), LS_STORE);
+        } else {
+            b1(0xBA); b4(1);                     /* mov edx, 1 */
+            b1(0x4C); op1(0x3B, 4, OFF(ls_end)); /* cmp r12, [ls_end] */
+            uint8_t *nd = j8(J_NE);
+            b1(0x31); b1(0xD2);                  /* xor edx, edx */
+            op1(0x80, 7, OFF(ls_kind)); b1(LS_STORE_PEND);
+            b1(0x0F); b1(0x94); b1(0xC2);        /* sete dl */
+            b1(0xFF); b1(0xC2);                  /* inc edx */
+            mov_mem8(OFF(ls_kind), LS_STORE);
+            b1(0xEB); uint8_t *dn = bp; b1(0);   /* jmp short */
+            p8(nd);
+            mov_mem8(OFF(ls_kind), LS_STORE_PEND);
+            p8(dn);
+            if (wide && cx.fw) {                 /* cpu_fetch_min */
+                b1(0x83); b1(0xFA); b1(1 + cx.fw);   /* cmp edx, 1 + fw */
+                uint8_t *f = j8(J_AE);
+                b1(0xBA); b4(1 + cx.fw);         /* mov edx, 1 + fw */
+                p8(f);
+            }
+        }
+        b1(0x49); b1(0x01); b1(0xD4);            /* add r12, rdx */
         b1(0x4C); op1(0x89, 4, OFF(ls_end));     /* mov [ls_end], r12 */
-        mov_mem8(OFF(ls_load), 0);
-        b1(0x41); b1(0xC1); b1(0xEA); b1(2);     /* shr r10d, 2 */
-        b1(0x44); op1(0x89, 2, OFF(ls_word));    /* mov [ls_word], r10d */
         add_r13(1);
         /* ram_written(): decoded entries on the pages of ro - 2 or ro + size - 1 */
         b1(0x49); b1(0x8B); b1(0x80); b4((uint32_t)offsetof(ram_t, codepg));   /* mov rax, [r8 + codepg] */
@@ -1250,7 +1276,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         if ((jop == JOP_LDST16 || jop == JOP_LDST12 || jop == JOP_LDST32) && ldst_decode(jop, h1, h2, pc, &d)) {
             struct slow *sl = &slow[nslow++];
             *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next };
-            emit_ldst(&d, next, sl, &inv[ninv], keep, &nkeep, e->wide, d.load && ldst_next_reads(c, next, d.t));
+            emit_ldst(&d, next, sl, &inv[ninv], keep, &nkeep, e->wide);
             if (inv[ninv].field[0]) ninv++;
             ninsn++;
             pc = next;

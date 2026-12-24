@@ -34,8 +34,10 @@ enum {
     JOP_DPPLAIN,                                 /* ADDW / SUBW / MOVW / MOVT / SBFX / UBFX / BFI / BFC */  /* multiple loads / stores, same fast path */                      /* single loads / stores: inline RAM fast path, handler otherwise */
 };
 unsigned dc_jop(exec_fn fn);
-uint32_t ldst_regs_read(uint32_t h1, uint32_t h2);    /* registers an instruction reads (load-use timing) */
-bool ldst_next_reads(const core_t *c, uint32_t next, unsigned r);
+/* core_t.ls_kind, the last access: a store that is done, a multiple load, a store whose bus hand-over the next access
+ * still has to wait for, a single load. A single load directly after any but the last takes 2 + the value (ld_cost in
+ * exec.c, and the JITs) */
+enum { LS_STORE = 0, LS_MULTI = 1, LS_STORE_PEND = 2, LS_LOAD = 3 };
 uint32_t dc_expand_imm(uint32_t h1, uint32_t h2);
 unsigned dc_it_step(core_t *c, uint32_t h1, uint32_t h2);   /* an instruction inside an IT block */          /* Thumb-2 modified immediate (no carry) */
 

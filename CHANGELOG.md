@@ -32,16 +32,18 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   New `--power-cut internal:N` / `sd:N[b]`: the power fails after N sectors (or bytes) of write data, the sector in
   progress torn, and the machine powers on again with RAM cleared, to test a file system or settings store across
   power loss.
-* Load / store timing fitted to MUNIX T10's second device run (the interpreter and both JITs alike). A load costs
-  2 cycles, 1 right after another load unless its address uses that load's result; +1 when the next instruction
-  reads the loaded register; +1 right after a store to the same word; plus the SRAM's response cycle. A store costs
-  1 cycle (3 with a register offset), its wait hidden by the write buffer. POP / LDM pay the response cycle once
-  (2 + n + wait), PUSH / STM 1 + n. ISB 3 cycles + the refill; a CPSID + CPSIE pair 3. Per T10 row, cycles at 48 /
-  200 MHz, device / emulated: 8 loads 1.24 / 1.12, 2.26 / 2.12; 8 stores 1.11 / 1.00, 1.26 / 1.00; dependent loads
-  2.99 / 2.87, 3.98 / 3.87; PUSH + POP of 8 registers 19.99 / 19, 20.99 / 20 (was 26 at 200 MHz); load, add, store
-  5.87 / 5.87, 6.86 / 6.87; ISB 2.99 / 3, 3.98 / 4. Whole programs: MUNIX M2's core-to-core round trip 680 ticks
-  (device 726, before 641), M3's core-B start 34.4 us (36.2, before 32.8), M4D's DMA band 249.9 fps (247.5, before
-  262.4). Not modelled yet: code / data contention in one SRAM bank.
+* Load / store timing fitted to MUNIX T10's second device run (the interpreter and both JITs alike). The data bus is
+  handed over when an access does not directly follow another: a load then costs 3 cycles, 1 right after another load
+  unless its address uses that load's result, plus the SRAM's response cycle. A store costs 1 cycle (3 with a register
+  offset), its wait and its hand-over hidden by the write buffer; the access right after it pays for the hand-over.
+  POP / LDM pay the response cycle once, PUSH / STM 1 + n. ISB 3 cycles + the refill; a CPSID + CPSIE pair 3. Per T10
+  row, cycles at 48 / 200 MHz, device / emulated: 8 loads 1.24 / 1.25, 2.26 / 2.24; 8 stores 1.11 / 1.12, 1.25 /
+  1.12; dependent loads 2.99 / 3.00, 3.98 / 4.00; stores with a register offset 2.99 / 3.00, 3.02 / 3.00; store + load
+  pairs 3.25 / 3.25, 4.22 / 4.25; PUSH + POP of 8 registers 19.99 / 20.00, 20.99 / 21.00; load, add, store 5.87 /
+  5.87, 6.86 / 6.87; ISB 2.99 / 3, 3.98 / 4. Whole programs: MUNIX M2's core-to-core round
+  trip 715 ticks (device 726, before 641), M3's echo 41.5 us (42.2) and core-B restart 291 us (295), M4D's DMA band
+  249.8 fps (247.5, before 262.4), T16's cover decoding 4-8 % faster than on the device. Not modelled yet: code / data contention in one
+  SRAM bank, and what the fetch in progress costs a taken branch.
 * Core A's stores to APB peripherals take the bridge one at a time, 2 x (core clock / pclk) cycles each, and a
   later APB access waits for the store before it (MUNIX T10 H8, 8 stores to a UART register back to back: 3.62 /
   15.49 cycles each at 48 / 200 MHz, device 3.62 / 15.50, before 1 / 1). T10's core-B start, from READY to core A

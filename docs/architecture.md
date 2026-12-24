@@ -64,19 +64,22 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
   * across the bridge between the system domain and core B's (core A to HIGHRAM; core B to the system RAMs and
     every peripheral but its SCS): a + b x (the core's clock / the other side's clock) cycles per access, fitted
     per row (soc_cross_costs); those regions stay off the inline load / store paths.
-  * loads and stores (MUNIX T10 R2's page 5, exec.c ld_cost / st_cost, the same inline in both JITs): a single
-    load 2 + wait, 1 + wait right after a load unless its address uses that load's register; +1 right after a store
-    to the same word; +1 when the next instruction reads the loaded register (decided from its encoding). A store
-    with an immediate offset 1 cycle, its wait hidden; with a register offset 3. A multiple load 2 + n + the wait
-    once, a multiple store 1 + n. ISB 3 + the refill, a CPSID + CPSIE pair 3. "Right after" = the instruction
-    starts at the cycle the last single load / store ended (core_t.ls_end).
+  * loads and stores (MUNIX T10 R2's page 5, exec.c ld_cost / st_cost / multi_cost, the same inline in both JITs):
+    the data bus is handed over, 1 cycle, when an access does not directly follow another. A single load 3 + wait;
+    directly after a single load 1 + wait, unless its address uses that load's register (3 + wait again); directly
+    after a store 2 + wait, or 4 + wait when that store's own hand-over is still open. A store with an immediate
+    offset 1 cycle: the write buffer hides its wait, and its hand-over is left open for the access directly after it
+    (another store pays 1 more). A store with a register offset 3. A multiple load 2 + n + the wait once, + 1 for the
+    hand-over; a multiple store 1 + n, its hand-over left open. ISB 3 + the refill, a CPSID + CPSIE pair 3.
+    "Directly" = the instruction starts at the cycle the last access ended (core_t.ls_end, ls_kind).
   * core A's APB stores: the write buffer takes a store at once, but the bridge carries one at a time for
     2 x (core clock / pclk) cycles; a later APB store or load waits for it (core_t.apb_busy; T10 H8, 8 stores to a
     UART register back to back: 3.62 / 15.49 cycles each at 48 / 200 MHz, device 3.62 / 15.50). Core B's APB
     accesses keep their bridge fit.
   Not modelled yet: code / data contention in one SRAM bank (T10 B3 loads +0.6 / +1.2, H7 stores +1.1 / +1.5 at W
-  = 0 / 1; core B's start-up, whose bss lies in its code bank, comes out 25-60 % short), and 1-2 cycles per T10 pass
-  around a run of loads or stores.
+  = 0 / 1; core B's start-up, whose bss lies in its code bank, comes out 25-60 % short), and the fetch a taken branch
+  has to wait for (T10 E1-E4 at W = 1: 4.00 / 4.25 / 4.01 / 5.98, emulated 2.99 / 2.99 / 3.00 / 4.74). See the note of
+  2026-12-24 below.
 * Later, optional `--parallel`: core B on its own host thread with larger quanta (faster, not bit-reproducible).
 * Throttle: real time (GUI default) or as fast as possible (headless default).
 
@@ -675,3 +678,20 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   SVC or fault never paid its entry; SysTick lost the part of a tick in progress on every read of its control
   register (MUNIX T0 measured 47 MHz); exactness kept (the same instruction counts and frames with the JIT on
   x86-64 and ARM64 as without). Tests: run_tests test_systick_reads_lose_no_ticks.
+* 2026-12-24, load / store hand-over (section 3) and what is still missing. The rules before counted a lone load as 2
+  and a lone store as 1 and left 1-2 cycles per T10 pass unexplained, wherever a run of accesses began. One rule, a
+  cycle to hand the data bus over, covers those rows; two special cases went with it (+1 for a load whose result the
+  next instruction reads, +1 for a load after a store to the same word). Largest difference left in rows H1-H4, H9 and
+  H10: 0.03 cycles. MUNIX T16 (JPEG covers decoded at 200 MHz, not used for the fit), ms per cover, device / before /
+  now: 96 / 88 / 92, 215 / 189 / 197, 526 / 472 / 492, 154 / 138 / 144, 123 / 109 / 115, 287 / 253 / 264, 321 / 289 /
+  301.
+  Images the device ran, before / now (device): M2 round trip 680 / 715 ticks (726), notify 363 / 380 (396), timer
+  lateness 432 / 453 (489-500); M3 echo 40.0 / 41.5 us (42.2), restart 284.7 / 290.8 (295.2); T13 FREE 18.1 / 17.9
+  and 12.4 / 11.8 M rounds/s (16.4, 9.3). One moved away: M3's core-B start 34.5 / 32.2 us (36.2). Core B's READY
+  doorbell arrives while core A is still switching to its idle task, so the figure depends on how the two overlap,
+  and core B's part is too short (its bss in its code bank, below).
+  A separate prototype of the fetch unit (three words of prefetch, one fetch per 1 + W cycles, a branch target's fetch
+  waits for the one in progress) gives all four branch rows E1-E4 to 0.02 cycles, and M4D's busy-loop ratio as on the
+  device (300 %, now 318). With data accesses taking the code's bank as well it brings the covers to 92 / 209 / 508 /
+  149 / 114 / 279 / 310, but T10's H7 (stores to the code bank, device 2.25 / 2.75) comes out at 1.50 / 2.99, so that
+  part is not understood. Not in the emulator yet: both JITs would need the prefetch state per instruction.
