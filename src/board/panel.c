@@ -97,17 +97,24 @@ static void defaults(panel_t *p)
     p->cs = 0; p->ce = PANEL_NATIVE_W - 1; p->ps = 0; p->pe = PANEL_NATIVE_H - 1;
 }
 
-panel_t *panel_new(emu_t *e)
+void panel_power_on(panel_t *p, emu_time_t t)
 {
-    panel_t *p = calloc(1, sizeof *p);
-    p->e = e;
     /* GRAM content at power-up is undefined: a pseudo-random pattern */
     uint32_t x = 0x2545F491u;
     for (unsigned y = 0; y < PANEL_NATIVE_H; y++)
         for (unsigned i = 0; i < PANEL_NATIVE_W; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; p->gram[y][i] = (uint16_t)x; }
     memcpy(p->shown, p->gram, sizeof p->shown);
-    p->scan_model = true;
     defaults(p);
+    p->ready_at = 0;
+    scan_restart(p, t);
+}
+
+panel_t *panel_new(emu_t *e)
+{
+    panel_t *p = calloc(1, sizeof *p);
+    p->e = e;
+    p->scan_model = true;
+    panel_power_on(p, 0);
     return p;
 }
 
@@ -120,7 +127,6 @@ emu_time_t panel_next_pass_end(panel_t *p, emu_time_t t)
     emu_time_t end = p->scan_t0 + PANEL_NATIVE_H * SCAN_LINE;   /* last row started; before the blanking ends */
     return end > t ? end : end + SCAN_PERIOD;
 }
-void panel_power_on(panel_t *p) { defaults(p); }
 
 void panel_reset_pin(panel_t *p, bool level, emu_time_t t)
 {

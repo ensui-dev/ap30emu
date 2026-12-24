@@ -231,6 +231,7 @@ void board_gpio_changed(board_t *b, unsigned bank, uint32_t changed, uint32_t le
 void board_key(board_t *b, ap30_key_t k, bool pressed)
 {
     if (k >= KEY_COUNT) return;
+    if (k == KEY_POWER && pressed && board_powered_off(b)) emu_request_power_cycle(b->soc->emu, "Power pressed");
     b->keys[k] = pressed;
     if (k == KEY_POWER)
         gpio_set_input(b->soc, POWERHOLD_BANK, POWER_KEY_PIN, pressed);
@@ -252,6 +253,8 @@ unsigned board_backlight(const board_t *b)
     return high;
 }
 bool board_powered_off(const board_t *b) { return b->powered_off && !b->vbus; }
+void board_supply_lost(board_t *b) { panel_power_on(b->panel, emu_now(b->soc->emu)); }
+void board_stay_off(board_t *b) { b->powered_off = true; }
 bool board_vbus(const board_t *b) { return b->vbus; }
 bool board_headphone(const board_t *b, unsigned jack) { return jack < 2 && b->hp[jack]; }
 bool board_sd(const board_t *b) { return b->sd; }
@@ -369,6 +372,7 @@ unsigned board_battery_mv(const board_t *b) { return b->battery_mv; }
 
 void board_set_vbus(board_t *b, bool on)
 {
+    if (on && board_powered_off(b)) emu_request_power_cycle(b->soc->emu, "USB power connected");
     b->vbus = on;
     uint32_t *st = &b->soc->grf.reg[0xE8 / 4];
     *st = on ? (*st | 3u) : (*st & ~3u);

@@ -19,7 +19,7 @@ Status: **in development**, steps a-h of [docs/architecture.md](docs/architectur
   IMDCT36 / SYNTH / HIFIACC (FLAC, ALAC, APE) accelerators, the SD/MMC hosts with the internal SD-NAND and a microSD card
   built from a host folder, I2C with the RTC and the CS43198 DAC, the ACODEC PLL, I2S1 out (to a WAV file or the
   window's sound) and I2S0 in, inputs, an SDL3 window.
-* MUNIX test images T0, M2, M3, M3B, M4, M4D, M4N, M5, M5B, M6A, M6B, M7A, M7B, M7C, M7D, M8A, M8B, M10A, M10B, M12B, T10, T11 and T12 pass their checks (`make check`), several
+* MUNIX test images T0, M2, M3, M3B, M4, M4D, M4N, M5, M5B, M6A, M6B, M7A, M7B, M7C, M7D, M8A, M8B, M10A, M10B, M11A, M11B, M12B, T10, T11, T12 and MUNIX's player preset pass their checks (`make check`), several
   against values measured on a device (M4's frame times within 0.1 %, the panel's tear drift within 10 %, M7B's
   176.4 kHz running 0.68 % fast as on the device).
 * Official firmware, from your own copy: V1.8.3, V1.7.8, the factory 5.0.0 and the July 0.0.0 build boot to their
@@ -80,9 +80,13 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 3s   wheel +5         # volume wheel steps, + = the firmware's "volume up" (`wheel +5 200ms`: 200 ms per detent)
 4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off; microsd hang|ok: the card stops answering
 5s   battery 3300 60s # battery voltage in mV: now, or a linear change over a time
+7s   reset            # a system reset, as the watchdog's: RAM is kept
+8s   power_cut        # the supply fails and comes back: RAM is lost
 9s   dump out.png     # panel picture
 10s  quit
 ```
+A run ends (exit status 6) when the firmware powers the player off, unless the script presses Power or connects USB power
+later: that starts the player again, as on the device.
 
 Model notes: a wheel step is one detent (each phase changes once, as measured; up B then A, down A then B), 20 ms per detent like a quick flick (12 detents per turn on the device), or slower from a script; no contact bounce; the 3.5 mm plug sets
 GPIO0_13 to 1 and the 4.4 mm plug changes no input (as measured on a device; how the AP30 detects it is open); the peripheral bit-band alias

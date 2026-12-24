@@ -102,7 +102,8 @@ static const char USAGE[] =
         "  -h, --help          this text\n"
         "  --version           print the version\n"
         "Exit status: 0 time limit reached, 1 usage, 2 image rejected, 3 strict warning,\n"
-        "             4 reset (with --stop-on-reset), 5 core A locked up / halted, 6 powered off.\n";
+        "             4 reset (with --stop-on-reset), 5 core A locked up / halted, 6 powered off\n"
+        "             (a script that presses Power or connects USB power later starts the player again).\n";
 
 static void usage(FILE *f) { fputs(USAGE, f); }
 
@@ -721,7 +722,7 @@ bad:
     if (gif_path && !(gif = gif_open(gif_path, SCREEN_W, SCREEN_H))) return fail("%s: cannot write", gif_path);
     uint64_t wall0 = compat_monotonic_ns();
     emu_time_t emu0 = e->now;
-    bool was_lit = false;
+    bool was_lit = false, off = false;
     while (!e->stop && e->now < until) {
         emu_time_t step = e->now + PS_PER_MS;
         if (usbip) {                             /* a real computer on the other end: keep to wall time */
@@ -767,12 +768,21 @@ bad:
             save_at.path = 0;
         }
         core_t *a = &e->core[0];
+        if (board_powered_off(s->board) && !e->reset_pending) {
+            if (!script_powers_on(script)) { e->exit_code = 6; break; }
+            if (!off) {
+                off = true;
+                soc_power_off(s);
+                emu_log(e, LOG_INFO, "board: off until the script presses Power or connects USB power");
+            }
+            continue;
+        }
+        off = false;
         if (a->state == CORE_LOCKUP || a->state == CORE_HELD) {
             emu_log(e, LOG_ERR, "core A %s: stopping", cpu_state_name(a->state));
             e->exit_code = 5;
             break;
         }
-        if (board_powered_off(s->board)) { e->exit_code = 6; break; }
         if (stop_on_reset && e->resets != resets0) { e->exit_code = 4; break; }
     }
     if (e->exit_code == 0 && e->stop && !e->strict && e->now < until && !script_quit_requested(script))

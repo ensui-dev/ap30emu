@@ -146,6 +146,8 @@ soc_t *soc_new(emu_t *e);
 void soc_free(soc_t *s);
 /* power_on: true = cold start (PMU-SRAM and PMU registers cleared); false = system reset */
 void soc_reset(soc_t *s, bool power_on);
+/* the supply is gone: RAM and every device lose their state and both cores stand still until a power-on reset */
+void soc_power_off(soc_t *s);
 uint64_t soc_stclk_hz(soc_t *s, unsigned core);
 /* recompute clocks after a CRU change and push them to the cores and devices */
 void soc_clocks_changed(soc_t *s);

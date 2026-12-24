@@ -48,6 +48,8 @@ script_t *script_load(const char *path, char *err, int errlen);
 /* schedule the script's events on the emulator's clock (relative to now) */
 void script_start(script_t *sc, soc_t *s);
 bool script_quit_requested(const script_t *sc);
+/* does the script still press Power or connect USB power? (what starts a player that is off) */
+bool script_powers_on(const script_t *sc);
 void script_free(script_t *sc);
 
 #endif

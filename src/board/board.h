@@ -49,7 +49,10 @@ void board_render(board_t *b, emu_time_t t, uint32_t *rgb);
 /* panel scan-out model (tearing) on or off */
 void board_set_panel_scan(board_t *b, bool on);
 emu_time_t board_next_pass_end(board_t *b, emu_time_t t);
+/* the firmware released POWERHOLD and there is no USB power; Power or USB power then starts the player again */
 bool board_powered_off(const board_t *b);
+void board_supply_lost(board_t *b);             /* a power cycle: the panel forgets its settings and its picture */
+void board_stay_off(board_t *b);                /* after a reset of the board's state: off all the same */
 /* battery voltage on SAR-ADC channel 0 (2:1 divider, 2.5 V reference: code = mV * 1024 / 5000) */
 void board_set_battery_mv(board_t *b, unsigned mv);
 unsigned board_battery_mv(const board_t *b);

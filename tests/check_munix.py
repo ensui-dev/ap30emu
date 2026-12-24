@@ -874,6 +874,138 @@ def check_m10b(munix):
                                            min(q for r, q in loads) / 1000, max(q for r, q in loads) / 1000))
 
 
+class Keys:
+    """builds an input script: taps one after the other, with a time to wait after each"""
+    def __init__(self, t):
+        self.t, self.lines = t, []
+
+    def tap(self, key, wait=0.12):
+        self.lines.append("%.2fs tap %s 40ms" % (self.t, key))
+        self.t += wait
+
+    def add(self, what, wait=0.0):
+        self.lines.append("%.2fs %s" % (self.t, what))
+        self.t += wait
+
+
+def app_card(munix, name, d):
+    """a card folder with an M11 image's apps and the M8 test tones"""
+    card = os.path.join(d, "card")
+    for cmd in (["tools/m10b_card.py", card, "--apps", os.path.join(munix, "build/%s/apps" % name)],
+                ["tests/images/m8a/mkwav.py", card, "MUSIC"]):
+        subprocess.run([sys.executable, "-I", os.path.join(munix, cmd[0])] + cmd[1:], capture_output=True, check=True, timeout=300)
+    return card
+
+
+def run_app_image(munix, name, keys, pages, d):
+    """run an M11 image with the script; the screen text of each dumped page"""
+    sc = os.path.join(d, "in.txt")
+    with open(sc, "w") as f:
+        f.write("\n".join(keys.lines) + "\n")
+    rc, log = run(os.path.join(munix, "build/%s/%s.IMG" % (name, name.upper())), "%.2fs" % (keys.t + 0.1),
+                  extra=["--sd-dir", app_card(munix, name, d), "--input", sc])
+    return log, {k: screentext.screen_text(p, munix) if os.path.exists(p) else "" for k, p in pages.items()}
+
+
+def check_m11a(munix):
+    """M11a: an app that corrupts memory (MUNIX docs/m11a.md): the seven cases end as on the device: guard zones seen
+    (0, 1), a reboot with the reason and the music back (2-4), the two the design doesn't see (5, 6)."""
+    want = {0: ("CORRUPT TEST: GUARD",), 1: ("CORRUPT TEST: GUARD",), 5: ("EXIT 0",), 6: ("EXIT 0",),
+            2: ("REBOOTED: MEMORY 030", "PREV 42", "BOOT 2", "PLAY 0"), 3: ("REBOOTED: TASK STRUCT 0300", "PREV 41", "BOOT 3", "PLAY 0"),
+            4: ("REBOOTED: MEMORY 03004000 CHANGED", "PREV 42", "BOOT 4", "PLAY 0")}
+    with tempfile.TemporaryDirectory() as d:
+        k, pages = Keys(3.0), {n: os.path.join(d, "%d.png" % n) for n in want}
+        for n in (0, 1, 5, 6, 2, 3, 4):
+            k.tap("a", 1.0)
+            for _ in range(n):
+                k.tap("down")
+            k.tap("a", 1.3 if n < 2 else 4.0)
+            k.add("dump " + pages[n], 0.2)
+        log, text = run_app_image(munix, "m11a", k, pages, d)
+    bad = ["case %d lacks '%s'" % (n, w) for n, ws in want.items() for w in ws + ("UNDERRUNS 0+0 B 0 GAPS 0",) if w not in text[n]]
+    if log.count("system reset") != 3 or "HARDWARE" in log:
+        bad.append("%d resets (3 expected) or a hardware warning" % log.count("system reset"))
+    return not bad, "; ".join(bad) or "seven cases end as on the device: guard, guard, three reboots with the music back, two unseen"
+
+
+def check_m11b(munix):
+    """M11b: WebAssembly apps (MUNIX docs/m11b.md): the ten test cases' exits, as on the device, the kill chord's time
+    and the start of a VM app (device: read 10.4-12.3 ms, placed 1.1 ms)."""
+    ends = ("EXIT 121", "EXIT 121", "EXIT 121", "EXIT 125", "EXIT 124", "EXIT 122", "EXIT 120", "EXIT 0", "KILLED", "EXIT 5")
+    with tempfile.TemporaryDirectory() as d:
+        k, pages = Keys(3.0), {n: os.path.join(d, "%d.png" % n) for n in range(10)}
+        for _ in range(8):
+            k.tap("down")
+        for n in range(10):
+            k.tap("a", 1.2)
+            for _ in range(n):
+                k.tap("down")
+            k.tap("a", 1.5)
+            if n == 7:
+                k.tap("b", 1.0)
+            if n == 8:
+                k.add("press power", 0.05)
+                k.add("press b", 1.4)
+                k.add("release b")
+                k.add("release power", 0.8)
+            k.add("dump " + pages[n], 0.2)
+        log, text = run_app_image(munix, "m11b", k, pages, d)
+    bad = ["case %d lacks '%s'" % (n, w) for n in range(10)
+           for w in ("END VM TEST: " + ends[n], "PREV 00", "BOOT 1", "UNDERRUNS 0+0 B 0 GAPS 0") if w not in text[n]]
+    held = re.search(r"KILL CHORD HELD (\d+) MS", text[8])
+    if not held or abs(int(held.group(1)) - 1001) > 5:
+        bad.append("kill chord %s ms (device 1001)" % (held.group(1) if held else "?"))
+    loads = [(int(a), int(b)) for t in text.values() for a, b in re.findall(r"READ (\d+) PLACE (\d+)", t)]
+    if not loads or any(not 9000 <= r <= 12500 or not 900 <= q <= 1200 for r, q in loads):
+        bad.append("load times %s" % loads)
+    if "HARDWARE" in log or "system reset" in log:
+        bad.append("hardware warning or a reset")
+    return not bad, "; ".join(bad) or "ten cases end as on the device; a VM app starts in %.1f-%.1f ms (device 10.4-12.3)" % (
+        min(r for r, q in loads) / 1000, max(r for r, q in loads) / 1000)
+
+
+def check_player(munix):
+    """The AP30 player preset (MUNIX docs/ap30-player.md): it plays a folder; paused, reset and started again
+    with Play it goes on at the same place (the resume point, kept in PMU-SRAM); after a power cut it stays silent (that
+    RAM is lost). The file's pitch rises every half second, so the recording shows which part of it played."""
+    fs, step = 44100, 22050
+    with tempfile.TemporaryDirectory() as d:
+        card, sc, wav = os.path.join(d, "card"), os.path.join(d, "in.txt"), os.path.join(d, "o.wav")
+        os.makedirs(os.path.join(card, "STEPS"))
+        pcm, ph = array.array("h"), 0.0
+        for i in range(40 * step):
+            ph += 2 * math.pi * (400 + 50 * (i // step)) / fs
+            pcm += array.array("h", [int(16000 * math.sin(ph))] * 2)
+        with open(os.path.join(card, "STEPS", "STEPS.WAV"), "wb") as f:
+            f.write(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + 2 * len(pcm), b"WAVE", b"fmt ", 16, 1, 2, fs, 4 * fs, 4, 16,
+                                b"data", 2 * len(pcm)) + pcm.tobytes())
+        with open(sc, "w") as f:
+            f.write("3s tap down\n3.5s tap a\n5s tap a\n6.5s tap a\n10s tap play\n11s reset\n15s tap play\n"
+                    "18s power_cut\n22s tap play\n")
+        rc, log = run(os.path.join(munix, "build/ap30-player/AP30PLAY.IMG"), "24s",
+                      extra=["--sd-dir", card, "--input", sc, "--wav", wav])
+        with open(wav, "rb") as f:
+            raw = f.read()
+    x = array.array("f", raw[raw.index(b"data") + 8:])[0::2]
+    seen, n = [], fs // 20                       # the file's half second playing in each 50 ms of the recording
+    for i in range(0, len(x) - n, n):
+        w = x[i:i + n]
+        up = [j + w[j] / (w[j] - w[j + 1]) for j in range(n - 1) if w[j] < 0 <= w[j + 1]]
+        if max(w) > 1e-4 and len(up) > 10:
+            seen.append((fs * (len(up) - 1) / (up[-1] - up[0]) - 400) / 50)
+    steps = [round(v) for v in seen if abs(v - round(v)) < 0.1]
+    jumps = [(a, b) for a, b in zip(steps, steps[1:]) if b not in (a, a + 1)]
+    bad = []
+    if jumps:
+        bad.append("the file's half seconds jump: %s" % jumps)
+    if not steps or steps[0] != 0 or not 9 <= steps[-1] <= 12:
+        bad.append("half seconds %s to %s heard (0 to 9-12 expected)" % ((steps[0], steps[-1]) if steps else ("-", "-")))
+    if log.count("system reset (script") != 1 or log.count("power-on reset") != 1 or "HARDWARE" in log:
+        bad.append("another reset, or a hardware warning")
+    return not bad, "; ".join(bad) or ("plays; paused and reset, it goes on at the same place (%d half seconds heard in "
+                                       "order); silent after a power cut" % (steps[-1] + 1))
+
+
 CHECKS = [
     ("t0", "build/t0/T0.IMG", check_t0),
     ("t0k", "build/t0/T0.IMG", check_t0_keys),
@@ -895,10 +1027,13 @@ CHECKS = [
     ("m8b", "build/m8b/M8B.IMG", lambda m: m8_check(m, "m8b")),
     ("m10a", "build/m10a/M10A.IMG", check_m10a),
     ("m10b", "build/m10b/M10B.IMG", check_m10b),
+    ("m11a", "build/m11a/M11A.IMG", check_m11a),
+    ("m11b", "build/m11b/M11B.IMG", check_m11b),
     ("t10", "build/t10/T10.IMG", check_t10),
     ("t11", "build/t11/T11.IMG", check_t11),
     ("t12", "build/t12/T12.IMG", check_t12),
     ("m12b", "build/m12b/M12B.IMG", check_m12b),
+    ("player", "build/ap30-player/AP30PLAY.IMG", check_player),
 ]
 
 

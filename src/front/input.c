@@ -11,8 +11,12 @@
  *   4s   microsd hang   the card stops answering though still inserted; `microsd ok`: answers again (after an init)
  *   5s   battery 3600     battery voltage in mV, from now on
  *   6s   battery 3300 60s linear change from the voltage at 6 s to 3300 mV over 60 s (10 ms steps)
+ *   7s   reset            a system reset as the watchdog's: RAM and the PMU's scratch registers keep their contents
+ *   8s   power_cut        the supply fails and comes back at once: RAM is lost, the firmware boots anew
  *   9s   dump out.png     panel picture (296x240 PNG)
  *   10s  quit
+ * When the firmware powers the player off, a headless run goes on if the script still presses Power or connects USB
+ * power: that starts the player again, as on the device.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -160,7 +164,7 @@ void config_write(const config_t *c, FILE *f)
 }
 
 /* ---- input scripts ------------------------------------------------------------------------- */
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_RESET };
 
 typedef struct sitem {
     emu_time_t t;
@@ -265,6 +269,10 @@ script_t *script_load(const char *path, char *err, int errlen)
             it.kind = S_DUMP;
             snprintf(it.path, sizeof it.path, "%s", a1);
             add(sc, it);
+        } else if (!strcmp(cmd, "reset") || !strcmp(cmd, "power_cut")) {
+            it.kind = S_RESET;
+            it.arg = !strcmp(cmd, "power_cut");
+            add(sc, it);
         } else if (!strcmp(cmd, "quit")) {
             it.kind = S_QUIT;
             add(sc, it);
@@ -320,6 +328,11 @@ static void run_item(script_t *sc, const sitem_t *it)
         break;
     }
     case S_QUIT: sc->quit = true; s->emu->stop = true; break;
+    case S_RESET:
+        if (board_powered_off(b)) emu_log(s->emu, LOG_INFO, "script: %s ignored, the player is off", it->arg ? "power_cut" : "reset");
+        else if (it->arg) emu_request_power_cycle(s->emu, "script: power_cut");
+        else emu_request_reset(s->emu, "script: reset");
+        break;
     case S_BATTERY:
         event_cancel(s->emu, &sc->ramp_ev);      /* a new value replaces a ramp still running */
         if (!it->dur) {
@@ -361,6 +374,16 @@ void script_start(script_t *sc, soc_t *s)
 }
 
 bool script_quit_requested(const script_t *sc) { return sc && sc->quit; }
+
+bool script_powers_on(const script_t *sc)
+{
+    for (unsigned i = sc ? sc->next : 0; sc && i < sc->n; i++) {
+        const sitem_t *it = &sc->items[i];
+        if (it->kind == S_PRESS && it->action == A_POWER) return true;
+        if (it->kind == S_SET && it->action == A_VBUS && it->arg) return true;
+    }
+    return false;
+}
 
 void script_free(script_t *sc)
 {

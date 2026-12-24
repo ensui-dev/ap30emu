@@ -744,3 +744,15 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   it; it needs rows of its own on a device (shifted operands, long multiplies, base updates, addresses just computed).
   HIFIYF23, 20 s: 1,448,495,709 -> 1,448,495,473 instructions, the same frame; 11 s of 24-bit playback alike on x86-64,
   ARM64 (qemu-user) and Windows (Wine). Test: test_cycles_by_operand_size_and_base_update.
+* 2026-12-24, power in input scripts. `reset` requests the watchdog's kind of reset, `power_cut` the power cycle of
+  --power-cut without a torn sector (a sector in progress keeps its old contents). Powered off (POWERHOLD low, no USB
+  power) with a later Power press or USB power in the script: soc_power_off resets every device with RAM lost and holds
+  both cores, so only the clock, the RTC and the script go on; the press then requests a power-on reset, with the key
+  still held when the firmware looks at it. In the window the program still closes at power-off. The panel had kept its
+  settings and picture memory across --power-cut. Tests: class Power in run_tests.py.
+* 2026-12-24, T13's direct mode looked at again (FREE 9.91 M rounds/s, device 9.34 M; service mode 16.41 / 16.39 M; the
+  image the device ran). Its frame draws 29,808 text pixels in one loop of 19 instructions, 35 cycles per pixel here;
+  the device needs about 3 more. The display bus takes 14 cycles per pixel and isn't the limit, and M4D's frames of
+  plain stores, which it does limit, agree within 0.1 % (20,723 / 20,733 us at 48 MHz, 5,699 / 5,701 us at 200 MHz),
+  so they say nothing about the store's own cost. Whether the missing cycles belong to the store to the VOP or to the
+  other instructions can't be told from this: the same loop with a store to RAM has to be timed on a device.

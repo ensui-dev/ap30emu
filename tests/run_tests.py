@@ -671,6 +671,71 @@ def run_script(image_body, script, until="3s", extra=()):
     return p.returncode, p.stderr
 
 
+# prints a RAM word and the Power key's level (PWR), adds 1 to the word, and lets go of POWERHOLD when Play is pressed
+POWER_CYCLES = """
+  ldr r5, =0x400B0000          @ UART1
+  ldr r4, =0x03020000          @ a RAM word the image does not load
+  ldr r0, [r4]
+  adds r1, r0, #1
+  str r1, [r4]
+  adds r0, #'0'
+  str r0, [r5]
+  ldr r6, =0x50030000          @ GPIO2
+  ldr r0, [r6, #0x50]
+  ubfx r0, r0, #5, #1
+  adds r0, #'0'
+  str r0, [r5]
+  movs r0, #10
+  str r0, [r5]
+  ldr r3, =0x400D0000          @ SAR-ADC, channel 1 (the key ladder)
+1:
+  movs r0, #0x19               @ start a conversion
+  str r0, [r3, #0x08]
+2:
+  ldr r0, [r3, #0x04]
+  lsls r0, r0, #31
+  bne 2b
+  mov r2, #2000
+3:
+  subs r2, #1
+  bne 3b
+  ldr r0, [r3]
+  movs r1, #0
+  str r1, [r3, #0x08]
+  cmp r0, #900
+  bhi 1b
+  ldr r0, [r6]
+  bic r0, r0, #0x40
+  str r0, [r6]                 @ POWERHOLD low
+  b .
+"""
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class Power(unittest.TestCase):
+    def lines(self, log):
+        return re.findall(r"uart1> (\d\d)", log)
+
+    def test_script_reset_keeps_ram_and_power_cut_loses_it(self):
+        rc, log = run_script(POWER_CYCLES, "0.1s reset\n0.2s reset\n0.3s power_cut\n0.4s reset\n", "0.5s")
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(self.lines(log), ["00", "10", "20", "00", "10"], log)
+
+    def test_powered_off_ends_the_run(self):
+        rc, log = run_script(POWER_CYCLES, "0.1s tap play\n", "0.5s")
+        self.assertEqual(rc, 6, log)
+        self.assertEqual(self.lines(log), ["00"], log)
+
+    def test_power_and_usb_start_a_player_that_is_off(self):
+        rc, log = run_script(POWER_CYCLES, "0.1s tap play 50ms\n0.2s reset\n0.3s press power\n0.35s release power\n"
+                             "0.4s tap play 50ms\n0.6s vbus on\n", "0.7s")
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(self.lines(log), ["00", "01", "00"], log)      # RAM lost each time; Power still held once
+        self.assertIn("reset ignored, the player is off", log)
+        self.assertIn("power-on reset (Power pressed)", log)
+        self.assertIn("power-on reset (USB power connected)", log)
+
+
 MAILBOX_HELD = """
   ldr r4, =0x40110000          @ mailbox
   ldr r5, =0x400B0000          @ UART1

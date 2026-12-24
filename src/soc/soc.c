@@ -317,7 +317,7 @@ void soc_coreb_reset(soc_t *s, bool hold)
 }
 
 /* ---- reset and boot -------------------------------------------------------------------------------------- */
-void soc_reset(soc_t *s, bool power_on)
+static void reset_devices(soc_t *s, bool power_on)
 {
     emu_t *e = s->emu;
     if (power_on) {
@@ -379,8 +379,24 @@ void soc_reset(soc_t *s, bool power_on)
     for (unsigned i = 0; i < s->nstubs; i++) memset(s->stubs[i].reg, 0, sizeof s->stubs[i].reg);
     e->core[1].state = CORE_HELD;
     board_reset(s->board);
+    if (power_on) board_supply_lost(s->board);
     soc_clocks_changed(s);
+}
+
+void soc_reset(soc_t *s, bool power_on)
+{
+    reset_devices(s, power_on);
     soc_boot(s);
+}
+
+void soc_power_off(soc_t *s)
+{
+    reset_devices(s, true);
+    for (int i = 0; i < 2; i++) {
+        event_cancel(s->emu, &s->emu->core[i].syst_event);
+        s->emu->core[i].state = CORE_HELD;
+    }
+    board_stay_off(s->board);
 }
 
 bool soc_boot(soc_t *s)

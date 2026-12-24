@@ -7,6 +7,14 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Input scripts: `reset` (a system reset as the watchdog's, RAM kept) and `power_cut` (RAM lost, the firmware boots
+  anew). When the firmware powers the player off, a headless run goes on if the script still presses Power or connects
+  USB power, and that starts the player again: a firmware's own shutdown and what it restores can be tested in one run.
+  Exit status 6 as before when nothing in the script would start it.
+* A power cycle also resets the panel (settings and picture memory); before, `--power-cut` left them as they were.
+* `make check` runs MUNIX M11a (an app that corrupts memory, three reboots with the music back), M11b (ten WebAssembly
+  cases) and the player preset (paused, reset and started again it goes on at the same place), compared with the
+  device's results where there are any.
 * SD reads: the CMD12 that stops a read has no busy phase (20 us before, a guess). Small files read through MUNIX's
   driver on the player in 672, 673, 883 or 1091 us, whole steps of its sleep; now 672, 674, 883 and 1092, before 691,
   693, 900 and 1111. The internal flash's pause between blocks is 3.15 us (3.0). MUNIX T11, the image the player ran:
