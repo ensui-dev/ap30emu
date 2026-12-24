@@ -691,14 +691,16 @@ def m8_check(munix, name):
             ("07_192K24.WAV", "1920/24"), ("08_44K16_MONO.WAV", "441/16 M"), ("09_FLOAT.WAV", reasons[0]),
             ("10_BROKEN.WAV", reasons[1]), ("11_22K.WAV", reasons[2])]
     for fname, what in rows:
-        if not re.search(r"%s +%s$" % (re.escape(fname), re.escape(what)), pages[2], re.M):
+        # M8b since MUNIX b92ceeb (256 tracks a folder) keeps the format of the track being played only
+        if not re.search(r"%s +%s$" % (re.escape(fname), re.escape(what)), pages[2], re.M) and not (
+                name == "m8b" and what not in reasons and re.search(r"^\d\d %s$" % re.escape(fname), pages[2], re.M)):
             bad.append("page 3: %s not shown as '%s'" % (fname, what))
     if name == "m8a":
         for f2 in ("02_GAPLESS_B", "03_GAPLESS_C", "01_GAPLESS_A"):
             if "NEXT %s.WAV NO GAP" % f2 not in pages[1]:
                 bad.append("log lacks 'NEXT %s.WAV NO GAP'" % f2)
     return not bad, "; ".join(bad) or ("60 s tone unbroken across 01-03, 48 / 88.2 / 96 / 192 kHz 10 s each at pitch, "
-                                       "08 -> 01 gapless; screen: every format, the 3 refusals with their reasons, "
+                                       "08 -> 01 gapless; screen: the files, the 3 refusals with their reasons, "
                                        "counters clean; no warning or underrun")
 
 
@@ -828,6 +830,96 @@ def check_t12(munix):
         bad += ["page %d lacks '%s'" % (i + 1, w) for w in want if w not in text[i]]
     return not bad, "; ".join(bad) or ("at rest 2002 / 202 task switches and 10000 / 0 wheel samples per second as on "
                                        "the device; 12 detents each way, none lost")
+
+
+def check_t13(munix):
+    """T13: the display service (full frames by DMA from a frame buffer) and direct drawing, one frame per panel period
+    each. The device (MUNIX tests/results/2026-12-21-t13-ap30.toml): 60 fps in both, no flush over 4867 us. FREE, the
+    rounds of an idle-priority loop, depends on the image's version: only the order of the two modes is checked."""
+    with tempfile.TemporaryDirectory() as d:
+        sc, p = os.path.join(d, "in.txt"), [os.path.join(d, n) for n in ("service.png", "direct.png")]
+        with open(sc, "w") as f:
+            f.write("7s dump %s\n8s tap a\n14s dump %s\n14.2s quit\n" % tuple(p))
+        rc, log = run(os.path.join(munix, "build/t13/T13.IMG"), "15s", extra=["--input", sc])
+        text = [screentext.screen_text(x, munix) if os.path.exists(x) else "" for x in p]
+    bad, free = [], []
+    for name, mode, t in zip(("service", "direct"), ("FRAME BUFFER + DMA", "DIRECT"), text):
+        m = re.search(r"FPS (\d+) +FREE (\d+)K", t)
+        rows = re.findall(r"^ROW (\d\d) VALUE (\d{8})$", t, re.M)
+        free.append(int(m[2]) if m else 0)
+        if mode not in t or not m or not 59 <= int(m[1]) <= 61:
+            bad.append("%s: %s" % (name, m[0] if m else "no page"))
+        if [int(r) for r, _ in rows] != list(range(12)) or len({int(b[1]) - int(a[1]) for a, b in zip(rows, rows[1:])}) != 1:
+            bad.append("%s: the rows of numbers are wrong" % name)
+    m = re.search(r"MAX (\d+) US", text[0])
+    if not m or not 4700 <= int(m[1]) <= 4900:
+        bad.append("longest flush %s us (device 4867)" % (m[1] if m else "?"))
+    if not free[0] > free[1]:
+        bad.append("the service leaves no more CPU than direct drawing (%d / %d)" % tuple(free))
+    if "HARDWARE" in log:
+        bad.append("hardware warning")
+    return not bad, "; ".join(bad) or ("60 fps in both modes, longest flush %s us (device 4867), %d %% more CPU left by the "
+                                       "service" % (m[1], round(100 * free[0] / free[1] - 100)))
+
+
+def check_t16(munix):
+    """T16: JPEG covers decoded from a card made by MUNIX's own mkcovers.py (needs Pillow). Sizes, scales and the two
+    refusals as on the device, and the times against its run (MUNIX tests/results/2026-12-22-t16-ap30.toml): ordinary
+    compiled code, which the emulator still runs 3-10 % too fast: 12 %."""
+    device = {1: ("150X150 /1 -> 150X150", 96), 2: ("500X500 /2 -> 176X176", 215), 3: ("1400X1400 /4 -> 176X176", 526),
+              4: ("800X300 /4 -> 176X66", 154), 5: ("300X300 /1 -> 176X176", 123), 6: ("PROGRESSIVE: NOT YET", None),
+              7: ("600X600 /2 -> 176X176", 287), 8: ("1000X1000 /4 -> 176X176", 321), 9: ("UNSUPPORTED", None)}
+    with tempfile.TemporaryDirectory() as d:
+        mk = subprocess.run([sys.executable, os.path.join(munix, "tests/images/t16/mkcovers.py"), d], capture_output=True,
+                            text=True)
+        if "PIL" in mk.stderr:
+            return None, "not run: the test covers need Pillow"
+        if mk.returncode:
+            return False, "mkcovers.py failed: " + mk.stderr[-300:]
+        png = {i: os.path.join(d, "%d.png" % i) for i in device}
+        sc = os.path.join(d, "in.txt")
+        with open(sc, "w") as f:
+            for i in device:
+                f.write("%gs dump %s\n%gs tap right\n" % (2 + 2.5 * i, png[i], 2.5 + 2.5 * i))
+        rc, log = run(os.path.join(munix, "build/t16/T16.IMG"), "25s", extra=["--input", sc, "--sd-dir", d])
+        text = {i: screentext.screen_text(p, munix) if os.path.exists(p) else "" for i, p in png.items()}
+    bad, off = [], []
+    for i, (want, ms) in device.items():
+        m = re.search(r"OK (\d+) MS", text[i])
+        if "%d/9" % i not in text[i] or want not in text[i] or bool(m) != bool(ms):
+            bad.append("cover %d lacks '%s'" % (i, want))
+        elif ms:
+            off.append(100 * int(m[1]) / ms - 100)
+            if abs(off[-1]) > 12:
+                bad.append("cover %d: %s ms (device %d)" % (i, m[1], ms))
+    if "HARDWARE" in log:
+        bad.append("hardware warning")
+    return not bad, "; ".join(bad) or ("seven covers decoded, two refused as on the device; times %+.0f to %+.0f %% of the "
+                                       "device's" % (min(off), max(off)))
+
+
+def check_m13a(munix):
+    """M13a: the player as a read-only USB disk at a PC. The controller's registers as the device showed them (MUNIX
+    docs/m13a.md R1, tests/results/2026-12-22-m13a-ap30.toml), both disks found and read, a second enumeration after the
+    cable was out. The rate is not compared: the device needs 3-4 times as long per packet, for a reason not known."""
+    with tempfile.TemporaryDirectory() as d:
+        sc, p = os.path.join(d, "in.txt"), os.path.join(d, "p.png")
+        with open(sc, "w") as f:
+            f.write("3s vbus off\n4s vbus on\n6s dump %s\n" % p)
+        rc, log = run(os.path.join(munix, "build/m13a/M13A.IMG"), "6.5s",
+                      extra=["--usb", "pc", "--vbus", "--microsd", "--input", sc])
+        text = screentext.screen_text(p, munix) if os.path.exists(p) else ""
+    bad = ["the page lacks '%s'" % w for w in (
+        "CONFIGURED HIGH", "ENUMS 2", "STALLS 0 INFAIL 0", "READ ERR 0 WRITES REFUSED 0", "SNPSID 4F54291A RXF 00000093",
+        "NPTXSTS 00020080", "NPTXF 00800093 TXF1-3 00100113", "HWCFG 00000040 0820CC42", "01340480 09E04061")
+        if w not in text]
+    bad += ["the PC saw '%s' %d times, not 2" % (w, log.count(w)) for w in (
+        "device 1209:0001 at high speed", "LUN 0: 442368 blocks of 512 bytes", "LUN 0: blocks 0-127 (64 KiB) in one READ",
+        "LUN 1: blocks 0-127 (64 KiB) in one READ", "mass storage probe done") if log.count(w) != 2]
+    if "HARDWARE" in log:
+        bad.append("hardware warning")
+    return not bad, "; ".join(bad) or ("the controller's registers as on the device; both disks read by the PC, again after "
+                                       "the cable was out")
 
 
 def check_m10a(munix):
@@ -1040,7 +1132,10 @@ CHECKS = [
     ("t10", "build/t10/T10.IMG", check_t10),
     ("t11", "build/t11/T11.IMG", check_t11),
     ("t12", "build/t12/T12.IMG", check_t12),
+    ("t13", "build/t13/T13.IMG", check_t13),
+    ("t16", "build/t16/T16.IMG", check_t16),
     ("m12b", "build/m12b/M12B.IMG", check_m12b),
+    ("m13a", "build/m13a/M13A.IMG", check_m13a),
     ("player", "build/ap30-player/AP30PLAY.IMG", check_player),
 ]
 
@@ -1059,8 +1154,8 @@ def main():
             print("%-4s TODO  (not supported by the emulator yet)" % name)
             continue
         ok, msg = fn(a.munix)
-        print("%-4s %s  %s" % (name, "PASS" if ok else "FAIL", msg))
-        failed += not ok
+        print("%-4s %s  %s" % (name, "SKIP" if ok is None else "PASS" if ok else "FAIL", msg))
+        failed += ok is False
     return 1 if failed else 0
 
 

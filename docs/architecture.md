@@ -775,3 +775,20 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   contain the USB transfer and the PC's own time, so neither gives a programming time, but their difference is the
   cards' own: the model's 250 us for every write is an unmeasured placeholder and likely several times too short. Left
   as it is until a device run times the busy signal itself.
+* 2026-12-24, USB packet time, open. MUNIX M13a's image of its second device run (3f2a374), one 512-byte packet per
+  transfer: 32 us from one packet's start to the next here, 30 of them the 128 FIFO stores; a 64 KiB READ takes 10.1 ms
+  with the first card read. The device's rates (200 MiB in 51.3 s with 64 KiB card reads; 3.8 and 3.6 MB/s with 16 KiB
+  ones, overlapped or not) leave about 105-130 us a packet after the card reads [inferred, assuming 120-128 KiB commands
+  without read-ahead]. 51.3 s is also close to one packet per 125 us microframe, but then no time would be left for the
+  card reads, and the run without overlap would have been slower than it was: not taken as a rule. Could be the FIFO
+  stores, the PC's next try after a NAK, or the way from the interrupt to the task; needs times taken on the device.
+* 2026-12-24, USB audio mode. The AP30's USB audio is a separate chip (Realtek ALC5686, own firmware, 0bda:4a35
+  "Realtek" "AP30" as enumerated by a PC) behind a switch in the data lines, GPIO0_14: low = to the chip. The stock
+  firmware's GPIO trace here, "USB Audio" chosen: GPIO1_4 1, GPIO0_14 0, GPIO2_1 0, GPIO1_0 0 within 4 us, GPIO0_12 1
+  0.51 s later; B undoes them in the same order. board_usb_lines_away; the host model ends its session, the RKNanoD's
+  controller sees the bus idle (suspend after 3 ms), the PC logs the chip after its debounce, reset and recovery times
+  (the chip's own start-up time isn't known). Lines back: a normal attach when the pull-up is on. Without the firmware
+  driving the pin the lines stay with the RKNanoD [?]. The chip's sound isn't modelled: output is silent in this mode, as
+  GPIO0_12 takes the CS43198's path away. A USB/IP client sees the device go. Save-state format 5.
+  Checked: the four official versions through "USB Audio", back and into File Transfer; MUNIX b92ceeb's images, and M8a,
+  M8b, T13, T16, M13a and the player of 7b63f4d; the same USB log, instruction count and frame with JIT, --no-jit, ARM64 (qemu-user) and Windows (Wine).

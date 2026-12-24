@@ -31,6 +31,9 @@
  *    (1 = away from the CS43198 path, as stock's USB DAC mode; reads 1 as an input,
  *    pull-up [M7a]); GPIO2_14 has no audible effect. Both jacks carry the output at
  *    once (no switching).
+ *  - USB data lines: GPIO0_14 driven low switches them from the RKNanoD to the board's USB audio chip (Realtek
+ *    ALC5686, enumerates as 0bda:4a35 "AP30" [measured]); the official firmware drives it low for "USB Audio" and high
+ *    again on leaving [seen in its GPIO trace]. As an input the lines stay with the RKNanoD [?].
  *  - microSD card detect: GPIO0_11, active low.
  * (AP30 peripherals.md § 1.1, § 1.3, § Pins; display_input.md § Volume wheel;
  *  audio.md § Headphone detect; storage.md § microSD.)
@@ -49,6 +52,7 @@
 #define BACKLIGHT_PIN  4
 #define POWER_KEY_PIN  5
 #define DAC_POWER_PIN  2                          /* GPIO2_2 */
+#define USB_SWITCH_PIN 14                         /* GPIO0_14 */
 #define LCD_RESET_PIN  15                         /* GPIO2_15 (JTAG0 TCK while force_jtag = 1) */
 #define LCD_QUEUE      1024
 #define BL_MIN_PULSE_PS (5 * PS_PER_US)           /* shorter on-pulses do not light the LEDs (M4 R10) */
@@ -79,6 +83,7 @@ struct board {
     void *sink_ctx;
     void (*vbus_fn)(void *ctx, bool on);           /* the USB host model follows the cable */
     void *vbus_ctx;
+    void (*usb_lines_fn)(void *ctx, uint64_t when);   /* and the switch in the USB data lines */
     uint64_t frames, audible_frames;
 };
 
@@ -213,6 +218,7 @@ void board_gpio_changed(board_t *b, unsigned bank, uint32_t changed, uint32_t le
             emu_log(b->soc->emu, LOG_INFO, "board: POWERHOLD driven low: the player powers off");
         }
     }
+    if (bank == 0 && (changed & (1u << USB_SWITCH_PIN)) && b->usb_lines_fn) b->usb_lines_fn(b->vbus_ctx, t);
     if (bank == 2 && (changed & (1u << DAC_POWER_PIN)))
         cs43198_power(&b->dac, ddr & levels & (1u << DAC_POWER_PIN));
     if (bank == POWERHOLD_BANK && (changed & (1u << BACKLIGHT_PIN)))
@@ -378,7 +384,18 @@ void board_set_vbus(board_t *b, bool on)
     *st = on ? (*st | 3u) : (*st & ~3u);
     if (b->vbus_fn) b->vbus_fn(b->vbus_ctx, on);
 }
-void board_on_vbus(board_t *b, void (*fn)(void *ctx, bool on), void *ctx) { b->vbus_fn = fn; b->vbus_ctx = ctx; }
+void board_on_usb(board_t *b, void (*vbus)(void *ctx, bool on), void (*lines)(void *ctx, uint64_t when), void *ctx)
+{
+    b->vbus_fn = vbus;
+    b->usb_lines_fn = lines;
+    b->vbus_ctx = ctx;
+}
+
+bool board_usb_lines_away(const board_t *b)
+{
+    bool out, level = gpio_output_level(b->soc, 0, USB_SWITCH_PIN, &out);
+    return out && !level;
+}
 void board_set_gpio_trace(board_t *b, FILE *f) { b->gpio_trace = f; }
 
 /* ---- save states ---------------------------------------------------------------------------------------------- */
@@ -387,7 +404,7 @@ void board_state(st_t *st, board_t *b)
     ST_STRUCT(st, "board", b, ST_KEEP(board_t, soc), ST_KEEP(board_t, gpio_trace), ST_KEEP(board_t, panel),
               ST_KEEP(board_t, wheel_ev.fn), ST_KEEP(board_t, wheel_ev.arg), ST_KEEP(board_t, dac),
               ST_KEEP(board_t, rtc), ST_KEEP(board_t, sink), ST_KEEP(board_t, sink_ctx),
-              ST_KEEP(board_t, vbus_fn), ST_KEEP(board_t, vbus_ctx));
+              ST_KEEP(board_t, vbus_fn), ST_KEEP(board_t, usb_lines_fn), ST_KEEP(board_t, vbus_ctx));
     ST_STRUCT(st, "dac", &b->dac, ST_KEEP(cs43198_t, soc), ST_KEEP(cs43198_t, slave), ST_KEEP(cs43198_t, hp_ev.fn),
               ST_KEEP(cs43198_t, hp_ev.arg), ST_KEEP(cs43198_t, pdn_ev.fn), ST_KEEP(cs43198_t, pdn_ev.arg));
     ST_STRUCT(st, "rtc", &b->rtc, ST_KEEP(rtc_t, soc), ST_KEEP(rtc_t, slave));

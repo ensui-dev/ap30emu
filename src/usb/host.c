@@ -5,6 +5,9 @@
  * debounce (7.1.7.3) with the bus idle, so the device suspends after 3 ms (7.1.7.6), 50 ms root-port reset (7.1.7.5, TDRSTR), 10 ms reset recovery (TRSTRCY), 2 ms after
  * SET_ADDRESS (9.2.6.3). A packet takes its high-speed wire time; a NAKed transaction is tried again as soon as
  * the device side changes (an endpoint enabled, FIFO written), or after 1 ms, as a host controller keeps polling.
+ * When the firmware switches the data lines to the board's USB audio chip (board.c), the RKNanoD's side sees an idle bus
+ * and the PC a different device. That chip runs its own firmware, which isn't emulated: only its identity is logged, as
+ * read from an AP30.
  * Mass storage: USB Mass Storage Class Bulk-Only Transport 1.0 with SCSI commands (SPC / SBC).
  */
 #include <stdio.h>
@@ -17,7 +20,7 @@
 #include "../board/board.h"
 #include "../state.h"
 
-enum { H_OFF, H_WAIT_PULLUP, H_BUS_IDLE, H_DEBOUNCE, H_RESET, H_RECOVERY, H_RUN, H_IDLE };
+enum { H_OFF, H_AWAY, H_WAIT_PULLUP, H_BUS_IDLE, H_DEBOUNCE, H_RESET, H_RECOVERY, H_RUN, H_IDLE };
 enum { X_CTRL, X_BULK_IN, X_BULK_OUT };
 enum { R_OK = 0, R_STALL = -1, R_TIMEOUT = -2 };
 
@@ -610,11 +613,31 @@ static void lost(usbhost_t *h)
 }
 
 /* ---- connection ------------------------------------------------------------------------------------------------- */
+static void lines_away(usbhost_t *h, emu_time_t when)
+{
+    LOGI(h, "the data lines go to the USB audio chip (GPIO0_14 low)");
+    event_cancel(h->e, &h->ev);
+    lost(h);
+    h->busy = h->waiting = false;
+    h->state = H_AWAY;
+    h->step = 0;
+    at(h, when + 3 * PS_PER_MS);
+}
+
 static void tick(emu_t *e, void *arg)
 {
     usbhost_t *h = arg;
     (void)e;
     switch (h->state) {
+    case H_AWAY:
+        if (!h->step++) {                        /* no traffic for 3 ms: the RKNanoD's controller sees a suspend */
+            if (usbotg_pullup(h->s)) usbotg_bus_idle(h->s);
+            after(h, (97 + 50 + 10) * PS_PER_MS);    /* the PC's debounce, reset and recovery; the chip's own time [?] */
+        } else {
+            LOGI(h, "device 0bda:4a35 at high speed, \"Realtek\" \"AP30\": the USB audio chip (USB audio and HID; its "
+                 "sound isn't emulated)");
+        }
+        break;
     case H_BUS_IDLE:                             /* no traffic during the debounce: the device suspends after 3 ms */
         usbotg_bus_idle(h->s);
         h->state = H_DEBOUNCE;
@@ -655,6 +678,17 @@ static void tick(emu_t *e, void *arg)
 static void kick(void *arg, uint64_t when)
 {
     usbhost_t *h = arg;
+    bool away = board_usb_lines_away(h->s->board);
+    if (h->state > H_AWAY && away) {
+        lines_away(h, (emu_time_t)when);
+        return;
+    }
+    if (h->state == H_AWAY) {
+        if (away) return;
+        LOGI(h, "the data lines are back at the RKNanoD");
+        event_cancel(h->e, &h->ev);
+        h->state = H_WAIT_PULLUP;
+    }
     if (h->state == H_WAIT_PULLUP && usbotg_pullup(h->s)) {
         LOGD(h, "device pull-up seen");
         h->state = H_BUS_IDLE;
@@ -705,7 +739,7 @@ usbhost_t *usbhost_new(soc_t *s, bool probe)
     if (!probe) event_host(&h->ev);              /* export: driven by a client outside, not in save states */
     g_host = h;
     usbotg_set_host(s, kick, h);
-    board_on_vbus(s->board, on_vbus, h);
+    board_on_usb(s->board, on_vbus, kick, h);
     if (board_vbus(s->board)) on_vbus(h, true);
     return h;
 }
@@ -719,7 +753,7 @@ void usbhost_free(usbhost_t *h)
 {
     if (!h) return;
     usbotg_set_host(h->s, 0, 0);
-    board_on_vbus(h->s->board, 0, 0);
+    board_on_usb(h->s->board, 0, 0, 0);
     if (g_host == h) g_host = 0;
     free(h);
 }

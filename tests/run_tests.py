@@ -1015,6 +1015,40 @@ class Usb(unittest.TestCase):
         self.assertIn("usb host: mass storage probe done", log)
         self.assertNotIn("hardware warning", log.lower())
 
+    def test_data_lines_switched_to_the_audio_chip_and_back(self):
+        """GPIO0_14 low hands the cable to the board's USB audio chip: the PC finds that, not the RKNanoD; high again and
+        the RKNanoD's device comes up. The same from a state saved in between."""
+        body = """
+  .section .text.unlikely,"ax",%progbits      @ the linker puts it first, before main
+  ldr r4, =0x40160000          @ GPIO0
+  mov r1, #0x4000
+  str r1, [r4, #4]             @ pin 14 an output, low
+  ldr r0, =3200000
+1: subs r0, #1
+  bne 1b                       @ 200 ms (3 cycles a pass at 48 MHz)
+  str r1, [r4]
+  bl main
+  .ltorg
+  .text
+""" + c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img, st = os.path.join(d, "t.img"), os.path.join(d, "s.state")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            go = lambda *args: subprocess.run([*EMU, img, "--headless", "--vbus", "--usb", "pc"] + list(args),
+                                              capture_output=True, text=True, timeout=120).stderr
+            a = go("--until", "0.6s", "--save-state", "0.1s:" + st)
+            b = go("--until", "0.5s", "--load-state", st)
+        order = ["the data lines go to the USB audio chip", 'device 0bda:4a35 at high speed, "Realtek" "AP30"',
+                 "the data lines are back at the RKNanoD", "device 1209:0001 at high speed", "mass storage probe done"]
+        at = [a.find("usb host: " + w) for w in order]
+        self.assertTrue(-1 not in at and at == sorted(at), a)
+        self.assertEqual(a.count("usb host: device "), 2, a)
+        self.assertNotIn("hardware warning", a.lower())
+        hosts = [re.findall(r"^\[ *[0-9.]+\] info  usb host: .*$", x, re.M) for x in (a, b)]
+        self.assertEqual(hosts[0][-len(hosts[1]):], hosts[1])
+        self.assertIn(order[1], hosts[1][0])
+
     def test_state_saved_mid_session_continues_identically(self):
         # the built-in PC is part of the state: saved during enumeration (string descriptors) and during the SCSI
         # probe, a loaded run logs the rest of the session and ends as the straight run does; a run without the PC

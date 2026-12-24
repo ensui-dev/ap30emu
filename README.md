@@ -30,7 +30,8 @@ Status: **in development**, steps a-h of [docs/architecture.md](docs/architectur
   enumerates it and reads both drives (internal volume and microSD) the way a computer does; the stock firmware shows
   its USB Mode menu and connected screen. `--usbip PORT` connects a real computer instead: attach the player with
   USB/IP (`usbip attach -r 127.0.0.1 -b 1-1` on Linux) and its two drives appear as disks.
-* Not yet: USB audio, Bluetooth. Window audio can stutter in heavy
+* USB audio mode: the PC finds the player's USB audio chip, as on the device; the chip itself is not emulated (no sound).
+* Not yet: Bluetooth. Window audio can stutter in heavy
   phases on a slow host; headless output, including `--wav`, is exact regardless of speed.
 
 Not affiliated with Hidizs or Rockchip. No firmware is included: official images are your own copy.

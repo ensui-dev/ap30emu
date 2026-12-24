@@ -59,8 +59,11 @@ unsigned board_battery_mv(const board_t *b);
 /* USB power present (GRF_SOC_USB_STATUS bits 0/1) */
 void board_set_vbus(board_t *b, bool on);
 bool board_vbus(const board_t *b);
-/* called whenever VBUS is set (cable in / out): the USB host model attaches and detaches with it */
-void board_on_vbus(board_t *b, void (*fn)(void *ctx, bool on), void *ctx);
+/* the USB host model follows the cable: vbus is called whenever VBUS is set (in / out), lines when the firmware works the
+ * switch in the data lines */
+void board_on_usb(board_t *b, void (*vbus)(void *ctx, bool on), void (*lines)(void *ctx, uint64_t when), void *ctx);
+/* the data lines go to the board's USB audio chip, not to the RKNanoD (GPIO0_14 driven low) */
+bool board_usb_lines_away(const board_t *b);
 /* volume wheel: queue n steps (+ = towards the firmware's "volume up" code 0x400) */
 void board_wheel(board_t *b, int steps);
 /* the same, each detent taking per_detent (0: the default 20 ms) from now on */

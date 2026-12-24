@@ -332,6 +332,17 @@ def main():
             ("USB: LUN 1 is the microSD slot (no card: no medium)", "usb host: LUN 1: no medium" in log4),
             ("USB: no hardware warning", not warnings(log4) - allowed),
         ]
+        # USB Audio, the menu's second entry: the firmware hands the cable to the board's USB audio chip and takes it
+        # back on leaving; plugged in again, File Transfer works
+        rc5, log5 = run(image, d, "36s", "15s vbus on\n17.3s tap down\n18.2s tap a\n21.5s tap b\n24s vbus off\n"
+                        "27s vbus on\n29.5s tap a\n35s quit\n", ["--usb", "pc"])
+        at = [log5.find("usb host: " + w) for w in ("the data lines go to the USB audio chip", "device 0bda:4a35",
+                                                    "the data lines are back at the RKNanoD", "device 071b:3203")]
+        checks += [
+            ("USB Audio: the PC finds the USB audio chip 0bda:4a35 instead of the RKNanoD", -1 < at[0] < at[1]),
+            ("USB Audio: left with B, then File Transfer works", at[1] < at[2] < at[3] and -1 not in at),
+            ("USB Audio: no hardware warning", not warnings(log5) - allowed),
+        ]
     for name, good in checks:
         print("%s  %s" % ("PASS" if good else "FAIL", name))
         ok &= good
