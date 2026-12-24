@@ -7,14 +7,20 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* CPU timing: SDIV / UDIV by both operands, 2 cycles for a quotient of 0 to 12 for one of 32 bits, as the Cortex-M3 TRM
+  describes (it went by the divisor alone, about 4 cycles too many in typical code). In the RAM bank the code runs from,
+  a data access waits one more cycle when the bank's last access was a fetch. MUNIX T10 at 48 / 200 MHz: loads from that
+  bank 1.75 / 3.24 cycles (device 1.87 / 3.48, before 1.62 / 2.99), stores to it 2.00 / 2.74 (2.25 / 2.75; before 1.75 /
+  2.49). M3's core-B restart 296 us (295, before 291); core B's set-up at 48 / 100 / 200 MHz 44.7 / 21.5 / 15.5 us (45.3 /
+  21.5 / 17.5; before 40.6 / 19.5 / 14.5).
 * CPU timing: the fetch unit. The prefetch holds three words and fetches one per 1 + response cycle; a taken branch
   waits for the fetch in progress before its own, a not-taken one has fetched its target for nothing, and data
   accesses to the RAM bank the code runs from take turns with the fetch. MUNIX T10's branch rows are now the device's
   (4.00 / 4.24 / 4.00 / 6.00 cycles at 200 MHz, device 4.00 / 4.25 / 4.01 / 5.98; before 2.99 / 2.99 / 3.00 / 4.74).
   T16's covers decode 4-6 % faster than on the device (before 4-8 %), T13 leaves 16.1 / 10.2 M rounds/s free (16.4 /
-  9.3; before 17.9 / 11.8), M4D's busy loop is 300 % at 200 MHz as on the device (318), and
-  core B's set-up, whose variables lie in its code bank, takes 40.6 us at 48 MHz (45.3; before 32.0). The JITs are slower for it:
-  about 15 % on a firmware's start-up, 30 % on code that only computes. Save states of older versions don't load.
+  9.3; before 17.9 / 11.8), M4D's busy loop is 300 % at 200 MHz as on the device (318), and core B's
+  set-up, whose variables lie in its code bank, takes 40.6 us at 48 MHz (45.3; before 32.0). The JITs are slower for
+  it: about 15 % on a firmware's start-up, 30 % on code that only computes. Save states of older versions don't load.
 * `make check` compares MUNIX T10's 34 cost rows with the device's (19 within 0.07 cycles, the others within their
   known differences).
 * microSD read timing: a read command that starts in the 4 KiB page of the last sector read takes 0.2 ms, not the full

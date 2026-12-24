@@ -16,6 +16,7 @@ typedef struct {
     int8_t arr[3];                               /* when each arrives (the last cycle of its data phase, + 1) */
     int8_t end;                                  /* when the bank is free */
     int8_t turn;                                 /* its last access was a write: a read waits one cycle more */
+    int8_t ifetch;                               /* it was a fetch: data waits one cycle more */
     int8_t sb;                                   /* when the write buffer is free */
     int8_t pos;                                  /* the next instruction's halfword in its word */
 } fu_t;
@@ -27,6 +28,16 @@ static void request(fu_t *f, int s, int w)       /* a word's data phase starts a
     f->end = (int8_t)(s + 1 + w);
     f->arr[f->n++] = f->end;
     f->turn = 0;
+    f->ifetch = 1;
+}
+
+/* what can't matter any more is made equal: fewer states */
+static void settle(fu_t *f)
+{
+    for (int i = 0; i < 3; i++) f->arr[i] = (int8_t)(i < f->n ? max(f->arr[i], -1) : 0);
+    if (f->sb <= 1) f->sb = 0;
+    if (f->end <= 0) f->ifetch = 0;              /* data comes in an instruction's cycle 1 at the earliest */
+    if (f->end + f->turn <= 0) f->end = f->turn = 0;
 }
 
 /* the prefetch until cycle t: a word whenever the buffer has room and the bank is free */
@@ -67,23 +78,25 @@ static unsigned finish(fu_t *f, unsigned ev, int n, int w)
         int occ = ev == FE_LOAD ? 1 + w : max(n - 2, 1 + w), t = max(n - occ, 1);
         if (f->sb > t) { n += f->sb - t; t = f->sb; }
         run(f, t, w);
-        int s = max(f->end + f->turn, t);
+        int s = max(f->end + f->turn + f->ifetch, t);
         n += s - t;
         f->end = (int8_t)(s + occ);
-        f->turn = 0;
+        f->turn = f->ifetch = 0;
         break;
     }
     case FE_STORE: case FE_STOREM: {             /* from the write buffer, a cycle a word whatever the wait state */
         int t = 1;
         if (f->sb > t) { n += f->sb - t; t = f->sb; }
         run(f, t, w);
-        f->end = f->sb = (int8_t)(max(f->end, t) + (ev == FE_STORE ? 1 : max(n0 - 1, 1)));
+        f->end = f->sb = (int8_t)(max(f->end + f->ifetch, t) + (ev == FE_STORE ? 1 : max(n0 - 1, 1)));
         f->turn = 1;
+        f->ifetch = 0;
         break;
     }
     case FE_NOTTAKEN:                            /* its target was fetched meanwhile, for nothing */
         f->end = (int8_t)(max(f->end + f->turn, 0) + 1 + w);
         f->turn = 0;
+        f->ifetch = 1;
         break;
     case FE_TAKEN: case FE_TAKEN + 1: {          /* the target's address goes out in the last cycle but one */
         run(f, n - 2, w);
@@ -100,11 +113,10 @@ static unsigned finish(fu_t *f, unsigned ev, int n, int w)
         break;
     }
     run(f, n, w);
-    /* from its end on; what can't matter any more is made equal */
-    for (int i = 0; i < 3; i++) f->arr[i] = (int8_t)(i < f->n ? max(f->arr[i] - n, -1) : 0);
+    for (int i = 0; i < f->n; i++) f->arr[i] = (int8_t)(f->arr[i] - n);   /* from its end on */
     f->end = (int8_t)(f->end - n);
-    f->sb = (int8_t)(f->sb - n <= 1 ? 0 : f->sb - n);
-    if (f->end + f->turn <= 0) f->end = f->turn = 0;
+    f->sb = (int8_t)(f->sb - n);
+    settle(f);
     return (unsigned)(n - n0);
 }
 
@@ -136,10 +148,7 @@ void fetch_init(void)
             for (unsigned hw = 1; hw <= 2; hw++) {
                 fu_t f = all[a];
                 unsigned d = start(&f, hw, w);
-                /* start leaves the same loose ends as finish */
-                if (f.end + f.turn <= 0) f.end = f.turn = 0;
-                if (f.sb <= 1) f.sb = 0;
-                for (int i = 0; i < 3; i++) f.arr[i] = (int8_t)(i < f.n ? max(f.arr[i], -1) : 0);
+                settle(&f);
                 t->start[hw - 1][a] = (struct fs_step){ (uint8_t)find(in, &ni, FS_IN, &f), (uint8_t)d };
             }
             for (; di < ni; di++)

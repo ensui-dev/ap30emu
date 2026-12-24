@@ -1182,6 +1182,13 @@ static __attribute__((noinline)) unsigned multiply(core_t *c, uint32_t h1, uint3
     return undef(c);
 }
 
+/* SDIV / UDIV: 2-12 cycles by both operands, few when they are close in size (Cortex-M3 TRM). In between, in proportion
+ * to the quotient's length [inferred; MUNIX T16's covers divide 0.03-0.22 M times each]. */
+static unsigned div_cycles(uint32_t n, uint32_t d)
+{
+    return n < d ? 2 : 2 + ((unsigned)(__builtin_clz(d) - __builtin_clz(n) + 1) * 10 + 31) / 32;
+}
+
 static __attribute__((noinline)) unsigned long_mul_div(core_t *c, uint32_t h1, uint32_t h2)
 {
     unsigned op1 = BITS(h1, 6, 4), op2 = BITS(h2, 7, 4);
@@ -1199,13 +1206,14 @@ static __attribute__((noinline)) unsigned long_mul_div(core_t *c, uint32_t h1, u
             c->r[hi] = 0;
             return 2;
         }
-        if (op1 == 1) {
-            int32_t x = (int32_t)c->r[n], y = (int32_t)dv;
-            c->r[hi] = (x == INT32_MIN && y == -1) ? (uint32_t)INT32_MIN : (uint32_t)(x / y);
-        } else {
-            c->r[hi] = c->r[n] / dv;
+        uint32_t nv = c->r[n];
+        if (op1 == 1) {                          /* the magnitudes; INT32_MIN / -1 = INT32_MIN */
+            uint32_t an = nv >> 31 ? 0u - nv : nv, ad = dv >> 31 ? 0u - dv : dv, q = an / ad;
+            c->r[hi] = (nv ^ dv) >> 31 ? 0u - q : q;
+            return div_cycles(an, ad);
         }
-        return 2 + (unsigned)(__builtin_clz(dv) >> 2);
+        c->r[hi] = nv / dv;
+        return div_cycles(nv, dv);
     }
     default:
         return undef(c);

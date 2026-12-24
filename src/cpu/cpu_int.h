@@ -132,8 +132,8 @@ void cpu_bx_write_pc(core_t *c, uint32_t v);
 enum { FE_PLAIN, FE_DATA, FE_LOAD, FE_LOADM, FE_STORE, FE_STOREM, FE_NOTTAKEN,
        FE_TAKEN, FE_RESET = FE_TAKEN + 2, FE_COUNT = FE_RESET + 2 };   /* TAKEN, RESET: + the new PC's halfword */
 #define FE_CYC 16                                /* the prefetch is idle well before */
-#define FS_MAX 256                               /* states between instructions (172 / 73 at 1 / 0 wait states) */
-#define FS_IN 128                                /* and within one (102 / 49) */
+#define FS_MAX 256                               /* states between instructions (229 / 110 at 1 / 0 wait states) */
+#define FS_IN 256                                /* and within one (134 / 71) */
 struct fs_step { uint8_t fs, add; };             /* the next state, the cycles it adds */
 extern struct fetch_tab {
     struct fs_step start[2][FS_MAX];             /* [32-bit instruction] waits for its words */

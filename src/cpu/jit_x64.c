@@ -487,7 +487,7 @@ static void emit_fstart(bool wide)
     b1(0xC1); b1(0xE8); b1(8);                   /* shr eax, 8 */
     b1(0x49); b1(0x01); b1(0xC4);                /* add r12, rax */
 }
-_Static_assert(FS_IN == 128 && FE_CYC == 16 && FS_MAX == 256 && FE_LOAD - FE_DATA == 1 && FE_STORE - FE_DATA == 3,
+_Static_assert(FS_IN == 256 && FE_CYC == 16 && FS_MAX == 256 && FE_LOAD - FE_DATA == 1 && FE_STORE - FE_DATA == 3,
                "the shifts below");
 /* and ends after edx cycles: event ev, + edi table entries. Clobbers rax, rdx */
 static void emit_ffinish(unsigned ev)
@@ -495,7 +495,7 @@ static void emit_ffinish(unsigned ev)
     b1(0xB8); b4(FE_CYC - 1);                    /* mov eax, 15 */
     b1(0x39); b1(0xC2);                          /* cmp edx, eax */
     b1(0x0F); b1(0x42); b1(0xC2);                /* cmovb eax, edx */
-    b1(0xC1); b1(0xE0); b1(7);                   /* shl eax, 7 */
+    b1(0xC1); b1(0xE0); b1(8);                   /* shl eax, 8 */
     b1(0x01); b1(0xF0);                          /* add eax, esi */
     b1(0x01); b1(0xF8);                          /* add eax, edi */
     b1(0x49); b1(0x01); b1(0xD4);                /* add r12, rdx */
@@ -574,7 +574,7 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
         st_eax(15);
         b1(0x89); b1(0xC7);                                                 /* mov edi, eax */
         b1(0x83); b1(0xE7); b1(2);                                          /* and edi, 2: the target's halfword */
-        b1(0xC1); b1(0xE7); b1(10);                                         /* shl edi, 10: * FE_CYC * FS_IN / 2 */
+        b1(0xC1); b1(0xE7); b1(11);                                         /* shl edi, 11: * FE_CYC * FS_IN / 2 */
         mov_mem8(OFF(ls_kind), LS_MULTI);
         emit_ffinish(FE_TAKEN);
         add_r13(1);

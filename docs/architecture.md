@@ -59,8 +59,9 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
     cycle); an instruction starts the cycle after its last word arrived. A taken branch (2 cycles) puts its target's
     address out in its first cycle, behind a fetch already accepted, and empties the buffer; a not-taken 16-bit
     conditional branch has fetched its target for nothing. A load from the bank the code runs from takes the bank for
-    1 + W cycles, a store for one (from the write buffer, whatever W) and the fetch after a store waits one more.
-    The model's distinguishable states are few (73 / 172 between instructions at W = 0 / 1), so fetch_init() walks
+    1 + W cycles, a store for one (from the write buffer, whatever W); the fetch after a store waits one more, and so does
+    data after a fetch.
+    The model's distinguishable states are few (110 / 229 between instructions at W = 0 / 1), so fetch_init() walks
     them once and numbers them: the core carries a number (core_t.fs), and every instruction is a look-up when it
     starts (its wait) and one when it ends (by its cycles and what it did). The JITs keep the number in a register
     and look up a straight run, or a taken branch, in one step (fetch_run).
@@ -81,8 +82,8 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
     2 x (core clock / pclk) cycles; a later APB store or load waits for it (core_t.apb_busy; T10 H8, 8 stores to a
     UART register back to back: 3.62 / 15.49 cycles each at 48 / 200 MHz, device 3.62 / 15.50). Core B's APB
     accesses keep their bridge fit.
-  Open: accesses to the code's bank still cost less than on the device (T10 B3 loads 1.62 / 2.99 cycles, device 1.87 /
-  3.48; H7 stores 1.75 / 2.49, device 2.25 / 2.75), and an interrupt's entry and return cost more at 48 MHz (T10 C2).
+  Open: accesses to the code's bank still cost less than on the device (T10 B3 loads 1.75 / 3.24 cycles, device 1.87 /
+  3.48; H7 stores 2.00 / 2.74, device 2.25 / 2.75), and an interrupt's entry and return cost more at 48 MHz (T10 C2).
 * Later, optional `--parallel`: core B on its own host thread with larger quanta (faster, not bit-reproducible).
 * Throttle: real time (GUI default) or as fast as possible (headless default).
 
@@ -704,3 +705,18 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   T10's split (MUNIX 434fb9a, which the device ran), clearing 784 bytes in its code bank, at 48 / 100 / 200 MHz: 32.0 /
   40.6 us (45.3), 15.3 / 19.5 (21.5), 11.0 / 14.5 (17.5). Instruction counts (HIFIYF23, 20 s): 1,627,612,804
   -> 1,491,584,231, the same frame; x86-64, ARM64 (qemu-user) and Windows (Wine) alike in all three modes.
+* 2026-12-24, what is left of T16. Counting every instruction of the seven covers by class and fitting the missing time
+  (0.8-4.3 M cycles each) to the counts named two causes. Divides were charged too much: the interpreter went by the
+  divisor's leading zeros only (8.6 cycles on average), the Cortex-M3 TRM says 2-12 by both operands with an early end
+  when they are close in size. Now in proportion to the quotient's length (4.6 on average; the exact steps are not
+  published, so inferred). And accesses to the code's bank cost about a cycle more than charged: data after a fetch now
+  waits a cycle for the bus, which T10's rows confirm (B3 1.62 / 2.99 -> 1.75 / 3.24, device 1.87 / 3.48; H7 1.75 /
+  2.49 -> 2.00 / 2.74, device 2.25 / 2.75). Tried and refuted by B3: a fetch waiting after data as well (2.62 / 3.99),
+  fetches always going first (2.12 / 3.87). Now, before / after (device): T16 92 / 92 (96), 205 / 205 (215), 505 / 505
+  (526), 148 / 148 (154), 114 / 116 (123), 274 / 274 (287), 309 / 308 (321) ms: the two changes cancel in the totals,
+  but the rest is now even, 4-6 % on every cover, and follows no class of instruction. T13 FREE 16.1 / 16.1 (16.4) and
+  10.2 / 9.9 (9.3) M rounds/s; M3 core-B restart 290.8 / 296.0 us (295.2); M2 round trip 716 / 718 ticks (726); core B's set-up at 48 /
+  100 / 200 MHz, not used for the fit, 40.6 / 44.7 (45.3), 19.5 / 21.5 (21.5), 14.5 / 15.5 us (17.5). HIFIYF23,
+  20 s: 1,491,584,231 -> 1,448,495,709 instructions, the same frame, the three modes alike.
+  T10 C2 (an interrupt's entry + return 21.00 / 25.98 cycles, emulated 25.5 / 28.5) stays open: with SVC at 26 / 29 the
+  two totals don't say where the pended interrupt is taken between the store, the DSB and the ISB.

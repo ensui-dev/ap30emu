@@ -526,14 +526,14 @@ static void emit_fstart(bool wide)
     ubfm(X3, X3, 8, 31);
     rrr_x(OP_ADD, XCYC, XCYC, X3);
 }
-_Static_assert(FS_IN == 128 && FE_CYC == 16 && FS_MAX == 256, "the shifts below");
+_Static_assert(FS_IN == 256 && FE_CYC == 16 && FS_MAX == 256, "the shifts below");
 /* and ends after W6 cycles: event ev, + W13 table entries */
 static void emit_ffinish(unsigned ev)
 {
     movw(X3, FE_CYC - 1);
     rrr(OP_SUBS, ZR, X6, X3, 0);
     ins(0x1A800000u | (X3 << 16) | (CC << 12) | (X6 << 5) | X3);   /* CSEL W3, W6, W3, CC */
-    rrr(OP_ADD, X3, X12, X3, 7);
+    rrr(OP_ADD, X3, X12, X3, 8);
     rrr(OP_ADD, X3, X3, X13, 0);
     rrr_x(OP_ADD, XCYC, XCYC, X6);
     fs_look(cx.ft->finish[ev], X3);
@@ -617,7 +617,7 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
         ins(0x121F7800u | (X10 << 5) | X2);      /* AND W2, W10, #~1 */
         st(X2, 15);
         ubfm(X13, X2, 1, 1);
-        rrr(OP_ADD, X13, ZR, X13, 11);           /* the target's halfword * FE_CYC * FS_IN */
+        rrr(OP_ADD, X13, ZR, X13, 12);           /* the target's halfword * FE_CYC * FS_IN */
         movw(X17, LS_MULTI); stb(X17, OFF(ls_kind));
         emit_ffinish(FE_TAKEN);
         add_ins(1);
