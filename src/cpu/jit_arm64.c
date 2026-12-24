@@ -1448,7 +1448,9 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
     static struct fix taken[JIT_MAX_INSNS], keep[JIT_MAX_INSNS * 18];
     static struct slow slow[JIT_MAX_INSNS];
     static struct inval inv[JIT_MAX_INSNS];
-    struct fix pre[JIT_MAX_INSNS];               /* a run the target falls into */
+    struct { uint8_t *field; uint32_t o, pc; unsigned k, step; } pre[JIT_MAX_INSNS];   /* a run the target falls into */
+    uint16_t steps[JIT_MAX_INSNS];               /* theirs, one after the other */
+    unsigned nsteps = 0;
     const struct fs_step *tkrun[JIT_MAX_INSNS];
     struct pend pend = { .kind = LSK_START };
     unsigned ntaken = 0, nkeep = 0, ninsn = 0, nslow = 0, ninv = 0, npre = 0;
@@ -1472,7 +1474,10 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
             if (pl.k > 1 || pl.fused) {
                 add_imm(true, false, X0, XCYC, before);
                 rrr_x(OP_SUBS, ZR, X0, XTGT);
-                pre[npre++] = (struct fix){ bcond(CS), pc, 0 };
+                pre[npre].field = bcond(CS);
+                pre[npre].o = o; pre[npre].pc = pc; pre[npre].k = pl.k; pre[npre++].step = nsteps;
+                memcpy(steps + nsteps, pl.step, pl.k * sizeof steps[0]);
+                nsteps += pl.k;
             }
             live_flags(base, o, &pl);
             for (unsigned i = 0; o < pl.end; i++) {
@@ -1687,13 +1692,26 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         }
         b_to(sl->back);
     }
-    for (unsigned i = 0; i < npre; i++) {        /* the target falls inside the run: interpret it; or it is reached */
+    /* the target falls inside a run (the end of nearly every time slice while both cores run), or is reached already: the
+     * run once more, the target checked after every instruction */
+    for (unsigned i = 0; i < npre; i++) {
         patch(pre[i].field, bp);
         cmp_cyc_tgt();
-        uint8_t *at = bcond(CS);
-        exit_pc(pre[i].pc, 1);
-        patch(at, bp);
-        exit_pc(pre[i].pc, 0);
+        keep[nkeep++] = (struct fix){ bcond(CS), pre[i].pc, 0 };
+        uint32_t po = pre[i].o, ppc = pre[i].pc;
+        host_at = 0;
+        for (unsigned j = 0; j < pre[i].k; j++) {
+            struct dc_entry *x = base + (po >> 1);
+            if (!emit_reg(x)) call_handler(x->fn, x->h1, x->h2);
+            emit_frun(fetch_run(fw, &steps[pre[i].step + j], 1, 0));
+            add_ins(1);
+            po += x->wide ? 4 : 2;
+            ppc += x->wide ? 4 : 2;
+            if (j + 1 == pre[i].k) break;        /* exit_chain checks the target */
+            cmp_cyc_tgt();
+            keep[nkeep++] = (struct fix){ bcond(CS), ppc, 0 };
+        }
+        exit_chain(ppc);
     }
     for (unsigned i = 0; i < ninv; i++) {         /* stores that hit decoded code: ram_code_invalidate(ram, off, size) */
         patch(inv[i].field[0], bp);

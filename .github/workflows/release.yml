@@ -93,8 +93,13 @@ jobs:
           lipo -archs build/ap30emu
       - name: Test
         run: |
-          CFLAGS="-O3 -g -arch arm64 -mmacosx-version-min=11.0" make BUILD=build-arm64 test-c
-          python3 -I tests/jit_smoke.py build-arm64/ap30emu
+          # the Intel half runs through Rosetta
+          for arch in arm64 x86_64; do
+            CFLAGS="-O3 -g -arch $arch -mmacosx-version-min=11.0" make BUILD=build-$arch test-c
+            python3 -I tests/jit_smoke.py --need-jit build-$arch/ap30emu
+          done
+          CFLAGS="-O3 -g -arch arm64 -mmacosx-version-min=11.0" make BUILD=build-arm64 build-arm64/libcputest.so
+          AP30EMU_CPUTEST="$PWD/build-arm64/libcputest.so" python3 -I tests/jit_loops.py 3000
           build/ap30emu --version
       - name: Package
         run: |
@@ -130,7 +135,7 @@ jobs:
           install: >-
             git make zip curl tar
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-python
       - uses: actions/cache@v4
         id: sdl
         with:
@@ -144,7 +149,9 @@ jobs:
         run: PKG_CONFIG_PATH="$(cygpath -m "$PWD")/sdl3/lib/pkgconfig" make -j"$(nproc)"
       - name: Test
         run: |
-          PKG_CONFIG_PATH="$(cygpath -m "$PWD")/sdl3/lib/pkgconfig" make test-c
+          PKG_CONFIG_PATH="$(cygpath -m "$PWD")/sdl3/lib/pkgconfig" make test-c build/libcputest.so
+          python -I tests/jit_smoke.py --need-jit build/ap30emu.exe
+          python -I tests/jit_loops.py 3000
           build/ap30emu.exe --version
           echo "DLLs needed:"; objdump -p build/ap30emu.exe | grep "DLL Name"
       - name: Package

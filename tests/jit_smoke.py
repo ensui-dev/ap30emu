@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) the ap30emu contributors
-"""JIT smoke test that needs neither binutils nor firmware images (the macOS release build runs it): a small Thumb
+"""JIT smoke test that needs neither binutils nor firmware images (the macOS and Windows release builds run it): a small Thumb
 program (own code: a prime sieve, a checksum loop with IT blocks, LDM / STM, BL / PUSH / POP {pc}) runs with the JIT
 compiling at the first arrival, with the default threshold and without the JIT. Each run must print the checksum the
 program's own arithmetic gives (df890260, recomputed in Python by test_smoke_checksum_is_the_programs) and all three
 must execute the same number of instructions.
 
-Usage: python3 tests/jit_smoke.py [EMULATOR]   (default build/ap30emu, or the command in $AP30EMU)
+Usage: python3 tests/jit_smoke.py [--need-jit] [EMULATOR]   (default build/ap30emu, or the command in $AP30EMU)
+--need-jit: also fail when no block was compiled (for hosts that have a JIT)
 """
 import os
 import re
@@ -120,8 +121,10 @@ def run(emu, img, *extra):
 
 
 def main():
-    if len(sys.argv) > 1:
-        emu = sys.argv[1:]
+    need_jit = "--need-jit" in sys.argv[1:2]
+    args = sys.argv[1 + need_jit:]
+    if args:                                     # Windows starts a relative path only with its own separators
+        emu = [os.path.abspath(args[0]) if os.path.exists(args[0]) else args[0]] + args[1:]
     elif os.environ.get("AP30EMU"):
         emu = shlex.split(os.environ["AP30EMU"])
     else:
@@ -139,7 +142,9 @@ def main():
         print("%s  %-20s checksum %s, %s instructions, %d blocks compiled" % ("PASS" if good else "FAIL", name, out,
                                                                            count, blocks))
     if not runs["JIT, first arrival"][2]:
-        print("note  no blocks were compiled: this host has no JIT (the interpreter ran everything)")
+        print("%s  no blocks were compiled: this host has no JIT (the interpreter ran everything)" % (
+            "FAIL" if need_jit else "note"))
+        ok = ok and not need_jit
     return 0 if ok else 1
 
 

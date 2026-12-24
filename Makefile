@@ -22,6 +22,8 @@ ifneq ($(findstring mingw,$(TARGET)),)
 EXE     := .exe
 CFLAGS  += -D_FILE_OFFSET_BITS=64
 LDFLAGS += -static -B$(BUILD)/win/
+# libcputest.so: Python would not find the compiler's DLLs
+SOFLAGS := -static
 LDLIBS  += -lws2_32
 WINDRES ?= $(if $(filter %gcc,$(CC)),$(patsubst %gcc,%windres,$(CC)),windres)
 # The manifest (src/win: UTF-8 code page, long paths) is linked as default-manifest.o from $(BUILD)/win/: the
@@ -81,7 +83,7 @@ $(BUILD)/pic/%.o: %.c
 
 # shared library for the Python-driven CPU tests
 $(BUILD)/libcputest.so: $(PICOBJS)
-	$(CC) $(CFLAGS) -shared -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) -shared $(SOFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/storage_test$(EXE): tests/storage_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -95,7 +97,8 @@ $(BUILD)/usb_test$(EXE): tests/usb_test.c $(filter-out $(BUILD)/src/main.o,$(OBJ
 $(BUILD)/panel_test$(EXE): tests/panel_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-# the C unit tests alone (no Python or binutils needed; what the macOS and Windows release builds run)
+# the C unit tests alone (no Python or binutils needed; the macOS and Windows release builds run them, and
+# tests/jit_smoke.py and tests/jit_loops.py)
 test-c: $(BUILD)/ap30emu$(EXE) $(BUILD)/storage_test$(EXE) $(BUILD)/audio_test$(EXE) $(BUILD)/panel_test$(EXE) \
         $(BUILD)/usb_test$(EXE)
 	$(BUILD)/storage_test$(EXE)

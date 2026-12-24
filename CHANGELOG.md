@@ -7,6 +7,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Playback runs faster: while both cores work, a compiled block finishes its time slice itself instead of leaving the
+  last few instructions to the interpreter. Decoding 24-bit 96 kHz FLAC takes 13 % fewer host instructions, with the same
+  results.
+* The macOS and Windows release builds run the JIT tests (`tests/jit_smoke.py`, which can now insist on a JIT, and
+  `tests/jit_loops.py`; the Intel half of the Mac build only the first, through Rosetta).
 * USB: start-of-frame interrupts (GINTSTS.Sof), 8000 a second at high speed, 1000 at full speed. After a cable pull the
   player sees suspend 3 ms after the last SOF, as USB 2.0 has it, not at once. `make check` pulls the cable in newer
   MUNIX M13a images.

@@ -1830,7 +1830,7 @@ void exec_run(core_t *c, uint64_t target)
             if (!c->emu->no_jit) {
                 if (jit_run(c, target, c->fetch_dc + (o >> 1)) == 0)
                     continue;
-                /* no block yet, or the cycle target falls inside a straight run: interpret to the next branch */
+                /* no block yet, or the cycle target falls inside an IT block: interpret to the next branch */
                 exec_chain_stop(c, target, c->r[15] - c->fetch_base);
                 continue;
             }

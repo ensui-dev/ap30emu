@@ -827,3 +827,17 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   Checked: tests/usb_test.c at both speeds; make check-official on the four versions; MUNIX M5b, M8b, M13a and the
   player; a state saved with the interrupt running, and one between the pull and the suspend, go on identically; the
   same instruction count and frame on x86-64, ARM64 (qemu-user) and Windows (Wine).
+* 2026-12-24, time slices in the JITs. While both cores run they alternate every 250 ns, and 10 s of 24-bit 96 kHz FLAC
+  (V1.8.3) are 10.3 M slices of 94 instructions on average. More than half ended inside a register-only run, which a
+  block enters only whole: the interpreter ran its last 4 instructions or so, at about 200 host cycles a time. The
+  block now has the run a second time, out of line, with the target checked after every instruction, and goes on into
+  the next block if the target isn't reached there. 36.0 -> 31.4 G host instructions, 19.0 -> 16.7 G CPU cycles (best
+  of three runs); the boot, with one core most of the time, is unchanged.
+  Tried without a gain, not kept: ending a block where a jump target's block begins (fewer copies of the same code). The
+  rest is spread thin: 6 MB of host code for 3,000 blocks (345 M instruction misses in the L2 cache), the switching
+  itself, handlers for registers and IT blocks.
+  The test library links the compiler's runtime statically on Windows, so that Python can load it there.
+  Checked: 30,000 random loops on x86-64, 6,000 each on ARM64 (qemu-user) and Windows (Wine), none differ; an error
+  planted in the new code shows in 48 of 600; the boot and 10 s of playback, sound included, identical by default, with
+  --jit-hot 1 and --no-jit; make test, make check, make check-official on the four versions. M10b's check takes placing
+  times from 3.0 ms on: MUNIX 5be04c5 brought them from 3.7 to 3.3 ms here, with the same emulator.
