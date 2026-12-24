@@ -552,9 +552,12 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   PDN_DONE 48 ms after PDN_HP (device STOP phase 81 ms, emulated 84; it never came before, so the driver's poll
   timed out). 2026-12-23: the ramp steps with LRCK and stands still while I2S1 TX is stopped, and with it PDN_DONE:
   on an AP30 a firmware that stopped TX before PDN_HP never saw it within 100 ms at any rate change, the same firmware
-  with TX left running saw it after 25 and 43 ms. M7b's 81 ms was typical at all six rates, so the ramp's speed
-  does not follow the rate; how much ramp was left in those 25 and 43 ms is not known (emulated: none, PDN_DONE at once,
-  after that firmware's own 1 dB/ms fade). With the ramp over PDN_DONE comes at once, clocks or not [?]. Output path: GPIO1_4 = amp enable (high = on), GPIO0_12 = source (1 = away, input pull-up), with
+  with TX left running saw it after 25 and 43 ms. Not matched: the emulator gives PDN_DONE at the first
+  poll there (that firmware fades at 1 dB/ms itself, in 3 dB steps every 3 ms, then stops TX for 40-100 ms). 25 and
+  43 ms would need a steady ramp of 0.78 dB/ms leaving 48 kHz and 0.68 leaving 44.1 kHz, but M7b's single mute from
+  -40 dB fits 1.08 (81 ms; 89 ms at the change to 48 kHz), so no single speed fits both. Open: a cost per volume
+  write, or time the DAC needs after LRCK restarts. Not the I2C time: M7b's output-on phase (8 accesses and 12 ms) is
+  17 ms emulated, 16 on the device. With the ramp over PDN_DONE comes at once, clocks or not [?]. Output path: GPIO1_4 = amp enable (high = on), GPIO0_12 = source (1 = away, input pull-up), with
   GPIO2_1 mute as before; GPIO2_14 no effect. Both jacks carry the output.
   check_munix m7b (munix 97f01b4): one WAV per rate (48 / 88.2 / 96 / 176.4 / 192 / 44.1 kHz), tone and level
   (-49.1 dBFS) as the image plays them, 176.4 kHz at 177606 Hz, no underrun.
