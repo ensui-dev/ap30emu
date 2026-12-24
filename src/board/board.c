@@ -247,7 +247,7 @@ void board_key(board_t *b, ap30_key_t k, bool pressed)
 
 unsigned board_backlight(const board_t *b)
 {
-    uint32_t mux = (b->soc->grf.reg[0x00 / 4] >> 8) & 3;     /* GPIO2_A4: 0 GPIO, 1 PWM0 ch0 */
+    uint32_t mux = (b->soc->grf.reg[0x40 / 4] >> 8) & 3;     /* GPIO2A_IOMUX, pin A4: 0 GPIO, 1 PWM0 ch0 */
     if (mux != 1)
         return b->backlight_gpio ? 1000 : 0;
     unsigned high;

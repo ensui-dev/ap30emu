@@ -854,3 +854,12 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   Checked: fsck.fat on four formats, an independent reader in run_tests on four formats (every byte, long and
   non-ASCII names, a folder of 300 files); check_official plays from FAT32 and from FAT16 with 32 KiB clusters, no
   card in, on the four versions, and compares internal.cow before and after.
+* 2026-12-24, backlight dimming (reported from a MUNIX player build that dims by PWM). board_backlight() read the function of
+  GPIO2_A4 at GRF + 0x00, which is GPIO0_A4's; it is in GRF_GPIO2A_IOMUX at + 0x40 (0x20 per bank, 4 per port, TRM
+  ch. 4). The official firmware sets the same two bits in both, so its 401 per mille were right and hid the
+  mistake; Aerogel 1.6 read 1000 and now reads 630. The other GRF readers use the right offsets. Checked: panel_test
+  drives the pin through the registers (fails with the old offset); the official V1.8.3, V1.7.8, 5.0.0 and July
+  builds as before, V1.8.3 also with the screen turned off and on by Power.
+  The player check opens the track on MUNIX players that list the volumes first (88ec004) as well as on earlier ones, and
+  reports a player that never starts it. T16's and M11b's times are held to the device's in both directions only with the
+  very image the device ran, as M3's already were; other builds may be faster (MUNIX's JPEG decoder now is).

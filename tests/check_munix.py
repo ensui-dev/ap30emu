@@ -9,6 +9,7 @@ skipped. MUNIX is GPL-2.0: this script only runs its images and reads its record
 """
 import argparse
 import array
+import hashlib
 import math
 import os
 import shlex
@@ -141,13 +142,17 @@ def check_m3(munix):
     device = {1: 0x02, 7: 0x44, 10: 0xFFF, 11: 0x000, 19: 0x01}    # MUNIX tests/results/2026-11-25-m3-ap30.toml
     diffs = ["value %d = %X (device %X)" % (k + 1, v[k], dv) for k, dv in device.items() if v[k] != dv]
     if diffs: problems.append("differs from the device: " + ", ".join(diffs))
-    import hashlib
-    with open(os.path.join(munix, "build/m3/M3.IMG"), "rb") as f:
-        same = hashlib.sha256(f.read()).hexdigest().startswith("74a3a66d9cc4bee4")   # the device-tested image
+    same = device_ran(munix, "build/m3/M3.IMG", "74a3a66d9cc4bee4")
     note = "" if same else ", measured with image 74a3a66d: this build differs, times not comparable"
     times = "pass; READY %.1f us, echo %.1f / %.1f us, restart %.1f us (device 36.2 / 42.2 / 42.9 / 295.2%s)" % (
         v[15] / 24, v[17] / 24, v[18] / 24, v[21] / 24, note)
     return not problems, "; ".join(problems) or times
+
+
+def device_ran(munix, image, sha):
+    """whether this is the very image the device ran (its times say nothing exact about another build)"""
+    with open(os.path.join(munix, image), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest().startswith(sha)
 
 
 def check_m4(munix):
@@ -865,7 +870,8 @@ def check_t13(munix):
 def check_t16(munix):
     """T16: JPEG covers decoded from a card made by MUNIX's own mkcovers.py (needs Pillow). Sizes, scales and the two
     refusals as on the device, and the times against its run (MUNIX tests/results/2026-12-22-t16-ap30.toml): ordinary
-    compiled code, which the emulator still runs 3-10 % too fast: 12 %."""
+    compiled code, which the emulator still runs 3-10 % too fast: 12 %. Another build may be faster (MUNIX speeds the
+    decoder up), but not 12 % slower."""
     device = {1: ("150X150 /1 -> 150X150", 96), 2: ("500X500 /2 -> 176X176", 215), 3: ("1400X1400 /4 -> 176X176", 526),
               4: ("800X300 /4 -> 176X66", 154), 5: ("300X300 /1 -> 176X176", 123), 6: ("PROGRESSIVE: NOT YET", None),
               7: ("600X600 /2 -> 176X176", 287), 8: ("1000X1000 /4 -> 176X176", 321), 9: ("UNSUPPORTED", None)}
@@ -883,19 +889,20 @@ def check_t16(munix):
                 f.write("%gs dump %s\n%gs tap right\n" % (2 + 2.5 * i, png[i], 2.5 + 2.5 * i))
         rc, log = run(os.path.join(munix, "build/t16/T16.IMG"), "25s", extra=["--input", sc, "--sd-dir", d])
         text = {i: screentext.screen_text(p, munix) if os.path.exists(p) else "" for i, p in png.items()}
-    bad, off = [], []
+    bad, off, same = [], [], device_ran(munix, "build/t16/T16.IMG", "515204b28ee13d0d")
     for i, (want, ms) in device.items():
         m = re.search(r"OK (\d+) MS", text[i])
         if "%d/9" % i not in text[i] or want not in text[i] or bool(m) != bool(ms):
             bad.append("cover %d lacks '%s'" % (i, want))
         elif ms:
             off.append(100 * int(m[1]) / ms - 100)
-            if abs(off[-1]) > 12:
+            if off[-1] > 12 or same and off[-1] < -12:
                 bad.append("cover %d: %s ms (device %d)" % (i, m[1], ms))
     if "HARDWARE" in log:
         bad.append("hardware warning")
     return not bad, "; ".join(bad) or ("seven covers decoded, two refused as on the device; times %+.0f to %+.0f %% of the "
-                                       "device's" % (min(off), max(off)))
+                                       "device's%s" % (min(off), max(off), "" if same else ", measured with image 515204b2: this "
+                                                      "build differs, times not comparable"))
 
 
 def check_m13a(munix):
@@ -1062,7 +1069,10 @@ def check_m11b(munix):
     if not held or abs(int(held.group(1)) - 1001) > 5:
         bad.append("kill chord %s ms (device 1001)" % (held.group(1) if held else "?"))
     loads = [(int(a), int(b)) for t in text.values() for a, b in re.findall(r"READ (\d+) PLACE (\d+)", t)]
-    if not loads or any(not 9000 <= r <= 12500 or not 900 <= q <= 1200 for r, q in loads):
+    same = device_ran(munix, "build/m11b/M11B.IMG", "b6a5bea2c212f11f")   # another build may load faster
+    place = sorted(q for r, q in loads)          # the device's 1.1 ms is the usual one; the music can interrupt a load
+    if not loads or any(not (9000 if same else 5000) <= r <= 12500 for r, q in loads) or place[-1] > 2500 or \
+            not (900 if same else 300) <= place[len(place) // 2] <= 1200:
         bad.append("load times %s" % loads)
     if "HARDWARE" in log or "system reset" in log:
         bad.append("hardware warning or a reset")
@@ -1085,14 +1095,22 @@ def check_player(munix):
         with open(os.path.join(card, "STEPS", "STEPS.WAV"), "wb") as f:
             f.write(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + 2 * len(pcm), b"WAVE", b"fmt ", 16, 1, 2, fs, 4 * fs, 4, 16,
                                 b"data", 2 * len(pcm)) + pcm.tobytes())
-        with open(sc, "w") as f:
-            f.write("3s tap down\n3.5s tap a\n5s tap a\n6.5s tap a\n10s tap play\n11s reset\n15s tap play\n"
-                    "18s power_cut\n22s tap play\n")
-        rc, log = run(os.path.join(munix, "build/ap30-player/AP30PLAY.IMG"), "24s",
-                      extra=["--sd-dir", card, "--input", sc, "--wav", wav])
-        with open(wav, "rb") as f:
-            raw = f.read()
-    x = array.array("f", raw[raw.index(b"data") + 8:])[0::2]
+        # Folders, the folder, the track; from MUNIX 88ec004 on Folders lists the volumes first (microSD, internal)
+        for keys in ("3.5s tap a\n5s tap a\n6.5s tap a\n", "3.5s tap a\n4.5s tap a\n5.5s tap a\n6.5s tap a\n"):
+            with open(sc, "w") as f:
+                f.write("3s tap down\n" + keys + "10s tap play\n11s reset\n15s tap play\n18s power_cut\n22s tap play\n")
+            rc, log = run(os.path.join(munix, "build/ap30-player/AP30PLAY.IMG"), "24s",
+                          extra=["--sd-dir", card, "--input", sc, "--wav", wav])
+            raw = b""
+            if os.path.exists(wav):
+                with open(wav, "rb") as f:
+                    raw = f.read()
+            at = raw.find(b"data")
+            x = array.array("f", raw[at + 8:] if at >= 0 else b"")[0::2]
+            if len(x) and max(x) > 1e-4:
+                break
+    if not len(x) or max(x) <= 1e-4:
+        return False, "no sound: the player never started the track"
     seen, n = [], fs // 20                       # the file's half second playing in each 50 ms of the recording
     for i in range(0, len(x) - n, n):
         w = x[i:i + n]

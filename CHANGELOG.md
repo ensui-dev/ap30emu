@@ -7,6 +7,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+* Fixed: the backlight followed the wrong pin-function register, so a firmware that dims it by PWM was shown at full
+  brightness (Aerogel) unless it happened to set the same bits for another pin (the official firmware).
 * `--internal-dir DIR` puts a host folder on the internal storage, so a firmware can be used without a microSD card;
   `--internal-fs fat32[:CLUSTER]` or `fat16[:CLUSTER]` picks the file system. The official firmware formats the
   internal storage on its first start (the log says so): start it once with `--persist`, then add `--internal-dir`.

@@ -6,13 +6,15 @@
  * the scan position; full-frame updates paced near the scan period produce a
  * tear that drifts as measured on the device (M4N R2: +0.19 / -0.09 screen
  * widths per second at 16.66 / 16.70 ms, zero at 16.69 ms; 4.7 ms per full
- * frame from M4D).
+ * frame from M4D). Also the backlight, through the registers a firmware uses.
  */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "../src/emu_int.h"
 #include "../src/board/panel.h"
+#include "../src/board/board.h"
+#include "../src/soc/soc.h"
 
 #define CHECK(cond, name) do { if (!(cond)) { printf("FAIL %s (line %d)\n", name, __LINE__); exit(1); } \
                                printf("ok %s\n", name); } while (0)
@@ -117,8 +119,40 @@ static double beat(double period_ms, double *tear_share)
     return drift_time > 0 ? drift_sum / drift_time : 0;
 }
 
+/* GPIO2_A4 as a GPIO and as pwm0_out; the mux is in GRF_GPIO2A_IOMUX (GRF + 0x40, TRM ch. 4). MUNIX M4 R10 on the device:
+ * DUTY is the off time, lit from 1 % to 90 % DUTY, dark from 95 % */
+static void backlight(void)
+{
+    enum { GRF = 0x50010000u, GPIO2 = 0x50030000u, PWM0 = 0x400F0000u };
+    emu_t *e = emu_new();
+    e->log_level = LOG_ERR;
+    soc_t *s = soc_new(e);
+    soc_reset(s, true);
+    core_t *c = &e->core[0];
+    cpu_write32(c, GRF + 0x40, 0x03000000);      /* GPIO */
+    cpu_write32(c, GPIO2 + 0x04, 1u << 4);
+    cpu_write32(c, GPIO2 + 0x00, 1u << 4);
+    CHECK(board_backlight(s->board) == 1000, "backlight: the pin as a GPIO, high");
+    const uint32_t per = (uint32_t)(s->cru.pclk_hz / 10000);   /* 100 us */
+    cpu_write32(c, PWM0 + 0x04, per);
+    cpu_write32(c, PWM0 + 0x08, per * 6 / 10);
+    cpu_write32(c, PWM0 + 0x0C, 0x13);           /* on, continuous, inactive level high */
+    cpu_write32(c, GRF + 0x00, 0x03000100);      /* GPIO0_A4's function: another pin */
+    CHECK(board_backlight(s->board) == 1000, "backlight: another pin's function changes nothing");
+    cpu_write32(c, GRF + 0x00, 0x03000000);
+    cpu_write32(c, GRF + 0x40, 0x03000100);      /* pwm0_out */
+    unsigned on = board_backlight(s->board);
+    CHECK(on >= 395 && on <= 405, "backlight: PWM at 60 % off time is 40 % on");
+    cpu_write32(c, GPIO2 + 0x00, 0);
+    CHECK(board_backlight(s->board) == on, "backlight: the GPIO level doesn't matter then");
+    cpu_write32(c, GRF + 0x40, 0x03000000);
+    CHECK(board_backlight(s->board) == 0, "backlight: a GPIO again, low");
+    emu_free(e);
+}
+
 int main(void)
 {
+    backlight();
     emu_t *e = emu_new();
     e->log_level = LOG_ERR;
     p = panel_new(e);
