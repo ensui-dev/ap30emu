@@ -1145,6 +1145,80 @@ def player_run(munix, where, keys):
                                        "order); silent after a power cut" % (steps[-1] + 1))
 
 
+def light(png):
+    """How much of a dumped frame is lit (0..1): the pixels brighter than a dark background."""
+    w, h, rows = read_png(png)
+    return sum(max(p) > 40 for row in rows for p in row) / (w * h)
+
+
+def tone_card(d, secs=40):
+    """A card folder with /M8B/01.WAV, a 441 Hz tone."""
+    os.makedirs(os.path.join(d, "M8B"))
+    one = array.array("h", [v for i in range(100) for v in [int(8000 * math.sin(2 * math.pi * i / 100))] * 2])
+    pcm = (one * (441 * secs)).tobytes()
+    with open(os.path.join(d, "M8B", "01.WAV"), "wb") as f:
+        f.write(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(pcm), b"WAVE", b"fmt ", 16, 1, 2, 44100, 176400, 4, 16,
+                            b"data", len(pcm)) + pcm)
+
+
+def run_pages(munix, name, until, keys, frames, sound=False):
+    """Run a test image with the tone card: the frames dumped at the given times as (lit share, text), and what is
+    wrong whatever the image does: a reset, a hardware warning other than the known PLL one, sound that breaks off."""
+    with tempfile.TemporaryDirectory() as d:
+        card, sc = os.path.join(d, "card"), os.path.join(d, "in.txt")
+        tone_card(card)
+        pngs = [os.path.join(d, "%d.png" % i) for i in range(len(frames))]
+        ev = [(t, "tap " + k) for t, k in keys] + [(t, "dump " + p) for t, p in zip(frames, pngs)]
+        with open(sc, "w") as f:
+            f.write("".join("%ss %s\n" % e for e in sorted(ev, key=lambda e: e[0])))
+        rc, log = run(os.path.join(munix, "build/%s/%s.IMG" % (name, name.upper())), until,
+                      extra=["--sd-dir", card, "--input", sc])
+        out = [(light(p), screentext.screen_text(p, munix)) if os.path.exists(p) else (0, "") for p in pngs]
+    bad = ["exit code %d" % rc] if rc else []
+    if "system reset" in log or "power-on reset" in log:
+        bad.append("the image reset itself")
+    warn = set(re.findall(r"warn    (\S+) +x\d", log)) - {"acodec-pll-vco-range"}
+    if warn:
+        bad.append("hardware warnings: " + ", ".join(sorted(warn)))
+    m = re.search(r"audio: \d+ frames from I2S1, (\d+) audible", log)
+    if sound and (not m or int(m.group(1)) < 44100 * (float(until[:-1]) - 2)):
+        bad.append("the tone does not play throughout (%s audible frames)" % (m.group(1) if m else "no"))
+    cut = re.search(r"(\d+) cut off sound", log)
+    if cut and int(cut.group(1)):
+        bad.append("%s underruns cut off sound" % cut.group(1))
+    return out, bad
+
+
+def check_t14(munix):
+    """T14: core A at 200, 100, 50 and 200 MHz while the music plays (MUNIX docs/t14.md)."""
+    out, bad = run_pages(munix, "t14", "20s", [(6, "a"), (10, "a"), (14, "a")], [5, 9, 13, 18], sound=True)
+    free = [int(m.group(1)) if m else 0 for m in (re.search(r"FREE (\d+)K", t) for _, t in out)]
+    if not free[0] > free[1] > free[2] > 0 or abs(free[3] - free[0]) > free[0] / 10:
+        bad.append("free time does not follow the clock")
+    return not bad, "; ".join(bad) or "the tone plays on through four clock settings; FREE %s K" % " / ".join(map(str, free))
+
+
+def check_t15(munix):
+    """T15: the screen goes off after 15 s without a key and Power brings it back; the music plays on
+    (MUNIX docs/t15.md)."""
+    out, bad = run_pages(munix, "t15", "24s", [(21, "power")], [10, 19, 23], sound=True)
+    lit = [round(v, 3) for v, _ in out]
+    if not (lit[0] > 0.01 and lit[1] == 0 and lit[2] > 0.01):
+        bad.append("lit share of the screen %s (on, off, on expected)" % lit)
+    return not bad, "; ".join(bad) or "the screen goes off after 15 s, Power brings it back, the tone plays on"
+
+
+def check_pages(name, until, keys, frames, words=()):
+    """A check for images whose result is what they show: every frame drawn, the words on the last one."""
+    def fn(munix):
+        out, bad = run_pages(munix, name, until, keys, frames)
+        bad += ["frame %d is blank" % (i + 1) for i, (v, _) in enumerate(out) if v < 0.005]
+        bad += ["the page lacks '%s'" % w for w in words if w not in out[-1][1]]
+        return not bad, "; ".join(bad) or "runs, %s; no hardware warning" % \
+            ("the page shows " + ", ".join("'%s'" % w for w in words) if words else "%d screens drawn" % len(out))
+    return fn
+
+
 CHECKS = [
     ("t0", "build/t0/T0.IMG", check_t0),
     ("t0k", "build/t0/T0.IMG", check_t0_keys),
@@ -1172,7 +1246,16 @@ CHECKS = [
     ("t11", "build/t11/T11.IMG", check_t11),
     ("t12", "build/t12/T12.IMG", check_t12),
     ("t13", "build/t13/T13.IMG", check_t13),
+    ("t14", "build/t14/T14.IMG", check_t14),
+    ("t15", "build/t15/T15.IMG", check_t15),
     ("t16", "build/t16/T16.IMG", check_t16),
+    ("t17", "build/t17/T17.IMG", check_pages("t17", "8s", [(3, "a"), (5, "b")], [2.5, 4.5, 7])),
+    ("t18", "build/t18/T18.IMG", check_pages("t18", "9s", [(3, "right"), (5, "right"), (7, "a")], [2.5, 4.5, 6.5, 8.5])),
+    ("t19", "build/t19/T19.IMG", check_pages("t19", "8s", [(3, "down"), (5, "a")], [2.5, 4.5, 7])),
+    ("t20", "build/t20/T20.IMG", check_pages("t20", "45s", [], [44], ["115200", "921600"])),
+    ("t21", "build/t21/T21.IMG", check_pages("t21", "22s", [], [21], ["SCROLL", "SCENE RAM"])),
+    ("t22", "build/t22/T22.IMG", check_pages("t22", "42s", [(40, "function")], [39, 41.5], ["K ROWS", "DONE"])),
+    ("t23", "build/t23/T23.IMG", check_pages("t23", "9s", [(5, "a"), (7, "down")], [4, 6.5, 8.5])),
     ("m12b", "build/m12b/M12B.IMG", check_m12b),
     ("m13a", "build/m13a/M13A.IMG", check_m13a),
     ("player", "build/ap30-player/AP30PLAY.IMG", check_player),
@@ -1183,6 +1266,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--munix", default=os.path.join(HERE, "..", "..", "munix"))
     a = ap.parse_args()
+    v = subprocess.run([*EMU, "--version"], capture_output=True, text=True).stdout.strip()
+    print("%s (%s)" % (v, " ".join(EMU)), file=sys.stderr)
     failed = 0
     for name, path, fn in CHECKS:
         img = os.path.join(a.munix, path)

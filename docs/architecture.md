@@ -877,3 +877,10 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   The pull request's build also plays from `--internal-dir` without a card, as FAT16 with 32 KiB clusters and as FAT32
   with 512-byte ones: index, list, playback, no audible gap.
   The MUNIX player check now also plays from the internal storage without a card (players that list both volumes).
+* 2026-12-24, MUNIX 467effd (every image and the player built from that commit): all checks pass. T14, T15 and T17-T23, until
+  now run by hand, have checks of their own: T14's tone plays on while core A goes through 200, 100, 50 and 200 MHz; T15's
+  screen goes off after 15 s and Power brings it back, the music playing on; the others draw their pages without a reset
+  or a hardware warning. They hold no times against the device: MUNIX records a device run of only one of the nine, T19,
+  by hand and without times.
+  check_munix.py now prints the emulator's version and path first; without $AP30EMU it takes build/ap30emu, which may
+  be older than the sources.
