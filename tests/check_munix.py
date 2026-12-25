@@ -1105,39 +1105,55 @@ def check_player(munix):
     return True, what + "; the same from the internal storage without a card"
 
 
-def player_run(munix, where, keys):
-    """One run of check_player with the file in the volume `where`: (passed, text), text None without any sound."""
+def steps_file(folder, halves):
+    """STEPS.WAV in `folder`: its pitch rises every half second, so a recording shows which part of it played"""
     fs, step = 44100, 22050
-    with tempfile.TemporaryDirectory() as d:
-        card, sc, wav = os.path.join(d, "card"), os.path.join(d, "in.txt"), os.path.join(d, "o.wav")
-        os.makedirs(os.path.join(card, "STEPS"))
-        pcm, ph = array.array("h"), 0.0
-        for i in range(40 * step):
-            ph += 2 * math.pi * (400 + 50 * (i // step)) / fs
-            pcm += array.array("h", [int(16000 * math.sin(ph))] * 2)
-        with open(os.path.join(card, "STEPS", "STEPS.WAV"), "wb") as f:
-            f.write(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + 2 * len(pcm), b"WAVE", b"fmt ", 16, 1, 2, fs, 4 * fs, 4, 16,
-                                b"data", 2 * len(pcm)) + pcm.tobytes())
-        with open(sc, "w") as f:
-            f.write("3s tap down\n" + keys + "10s tap play\n11s reset\n15s tap play\n18s power_cut\n22s tap play\n")
-        rc, log = run(os.path.join(munix, "build/ap30-player/AP30PLAY.IMG"), "24s",
-                      extra=[where, card, "--input", sc, "--wav", wav])
-        raw = b""
-        if os.path.exists(wav):
-            with open(wav, "rb") as f:
-                raw = f.read()
-        at = raw.find(b"data")
-        x = array.array("f", raw[at + 8:] if at >= 0 else b"")[0::2]
+    os.makedirs(folder)
+    pcm, ph = array.array("h"), 0.0
+    for i in range(halves * step):
+        ph += 2 * math.pi * (400 + 50 * (i // step)) / fs
+        pcm += array.array("h", [int(16000 * math.sin(ph))] * 2)
+    with open(os.path.join(folder, "STEPS.WAV"), "wb") as f:
+        f.write(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + 2 * len(pcm), b"WAVE", b"fmt ", 16, 1, 2, fs, 4 * fs, 4, 16,
+                            b"data", 2 * len(pcm)) + pcm.tobytes())
+
+
+def steps_heard(wav):
+    """The half seconds of STEPS.WAV in a recording, one per 50 ms (unclear ones left out), the places where they
+    jump, and the 50 ms pieces of silence after the first sound; None without any sound."""
+    raw = b""
+    if os.path.exists(wav):
+        with open(wav, "rb") as f:
+            raw = f.read()
+    at, fs = raw.find(b"data"), 44100
+    x = array.array("f", raw[at + 8:] if at >= 0 else b"")[0::2]
     if not len(x) or max(x) <= 1e-4:
-        return False, None
-    seen, n = [], fs // 20                       # the file's half second playing in each 50 ms of the recording
+        return None
+    seen, n, silent = [], fs // 20, 0
     for i in range(0, len(x) - n, n):
         w = x[i:i + n]
         up = [j + w[j] / (w[j] - w[j + 1]) for j in range(n - 1) if w[j] < 0 <= w[j + 1]]
         if max(w) > 1e-4 and len(up) > 10:
             seen.append((fs * (len(up) - 1) / (up[-1] - up[0]) - 400) / 50)
+        elif seen and max(w) <= 1e-4:
+            silent += 1
     steps = [round(v) for v in seen if abs(v - round(v)) < 0.1]
-    jumps = [(a, b) for a, b in zip(steps, steps[1:]) if b not in (a, a + 1)]
+    return steps, [(a, b) for a, b in zip(steps, steps[1:]) if b not in (a, a + 1)], silent
+
+
+def player_run(munix, where, keys):
+    """One run of check_player with the file in the volume `where`: (passed, text), text None without any sound."""
+    with tempfile.TemporaryDirectory() as d:
+        card, sc, wav = os.path.join(d, "card"), os.path.join(d, "in.txt"), os.path.join(d, "o.wav")
+        steps_file(os.path.join(card, "STEPS"), 40)
+        with open(sc, "w") as f:
+            f.write("3s tap down\n" + keys + "10s tap play\n11s reset\n15s tap play\n18s power_cut\n22s tap play\n")
+        rc, log = run(os.path.join(munix, "build/ap30-player/AP30PLAY.IMG"), "24s",
+                      extra=[where, card, "--input", sc, "--wav", wav])
+        heard = steps_heard(wav)
+    if not heard:
+        return False, None
+    steps, jumps, _ = heard
     bad = []
     if jumps:
         bad.append("the file's half seconds jump: %s" % jumps)
@@ -1147,6 +1163,50 @@ def player_run(munix, where, keys):
         bad.append("another reset, or a hardware warning")
     return not bad, "; ".join(bad) or ("plays; paused and reset, it goes on at the same place (%d half seconds heard in "
                                        "order); silent after a power cut" % (steps[-1] + 1))
+
+
+def check_player_card(munix):
+    """The AP30 player with a card that fails (from MUNIX f6b90aa on; its docs/design_review.md S4, S5). Sound: three
+    blocks without a start bit and a card that is silent for 0.1 s while a file plays: nothing of the file is lost or
+    repeated, one short pause. Folders: the card falls silent, or is pulled, just as a folder is opened, with a paused
+    track: the screen is in the end the one of a run without the fault, or the one before the key. How the real card
+    behaves in these cases isn't measured."""
+    img, bad = os.path.join(munix, "build/ap30-player/AP30PLAY.IMG"), []
+    start = "3s tap down\n3.5s tap a\n4.5s tap a\n5.5s tap a\n6.5s tap a\n"
+    with tempfile.TemporaryDirectory() as d:
+        card, sc, wav = os.path.join(d, "card"), os.path.join(d, "in.txt"), os.path.join(d, "o.wav")
+        steps_file(os.path.join(card, "MUSIC", "STEPS"), 30)
+
+        def go(script, until, extra=()):
+            with open(sc, "w") as f:
+                f.write(start + script)
+            rc, log = run(img, until, extra=["--sd-dir", card, "--input", sc, *extra])
+            if "system reset" in log or "HARDWARE" in log:
+                bad.append("a reset or a hardware warning")
+
+        go("7.5s tap a\n10s microsd no_start 3\n13s microsd hang\n13.1s microsd ok\n", "18s", ["--wav", wav])
+        heard = steps_heard(wav)
+        steps, jumps, silent = heard or ([], [], 0)
+        if jumps or not steps or steps[0] != 0 or steps[-1] < 17:
+            bad.append("half seconds %s heard, jumps %s" % ("%d to %d" % (steps[0], steps[-1]) if steps else "none", jumps))
+        if silent > 30:
+            bad.append("%.1f s of silence" % (silent / 20))
+        shot = {}
+        for name, fault in (("no fault", ""), ("silent", "11.97s microsd hang\n12.06s microsd ok\n"),
+                            ("pulled", "11.97s microsd off\n12.5s microsd on\n")):
+            p, q = os.path.join(d, "p.png"), os.path.join(d, "q.png")
+            go("7.5s tap a\n9s tap play\n10s tap b\n11s tap b\n11.9s dump %s\n12s tap a\n%s14s dump %s\n" % (p, fault, q),
+               "14.1s")
+            shot[name] = [open(x, "rb").read() if os.path.exists(x) else b"" for x in (p, q)]
+    before, inside = shot["no fault"]
+    if not before or before == inside:
+        bad.append("the folder never opened")
+    if shot["silent"][1] != inside:
+        bad.append("card silent as a folder opens: another screen than without it")
+    if shot["pulled"][1] != before:
+        bad.append("card pulled as a folder opens: not back at the same place")
+    return not bad, "; ".join(bad) or ("half seconds 0 to %d heard in order through three missing blocks and a silent card, "
+                                       "%.2f s of silence; the folder is back after both faults" % (steps[-1], silent / 20))
 
 
 def light(png):
@@ -1263,6 +1323,7 @@ CHECKS = [
     ("m12b", "build/m12b/M12B.IMG", check_m12b),
     ("m13a", "build/m13a/M13A.IMG", check_m13a),
     ("player", "build/ap30-player/AP30PLAY.IMG", check_player),
+    ("card", "build/ap30-player/AP30PLAY.IMG", check_player_card),
 ]
 
 

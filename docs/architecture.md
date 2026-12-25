@@ -933,3 +933,8 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   block in a playing WAV (HIFIYF23 and MUNIX 6d32e36, both faults alike): the official firmware skips that read of 12 KiB,
   70 ms of sound, and plays on (two failed reads in a row: silence); MUNIX's player stopped reading and repeated its last
   buffer, reported there. Tests: SdFaults.
+  Later that day MUNIX read a bad block again and started a silent card anew. check_munix "card" (from MUNIX f6b90aa on): a file
+  plays through three missing blocks and a card silent for 0.1 s with nothing lost or repeated (0.75 s of silence for the new
+  start), and the folder screen is back after the card fell silent or was pulled while a folder opened. MUNIX 6d32e36 fails the
+  sound part, a57f487 and d4f7f2e the folder part. The screens are compared as whole pictures with a run without the fault.
+  check_munix M13a: the suspend time may be 2990 to 3050 us; one image gives 2999 to 3011, with the moment of the pull.
