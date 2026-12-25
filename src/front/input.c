@@ -9,6 +9,8 @@
  *   3s   wheel +5         volume wheel steps (+ up, - down); `wheel +5 200ms`: 200 ms per detent (default 20)
  *   4s   vbus on          also: headphone_35 / headphone_44 / microsd on|off
  *   4s   microsd hang   the card stops answering though still inserted; `microsd ok`: answers again (after an init)
+ *   4s   microsd bad_crc 3     the next 3 data blocks read from the card arrive damaged (CRC error; default 1)
+ *   4s   microsd no_start 3    ... do not arrive: no start bit, the transfer ends there
  *   5s   battery 3600     battery voltage in mV, from now on
  *   6s   battery 3300 60s linear change from the voltage at 6 s to 3300 mV over 60 s (10 ms steps)
  *   7s   reset            a system reset as the watchdog's: RAM and the PMU's scratch registers keep their contents
@@ -164,7 +166,7 @@ void config_write(const config_t *c, FILE *f)
 }
 
 /* ---- input scripts ------------------------------------------------------------------------- */
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_RESET };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_RESET };
 
 typedef struct sitem {
     emu_time_t t;
@@ -251,6 +253,16 @@ script_t *script_load(const char *path, char *err, int errlen)
             add(sc, it);
         } else if (!strcmp(cmd, "vbus") || !strcmp(cmd, "headphone_35") || !strcmp(cmd, "headphone_44") ||
                    !strcmp(cmd, "microsd")) {
+            if (!strcmp(cmd, "microsd") && (!strcmp(a1, "bad_crc") || !strcmp(a1, "no_start"))) {
+                char *e;
+                long n = nf >= 4 ? strtol(a2, &e, 10) : 1;
+                if ((nf >= 4 && (e == a2 || *e)) || n < 0 || n > 1000000) goto bad;
+                it.kind = S_SDFAULT;
+                it.action = !strcmp(a1, "no_start");
+                it.arg = (int)n;
+                add(sc, it);
+                continue;
+            }
             bool sd = !strcmp(cmd, "microsd"), hang = sd && !strcmp(a1, "hang"), ok = sd && !strcmp(a1, "ok");
             if (strcmp(a1, "on") && strcmp(a1, "off") && !hang && !ok) goto bad;
             it.kind = hang || ok ? S_HANG : S_SET;
@@ -319,6 +331,11 @@ static void run_item(script_t *sc, const sitem_t *it)
     case S_HANG:
         board_hang_sd(b, it->arg);
         emu_log(s->emu, LOG_INFO, "script: the microSD card %s", it->arg ? "stops answering" : "answers again");
+        break;
+    case S_SDFAULT:
+        board_fault_sd(b, it->action, (unsigned)it->arg);
+        emu_log(s->emu, LOG_INFO, "script: the next %d blocks read from the microSD card %s", it->arg,
+                it->action ? "do not arrive" : "arrive damaged");
         break;
     case S_DUMP: {
         static uint32_t frame[SCREEN_W * SCREEN_H];

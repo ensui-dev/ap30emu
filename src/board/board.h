@@ -77,6 +77,8 @@ void board_set_dac_hp_detect(board_t *b, int jack);
 /* microSD card detect (GPIO0_11, active low) */
 /* the inserted card stops answering, or answers again as after power-up */
 void board_hang_sd(board_t *b, bool hung);
+/* the next n data blocks read from the microSD card arrive damaged (CRC error) or not at all (start bit error) */
+void board_fault_sd(board_t *b, bool no_start, unsigned n);
 void board_set_sd(board_t *b, bool inserted);
 bool board_sd(const board_t *b);
 /* write GPIO output transitions as "<seconds> <bank>_<pin> <level>" lines */

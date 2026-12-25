@@ -360,6 +360,14 @@ void board_hang_sd(board_t *b, bool hung)
     if (b->soc->card[0]) sdcard_hang(b->soc->card[0], hung);
 }
 
+void board_fault_sd(board_t *b, bool no_start, unsigned n)
+{
+    sdcard_t *c = b->soc->card[0];
+    if (!c) return;
+    if (no_start) c->no_start = n;
+    else c->bad_crc = n;
+}
+
 void board_set_sd(board_t *b, bool inserted)
 {
     if (inserted && !b->sd) board_hang_sd(b, false);   /* taken out and put back: a fresh card */

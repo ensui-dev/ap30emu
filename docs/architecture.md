@@ -925,3 +925,11 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   check_munix T13: the longest flush may be as short as the panel bus needs for a frame; the bound took MUNIX's display
   driver of 2026-12-21 for granted.
   T11 likewise: the reads that sleep may be as quick as the spinning one, now that a driver can wake with the transfer's end.
+* 2026-12-25, bad blocks from the card. Input script `microsd bad_crc [N]`: the next N blocks read arrive with one bit wrong and
+  RINTSTS.DCRC, the rest of the transfer follows. `microsd no_start [N]`: RINTSTS.SBE, the block does not arrive and the
+  transfer ends there with data transfer over [assumption]. The TRM (ch. 10) names both errors and says that the data received may
+  have errors, for any block of a transfer, but not how the transfer ends; neither is measured. A DMA channel
+  waiting for the rest is left waiting, so a driver that only waits for the DMA shows it. What firmware does with one bad
+  block in a playing WAV (HIFIYF23 and MUNIX 6d32e36, both faults alike): the official firmware skips that read of 12 KiB,
+  70 ms of sound, and plays on (two failed reads in a row: silence); MUNIX's player stopped reading and repeated its last
+  buffer, reported there. Tests: SdFaults.

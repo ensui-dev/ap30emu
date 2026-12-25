@@ -27,7 +27,7 @@
 #define FIFO_WORDS 32
 
 enum { R_CD = 1u << 2, R_DTO = 1u << 3, R_TXDR = 1u << 4, R_RXDR = 1u << 5, R_DCRC = 1u << 7, R_RTO = 1u << 8,
-       R_DRTO = 1u << 9, R_FRUN = 1u << 11, R_HLE = 1u << 12, R_ACD = 1u << 14,
+       R_DRTO = 1u << 9, R_FRUN = 1u << 11, R_HLE = 1u << 12, R_SBE = 1u << 13, R_ACD = 1u << 14,
        R_EBE = 1u << 15 };
 
 typedef struct mshc {
@@ -45,6 +45,7 @@ typedef struct mshc {
     uint32_t word, word_bytes;                   /* partial word on the card side */
     bool auto_stop, first_block;
     bool dto_wait;                               /* DMA read: the card is done, the DMAC still drains the FIFO */
+    bool bad_block;                              /* the block being received is damaged (sdcard_t.bad_crc) */
     bool drto_wait;                              /* the card sends nothing (unreadable sector): data read timeout due */
     unsigned cmd_index;
     event_t cmd_ev, data_ev, busy_ev;
@@ -249,6 +250,22 @@ static void data_tick(emu_t *e, void *arg)
     if (m->data_dir == DATA_READ) {
         while (words < 8 && m->data_left && m->fcount < FIFO_WORDS) {
             uint32_t w = 0;
+            bool block = m->data_left % m->blksiz == 0;
+            if (block && c->no_start) {
+                /* TRM ch. 10, RINTSTS bit 13: no start bit received. The block never arrives, the transfer ends here
+                 * [assumption: at once, with data transfer over; not measured] */
+                c->no_start--;
+                emu_log(e, LOG_INFO, "%s: script: a block without a start bit, %u bytes missing", m->name, m->data_left);
+                m->rintsts |= R_SBE;
+                m->data_left = 0;
+                data_done(m);
+                dma_kick(m, e->now);
+                return;
+            }
+            if (block && c->bad_crc) {           /* bit 7: the data arrives with an error in it, the rest follows */
+                c->bad_crc--;
+                m->bad_block = true;
+            }
             unsigned n = m->data_left < 4 ? m->data_left : 4;
             for (unsigned i = 0; i < n; i++) {
                 uint8_t b = 0xFF;
@@ -267,6 +284,7 @@ static void data_tick(emu_t *e, void *arg)
                 }
                 w |= (uint32_t)b << (8 * i);
             }
+            if (block && m->bad_block) w ^= 1;
             m->fifo[(m->fhead + m->fcount) % FIFO_WORDS] = w;
             m->fcount++;
             m->data_left -= n;
@@ -275,6 +293,11 @@ static void data_tick(emu_t *e, void *arg)
             bits += 8u * n;
             if (m->data_left % m->blksiz == 0) {
                 bits += 17 * width + 2;          /* CRC16 per line + start/end */
+                if (m->bad_block) {
+                    m->bad_block = false;
+                    m->rintsts |= R_DCRC;
+                    emu_log(e, LOG_INFO, "%s: script: a block with a CRC error", m->name);
+                }
                 if (m->data_left) gap += (emu_time_t)c->block_gap_ps;   /* the card's pause before the next block */
             }
         }
@@ -330,7 +353,7 @@ static void start_data(mshc_t *m, int dir, emu_time_t now)
     m->data_dir = dir;
     m->data_left = m->bytcnt;
     m->tcbcnt = 0;
-    m->dto_wait = m->drto_wait = false;
+    m->dto_wait = m->drto_wait = m->bad_block = false;
     if (dir == DATA_READ) {
         m->tbbcnt = 0;
         sdcard_t *c = card(m);                   /* read access time of the first block (set in main.c) */

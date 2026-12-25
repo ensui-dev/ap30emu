@@ -7,6 +7,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+### Added
+
+* Input scripts: `microsd bad_crc [N]` and `microsd no_start [N]` make the next N data blocks read from the card arrive
+  damaged (CRC error) or not at all (start-bit error), to see how a firmware copes with a bad contact or a failing card.
+
 ### Fixed
 
 * `--sd-dir` and `--internal-dir`: emoji and other characters above U+FFFF in file names are written as a PC writes them (two

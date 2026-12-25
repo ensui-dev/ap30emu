@@ -80,6 +80,7 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 2s   tap play 300ms   # press + release (default 100 ms)
 3s   wheel +5         # volume wheel steps, + = the firmware's "volume up" (`wheel +5 200ms`: 200 ms per detent)
 4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off; microsd hang|ok: the card stops answering
+4s   microsd bad_crc 3   # the next 3 blocks read from the card arrive damaged; microsd no_start 3: do not arrive
 5s   battery 3300 60s # battery voltage in mV: now, or a linear change over a time
 7s   reset            # a system reset, as the watchdog's: RAM is kept
 8s   power_cut        # the supply fails and comes back: RAM is lost

@@ -986,6 +986,145 @@ class Mailbox(unittest.TestCase):
         self.assertNotIn("uart1> !", log)
 
 
+# brings the microSD card up at 400 kHz, reads its first two sectors twice with CMD18, each time sending a line: the
+# error bits of RINTSTS (EBE, SBE, DRTO, DCRC), the words received and their sum, in hexadecimal
+SD_READS = """
+  ldr r4, =0x60020000          @ SD/MMC host
+  ldr r5, =0x400B0000          @ UART1
+  ldr r0, =0x40180000          @ CRU: its clock from the 24 MHz oscillator
+  ldr r1, =0x009F0080
+  str r1, [r0, #0x30]
+  movs r1, #1
+  str r1, [r4, #0x04]          @ card power
+  movs r1, #30
+  str r1, [r4, #0x08]          @ / 60
+  movs r1, #1
+  str r1, [r4, #0x10]
+  ldr r0, =0x80200000          @ take the clock settings over
+  str r0, [r4, #0x2C]
+1:ldr r1, [r4, #0x2C]
+  cmp r1, #0
+  bmi 1b
+  mvn r1, #0
+  str r1, [r4, #0x14]
+  ldr r0, =0xA0008000          @ CMD0
+  movs r1, #0
+  bl cmd
+  ldr r0, =0xA0002148          @ CMD8
+  ldr r1, =0x1AA
+  bl cmd
+2:ldr r0, =0xA0002177          @ CMD55, ACMD41 until ready
+  movs r1, #0
+  bl cmd
+  ldr r0, =0xA0002069
+  ldr r1, =0x40300000
+  bl cmd
+  cmp r0, #0
+  bpl 2b
+  ldr r0, =0xA00021C2          @ CMD2
+  movs r1, #0
+  bl cmd
+  ldr r0, =0xA0002143          @ CMD3
+  movs r1, #0
+  bl cmd
+  lsrs r1, r0, #16
+  lsls r1, r1, #16
+  ldr r0, =0xA0002147          @ CMD7
+  bl cmd
+  movs r6, #2
+3:mov r1, #512
+  str r1, [r4, #0x1C]
+  lsls r1, r1, #1
+  str r1, [r4, #0x20]
+  ldr r0, =0xA0002352          @ CMD18
+  movs r1, #0
+  bl cmd
+  movs r7, #0                  @ words
+  mov r8, #0                   @ sum
+4:ldr r2, [r4, #0x44]
+5:ldr r0, [r4, #0x48]          @ STATUS: words in the FIFO
+  ubfx r0, r0, #17, #13
+  cbz r0, 6f
+  ldr r0, [r4, #0x200]
+  add r8, r8, r0
+  adds r7, #1
+  b 5b
+6:tst r2, #8                   @ data transfer over
+  beq 4b
+  movw r0, #0xA280
+  and r0, r0, r2
+  bl hex
+  mov r0, r7
+  bl hex
+  mov r0, r8
+  bl hex
+  movs r0, #10
+  str r0, [r5]
+  ldr r0, =0xA000414C          @ CMD12
+  movs r1, #0
+  bl cmd
+  subs r6, #1
+  bne 3b
+  b .
+cmd:                           @ r0 = CMD, r1 = argument; r0 = first response word
+  mvn r2, #0
+  str r2, [r4, #0x44]
+  str r1, [r4, #0x28]
+  str r0, [r4, #0x2C]
+7:ldr r2, [r4, #0x44]
+  tst r2, #4
+  beq 7b
+  ldr r0, [r4, #0x30]
+  bx lr
+hex:                           @ r0 as 8 digits and a space
+  movs r3, #8
+8:lsrs r1, r0, #28
+  cmp r1, #10
+  ite lo
+  addlo r1, #'0'
+  addhs r1, #'A' - 10
+  str r1, [r5]
+  lsls r0, r0, #4
+  subs r3, #1
+  bne 8b
+  movs r1, #' '
+  str r1, [r5]
+9:ldr r1, [r5, #0x7C]          @ USR: until sent
+  tst r1, #1
+  bne 9b
+  bx lr
+"""
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class SdFaults(unittest.TestCase):
+    def reads(self, script):
+        rc, log = run_script(SD_READS, script + "0.5s quit\n", "0.6s", ["--microsd"])
+        self.assertNotIn("HARDWARE", log)
+        r = [tuple(int(x, 16) for x in l.split()) for l in re.findall(r"uart1> ((?:[0-9A-F]{8} ?){3})", log)]
+        self.assertEqual(len(r), 2, log)
+        return r
+
+    def test_damaged_and_missing_blocks(self):
+        good = self.reads("")
+        total = good[0][2]
+        self.assertEqual(good, [(0, 256, total)] * 2)
+        self.assertNotEqual(total, 0)
+        bad = self.reads("0s microsd bad_crc\n")              # DCRC, all data there, some of it wrong
+        self.assertEqual((bad[0][:2], bad[1]), ((0x80, 256), good[1]))
+        self.assertNotEqual(bad[0][2], total)
+        bad = self.reads("0s microsd bad_crc 3\n")            # both blocks of the first read, one of the second
+        self.assertEqual([x[:2] for x in bad], [(0x80, 256)] * 2)
+        self.assertEqual(self.reads("0s microsd no_start 1\n"), [(0x2000, 0, 0), good[1]])
+        self.assertEqual(self.reads("0s microsd no_start 9\n0s microsd no_start 0\n"), good)
+
+    def test_bad_counts_are_refused(self):
+        for word in ("x", "-1", "3x"):
+            rc, log = run_script(SD_READS, "0s microsd bad_crc %s\n" % word, "0.01s", ["--microsd"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("not understood", log)
+
+
 # a program whose picture depends on exactly how far it got: pixels from a running counter, read back through the
 # TIMER (an APB peripheral with its own clock), in an endless RAMWR stream
 STATE_DRAW = SOC_PRE + DRAIN + """
