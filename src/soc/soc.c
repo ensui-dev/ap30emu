@@ -296,6 +296,70 @@ void soc_highram_access(soc_t *s)
         s->emu->core[i].fetch_size = s->emu->core[i].data_size = s->emu->core[i].data2_size = 0;
 }
 
+/* ---- the blocks' software resets (CRU SOFTRST0-3, TRM ch3) ------------------------------------------- */
+/* A block's registers go to their reset values when its bit is set. While the bit stays set the block stands still
+ * and stores to it are lost [TRM: the block is reset; the official firmware stores to the VOP and the watchdog while
+ * it holds them, at every start, so the bus takes such a store]; loads give the reset values [not measured]. Not here: core B (soc_coreb_reset), the high RAMs and their infrastructure
+ * (soc_highram_access); not modelled: SRAM, boot ROM, bus matrix, SDIO, the PMU bridge and core A itself. */
+static void rst_i2c(soc_t *s, unsigned n)   { emu_log(s->emu, LOG_DEBUG, "i2c%u: block reset (CRU SOFTRST1)", n); i2c_reset(s, n); }
+static void rst_saradc(soc_t *s, unsigned n) { (void)n; saradc_reset(s); s->saradc.ctrl = 0; }
+static void rst_usb(soc_t *s, unsigned n)   { usbotg_soft_reset(s, n != 1); }
+static void rst_wdt(soc_t *s, unsigned n)   { (void)n; wdt_reset(s); }
+static void rst_vop(soc_t *s, unsigned n)   { (void)n; vop_reset(s); }
+static void rst_i2s1(soc_t *s, unsigned n)  { (void)n; i2s_reset(s); }
+static void rst_i2s0(soc_t *s, unsigned n)  { (void)n; i2s0_reset(s); }
+static void rst_mbox(soc_t *s, unsigned n)  { (void)n; mailbox_reset(s); }
+static void rst_acodec(soc_t *s, unsigned n) { (void)n; acodec_reset(s); }
+static void rst_stub(soc_t *s, unsigned n)
+{
+    static const char *const names[] = { "spi0", "spi1", "ebc", "sfc" };
+    for (unsigned i = 0; i < s->nstubs; i++)
+        if (!strcmp(s->stubs[i].name, names[n])) memset(s->stubs[i].reg, 0, sizeof s->stubs[i].reg);
+}
+
+static const struct { uint8_t id; const char *dev; void (*fn)(soc_t *, unsigned); uint8_t arg; } soft_rst[] = {
+    { 0x00, "usb", rst_usb, 0 }, { 0x01, 0, rst_usb, 1 }, { 0x02, "usb", rst_usb, 2 },   /* controller, PHY, both */
+    { 0x03, "i2s0", rst_i2s0, 0 }, { 0x04, "i2s1", rst_i2s1, 0 },
+    { 0x05, "spi0", rst_stub, 0 }, { 0x06, "spi1", rst_stub, 1 },
+    { 0x07, "uart0", uart_reset, 0 }, { 0x08, "uart1", uart_reset, 1 }, { 0x09, "uart2", uart_reset, 2 },
+    { 0x0D, "vop", rst_vop, 0 }, { 0x0E, "imdct", accel_block_reset, 0 }, { 0x0F, "synth", accel_block_reset, 1 },
+    { 0x10, "dmac1", dmac_reset, 0 }, { 0x11, "sdmmc", mshc_reset, 0 },
+    { 0x14, 0, timer_ch_reset, 0 }, { 0x15, 0, timer_ch_reset, 1 },   /* stores: timer.c, per channel */
+    { 0x16, "saradc", rst_saradc, 0 }, { 0x17, "pwm0", pwm_block_reset, 0 }, { 0x18, "pwm1", pwm_block_reset, 1 },
+    { 0x19, "sfc", rst_stub, 3 },
+    { 0x1A, "i2c0", rst_i2c, 0 }, { 0x1B, "i2c1", rst_i2c, 1 }, { 0x1C, "i2c2", rst_i2c, 2 },
+    { 0x1D, "ebc", rst_stub, 2 }, { 0x1E, "mailbox", rst_mbox, 0 }, { 0x1F, "wdt", rst_wdt, 0 },
+    { 0x23, "hifiacc", accel_block_reset, 2 },
+    { 0x25, "uart3", uart_reset, 3 }, { 0x26, "uart4", uart_reset, 4 }, { 0x27, "uart5", uart_reset, 5 },
+    { 0x28, "gpio0", gpio_soft_reset, 0 }, { 0x29, "gpio1", gpio_soft_reset, 1 },
+    { 0x30, "acodec", rst_acodec, 0 }, { 0x37, "dmac2", dmac_reset, 1 },
+};
+
+/* which devices lose stores now, from the SOFTRST registers (also after a system reset or a loaded state) */
+static void soft_reset_holds(soc_t *s)
+{
+    for (unsigned d = 0; d < s->ndevs; d++) {
+        s->devs[d].in_reset = false;
+        for (unsigned i = 0; i < sizeof soft_rst / sizeof soft_rst[0]; i++)
+            if (soft_rst[i].dev && soc_in_reset(s, soft_rst[i].id) && !strcmp(s->devs[d].name, soft_rst[i].dev))
+                s->devs[d].in_reset = true;
+    }
+}
+
+void soc_soft_resets(soc_t *s, unsigned reg, uint32_t old, uint32_t now)
+{
+    if (old == now) return;
+    soft_reset_holds(s);
+    for (unsigned d = 0; d < s->ndevs; d++)
+        if (!s->devs[d].in_reset) s->devs[d].lost_noted = false;
+    for (unsigned i = 0; i < sizeof soft_rst / sizeof soft_rst[0]; i++) {
+        if (soft_rst[i].id >> 4 != reg) continue;
+        uint32_t bit = 1u << (soft_rst[i].id & 15);
+        if (now & ~old & bit) soft_rst[i].fn(s, soft_rst[i].arg);
+        else if ((old & ~now & bit) && soft_rst[i].fn == rst_usb) usbotg_soft_reset(s, false);
+    }
+}
+
 /* ---- core B ------------------------------------------------------------------------------------------- */
 void soc_coreb_reset(soc_t *s, bool hold)
 {
@@ -356,6 +420,7 @@ static void reset_devices(soc_t *s, bool power_on)
             s->usb_off_at_reset |= 2;
     }
     cru_reset(s);
+    soft_reset_holds(s);
     soc_highram_access(s);
     grf_reset(s);
     pmu_reset(s, power_on);
@@ -484,5 +549,6 @@ void soc_state(st_t *st, soc_t *s)
     st_bytes(st, "card present", s->card_present, sizeof s->card_present);
     st_bytes(st, "coreb noted", &s->noted_coreb_cycle, sizeof s->noted_coreb_cycle);
     st_bytes(st, "boot slot", &s->boot_slot, sizeof s->boot_slot);
+    if (st->load) soft_reset_holds(s);
     if (st->load) soc_cross_costs(s);            /* the regions' costs follow the restored clocks and wait states */
 }

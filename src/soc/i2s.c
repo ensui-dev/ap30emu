@@ -26,6 +26,7 @@
 #include "../board/board.h"
 
 #define FIFO 32
+#define DMA_LINE_TX 2                            /* DMAC1 request number [TRM table 2-2] */
 #define I2S1_IRQ 32                              /* TRM table 2-1: int32 = i2s1_int */
 
 typedef struct i2s {
@@ -197,6 +198,9 @@ static void tick(emu_t *e, void *arg)
     schedule(i, e->now);
 }
 
+/* a DMA channel on the transmit request line waits until DMACR.TDE is set; from then on push() paces it */
+static int dma_req(void *ctx) { return ((i2s_t *)ctx)->dmacr & (1u << 8) ? DMA_REQ_PACED : DMA_REQ_NONE; }
+
 static bool is_cpu(soc_t *s, core_t *c) { return c == &s->emu->core[0] || c == &s->emu->core[1]; }
 
 static void push(i2s_t *i, core_t *c, uint32_t v)
@@ -206,8 +210,8 @@ static void push(i2s_t *i, core_t *c, uint32_t v)
     advance(i, now);
     if (!is_cpu(s, c) && !(i->dmacr & (1u << 8)) && !i->warned_tde) {
         i->warned_tde = true;
-        emu_hwwarn(s->emu, "i2s-dma-without-tde", "DMA writes to I2S1 TXDR with DMACR.TDE = 0: no request, the "
-                   "channel would not move on the device");
+        emu_hwwarn(s->emu, "i2s-dma-without-tde", "DMA writes to I2S1 TXDR with DMACR.TDE = 0, by a channel "
+                   "that does not wait for its request (DMAC1 line 2)");
     }
     if (i->count == FIFO) {
         if (!is_cpu(s, c) && i->running && i->period) {   /* DMA handshake: wait for the next slot */
@@ -285,7 +289,10 @@ static void i2s_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         compute_rate(i, now);
         serial_clock(i, now);
         break;
-    case 0x10: i->dmacr = v & 0x011F011F; break;
+    case 0x10:
+        i->dmacr = v & 0x011F011F;
+        if (i->dmacr & (1u << 8)) dmac_hs_request(s, 0, DMA_LINE_TX, now);
+        break;
     case 0x14:
         if (v & 4) i->intsr &= ~2u;              /* TXUIC */
         advance(i, now);
@@ -334,6 +341,7 @@ void i2s_init(soc_t *s, device_t *d)
     event_init(&i->ev, tick, i);
     d->name = "i2s1"; d->base = 0x40030000u; d->size = 0x10000; d->ctx = i;
     d->read = i2s_read; d->write = i2s_write;
+    dmac_hs_connect(0, DMA_LINE_TX, dma_req, i);
 }
 
 void i2s_reset(soc_t *s)

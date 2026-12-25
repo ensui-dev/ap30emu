@@ -1307,6 +1307,34 @@ HAVE_GCC = shutil.which("arm-none-eabi-gcc") is not None
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class SoftResets(unittest.TestCase):
+    def test_a_block_held_in_reset_loses_its_state_and_stores(self):
+        # CRU SOFTRST: registers at their reset values while the bit is set, a store then is lost and logged,
+        # the other timer channel runs on, a DMA copy stops for good, a channel on I2S1's request line waits for
+        # DMACR.TDE; the same in a run from a state saved while the DMA controller was held
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "softrst.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img, st = os.path.join(d, "t.img"), os.path.join(d, "s.state")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            def go(*args):
+                p = subprocess.run([*EMU, img, "--headless", "--watch", "0x03080000"] + list(args), capture_output=True,
+                                   text=True, timeout=120)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                results = re.findall(r"watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)
+                self.assertEqual(results[-1:], ["0x00000001"], p.stderr[-3000:])
+                return p.stderr
+            log = go("--until", "60ms", "--save-state", "10ms:" + st)
+            for name in ("i2s0", "i2s1", "spi0", "uart1", "dmac1", "timer0", "timer1", "pwm0", "pwm1", "i2c0", "wdt",
+                         "gpio1", "usb"):
+                self.assertIn("%s: held in reset" % name, log)
+            self.assertNotIn("HARDWARE", log)
+            again = go("--until", "50ms", "--load-state", st)
+            counts = [re.findall(r"coreA: .* (\d+) instructions", x) for x in (log, again)]
+            self.assertTrue(counts[0] and counts[0] == counts[1], counts)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class Usb(unittest.TestCase):
     def test_pc_enumerates_and_reads_a_mass_storage_device(self):
         body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))

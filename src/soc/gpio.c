@@ -100,6 +100,16 @@ void gpio_reset(gpio_t *g)
     g->last_ext = ext_levels(g);
 }
 
+/* the bank's software reset: every register to 0, the pins it drove become inputs */
+void gpio_soft_reset(soc_t *s, unsigned bank)
+{
+    gpio_t *g = &s->gpio[bank];
+    uint32_t was = g->ddr;
+    gpio_reset(g);
+    if (was) board_gpio_changed(s->board, bank, was, 0, 0, emu_now(s->emu));
+    gpio_eval(g);
+}
+
 void gpio_set_input(soc_t *s, unsigned bank, unsigned pin, bool level)
 {
     gpio_t *g = &s->gpio[bank];

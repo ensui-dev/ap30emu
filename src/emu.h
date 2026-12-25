@@ -32,6 +32,8 @@ typedef struct device {
     uint32_t (*read)(void *ctx, core_t *c, uint32_t off, int size);
     void (*write)(void *ctx, core_t *c, uint32_t off, uint32_t val, int size);
     unsigned trace_id;                           /* index into the trace filter */
+    bool in_reset;                               /* held by its CRU software reset: stores are lost (soc_soft_resets) */
+    bool lost_noted;                             /* a lost store was logged since the reset */
 } device_t;
 
 /* ---- events ---------------------------------------------------------------- */
@@ -60,6 +62,8 @@ enum { LOG_ERR, LOG_WARN, LOG_INFO, LOG_DEBUG };
 void emu_log(emu_t *e, int level, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 /* "real hardware would corrupt / hang here": counted, listed at exit, fatal with --strict */
 void emu_hwwarn(emu_t *e, const char *key, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+/* a store to a block held in its software reset is lost: logged once per reset (*noted) */
+void emu_reset_store(emu_t *e, bool *noted, const char *name, uint32_t off, uint32_t v, uint32_t pc);
 
 emu_time_t emu_now(const emu_t *e);
 emu_time_t core_now(const core_t *c);

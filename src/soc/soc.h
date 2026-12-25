@@ -117,6 +117,7 @@ typedef struct soc {
     grf_t grf;
     pmu_t pmu;
     timer_ch_t timer[2];
+    bool timer_lost_noted[2];                    /* a store lost to the channel's reset was logged */
     wdt_t wdt;
     gpio_t gpio[3];
     uart_t uart[6];
@@ -154,6 +155,9 @@ void soc_clocks_changed(soc_t *s);
 void soc_cross_costs(soc_t *s);                /* after a clock or an SRAM response-cycle change */
 /* core B reset line from CRU SOFTRST3 bit 2 */
 void soc_coreb_reset(soc_t *s, bool hold);
+/* the blocks' software resets, CRU SOFTRST0-3 (id = 16 * register + bit): after a write that changed SOFTRST<reg> */
+void soc_soft_resets(soc_t *s, unsigned reg, uint32_t old, uint32_t now);
+static inline bool soc_in_reset(const soc_t *s, unsigned id) { return (s->cru.softrst[id >> 4] >> (id & 15)) & 1; }
 /* the boot loader's job: copy the image's sections, set the handoff state, start core A */
 bool soc_boot(soc_t *s);
 
@@ -167,18 +171,22 @@ void pmu_reset(soc_t *s, bool power_on);
 void pmu_sync(soc_t *s, emu_time_t now);
 void timer_init(soc_t *s, device_t *d);
 void timer_reset(soc_t *s);
+void timer_ch_reset(soc_t *s, unsigned n);
 void wdt_init(soc_t *s, device_t *d);
 void wdt_reset(soc_t *s);
 void wdt_clock_changed(soc_t *s);
 void gpio_init(soc_t *s, device_t *d, unsigned bank, uint32_t base, unsigned irq);
 void gpio_reset(gpio_t *g);
+void gpio_soft_reset(soc_t *s, unsigned bank);
 void gpio_set_input(soc_t *s, unsigned bank, unsigned pin, bool level);
 bool gpio_output_level(soc_t *s, unsigned bank, unsigned pin, bool *is_output);
 void uart_init(soc_t *s, device_t *d, unsigned n, uint32_t base);
+void uart_reset(soc_t *s, unsigned n);
 void saradc_init(soc_t *s, device_t *d);
 void saradc_reset(soc_t *s);
 void pwm_init(soc_t *s, device_t *d, unsigned n, uint32_t base);
 void pwm_reset(soc_t *s);
+void pwm_block_reset(soc_t *s, unsigned n);
 bool pwm_output(soc_t *s, unsigned n, unsigned ch, unsigned *high_pm, emu_time_t *pulse_ps);
 void mailbox_init(soc_t *s, device_t *d);
 void mailbox_reset(soc_t *s);
@@ -186,11 +194,13 @@ void mailbox_reset(soc_t *s);
 void soc_highram_access(soc_t *s);
 void accel_init(soc_t *s, device_t *imdct, device_t *synth, device_t *hifi);   /* accel.c */
 void accel_reset(soc_t *s);
+void accel_block_reset(soc_t *s, unsigned which);   /* registers only: 0 IMDCT36, 1 SYNTH, 2 HIFIACC */
 void dmac_init(soc_t *s, device_t *d, unsigned which);
 void dmac_reset(soc_t *s, unsigned which);
 /* hardware handshaking interface (TRM ch. 8, CFGx.HS_SEL_SRC / HS_SEL_DST = 0): the peripheral on `line` answers
  * whether it requests now; a channel without a request waits until the peripheral calls dmac_hs_request */
-enum { DMA_REQ_NONE, DMA_REQ_SINGLE, DMA_REQ_BURST };
+enum { DMA_REQ_NONE, DMA_REQ_SINGLE, DMA_REQ_BURST,
+       DMA_REQ_PACED };                          /* go on; the peripheral holds each item back itself (bus_wait) */
 typedef int (*dma_req_fn)(void *ctx);
 void dmac_hs_connect(unsigned which, unsigned line, dma_req_fn fn, void *ctx);
 void dmac_hs_request(soc_t *s, unsigned which, unsigned line, emu_time_t now);
@@ -217,6 +227,7 @@ void vop_reset(soc_t *s);
 void stub_init(soc_t *s, device_t *d, const char *name, uint32_t base, uint32_t size);
 void usbotg_init(soc_t *s, device_t *d);   /* usbotg.c; the host's side in usbotg.h */
 void usbotg_reset(soc_t *s);
+void usbotg_soft_reset(soc_t *s, bool regs);     /* a change of its reset lines; regs: the controller's own */
 void usbotg_report(soc_t *s);
 
 /* tracing helper: log an access when the device's trace bit is set */

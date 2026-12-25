@@ -401,6 +401,27 @@ void accel_init(soc_t *s, device_t *imdct, device_t *synth, device_t *hifi)
                         .write = hf_write, .trace_id = hifi->trace_id };
 }
 
+/* CRU software reset of one block: its registers and what it is doing; memories keep their contents, as RAM does
+ * [inferred: SYNTH's history and work RAM, HIFIACC's filter memories] */
+void accel_block_reset(soc_t *s, unsigned which)
+{
+    accel_t *a = &g_acc;
+    if (which == 0) {
+        event_cancel(s->emu, &a->im_ev);
+        a->im_mode = 0;
+        irq_set_core(s->emu, 1, IRQ_IMDCT, false);
+    } else if (which == 1) {
+        event_cancel(s->emu, &a->sy_ev);
+        a->sy_on = a->sy_ctl = a->sy_status = 0;
+        irq_set_core(s->emu, 1, IRQ_SYNTH, false);
+    } else {
+        memset(a->hf_reg, 0, sizeof a->hf_reg);
+        a->hf_run = false;
+        a->hf_nin = a->hf_qhead = a->hf_qtail = 0;
+        a->ape_set = -1;
+    }
+}
+
 void accel_reset(soc_t *s)
 {
     accel_t *a = &g_acc;

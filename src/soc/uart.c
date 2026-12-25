@@ -54,6 +54,13 @@ static void uart_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     }
 }
 
+void uart_reset(soc_t *s, unsigned n)
+{
+    uart_t *u = &s->uart[n];
+    flush_line(u);
+    u->lcr = u->ier = u->mcr = u->dll = u->dlh = u->scr = u->fcr = 0;
+}
+
 void uart_init(soc_t *s, device_t *d, unsigned n, uint32_t base)
 {
     uart_t *u = &s->uart[n];

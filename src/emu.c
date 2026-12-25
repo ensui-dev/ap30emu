@@ -177,6 +177,15 @@ void emu_hwwarn(emu_t *e, const char *key, const char *fmt, ...)
     }
 }
 
+/* not a hardware warning: the official firmware does it at every start (one VOP register, watchdog restarts), without harm */
+void emu_reset_store(emu_t *e, bool *noted, const char *name, uint32_t off, uint32_t v, uint32_t pc)
+{
+    if (*noted) return;
+    *noted = true;
+    emu_log(e, LOG_INFO, "%s: held in reset (CRU SOFTRST): stores to it are lost (first: 0x%08x to +0x%03x, pc 0x%08x)", name, v,
+            off, pc);
+}
+
 /* ---- interrupts, events between cores, reset ------------------------------------------- */
 void irq_set(emu_t *e, unsigned line, bool level)
 {

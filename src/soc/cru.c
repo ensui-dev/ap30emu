@@ -72,12 +72,8 @@ static void cru_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     }
     if (off == 0xC0 + 4 * 3 && ((old ^ nv) & (1u << 2)))
         soc_coreb_reset(s, nv & (1u << 2));
-    if (off == 0xC0 + 4 * 1)                      /* SOFTRST1 bits 10-12: I2C0-2 block reset */
-        for (unsigned n = 0; n < 3; n++)
-            if (nv & ~old & (1u << (10 + n))) {
-                emu_log(s->emu, LOG_DEBUG, "i2c%u: block reset (CRU SOFTRST1)", n);
-                i2c_reset(s, n);
-            }
+    if (off >= 0xC0 && off <= 0xCC)
+        soc_soft_resets(s, (off - 0xC0) / 4, old, nv);
     if (off <= 0x18)
         soc_clocks_changed(s);
     if (off == 0x20 || off == 0x0C)               /* CLKSEL3 (I2S1 clock), MODE_CON (acodec PLL select) */

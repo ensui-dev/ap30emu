@@ -134,7 +134,8 @@ static bool dma_access(dmac_t *d, uint32_t addr, int size, uint32_t *v, bool wri
         d->xc += write ? r->xstore : r->xload;
         m->bus_err = false;
         m->insn_pc = 0;
-        if (write) { if (r->dev->write) r->dev->write(r->dev->ctx, m, addr - r->dev->base, *v, size); }
+        if (write && r->dev->in_reset) emu_reset_store(d->soc->emu, &r->dev->lost_noted, r->dev->name, addr - r->dev->base, *v, 0);
+        else if (write) { if (r->dev->write) r->dev->write(r->dev->ctx, m, addr - r->dev->base, *v, size); }
         else *v = r->dev->read ? r->dev->read(r->dev->ctx, m, addr - r->dev->base, size) : 0;
         return !m->bus_err;
     }
@@ -218,13 +219,14 @@ static void step(emu_t *e, void *arg)
     unsigned tt = (c->ctl_lo >> 20) & 7, budget = 64, line = 16, mshift = 0;
     if ((tt == 2 || tt == 3) && !(c->cfg_lo & (1u << 11))) { line = (c->cfg_hi >> 7) & 15; mshift = 14; }
     else if (tt == 1 && !(c->cfg_lo & (1u << 10))) { line = (c->cfg_hi >> 11) & 15; mshift = 11; }
-    if (line < 16 && g_hs[d - g_dmac][line].fn) {
-        int r = g_hs[d - g_dmac][line].fn(g_hs[d - g_dmac][line].ctx);
-        if (r == DMA_REQ_NONE) {
-            c->waiting = true;
-            c->line = line;
-            return;
-        }
+    int r = DMA_REQ_PACED;
+    if (line < 16 && g_hs[d - g_dmac][line].fn) r = g_hs[d - g_dmac][line].fn(g_hs[d - g_dmac][line].ctx);
+    if (r == DMA_REQ_NONE) {
+        c->waiting = true;
+        c->line = line;
+        return;
+    }
+    if (r != DMA_REQ_PACED) {
         unsigned ms = (c->ctl_lo >> mshift) & 7;
         budget = r == DMA_REQ_SINGLE ? 1 : ms ? 2u << ms : 1;
     } else if (shared) {

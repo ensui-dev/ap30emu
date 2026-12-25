@@ -941,3 +941,21 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   sound part, a57f487 and d4f7f2e the folder part. The screens are compared as whole pictures with a run without the fault.
   check_munix M13a: the suspend time may be 2990 to 3050 us; one image gives 2999 to 3011, with the moment of the pull.
   check_munix T12 takes 4042 / 442 task switches a second as well: MUNIX 8930470 sleeps through each ADC conversion.
+* 2026-12-25, the blocks' software resets (prompted by a third-party firmware that holds the DMA controller in reset for
+  good, so that the RAM the loader's transfers used is safe). CRU SOFTRST0-3 [TRM ch3] acted only on I2C0-2, core B and
+  the high RAMs' infrastructure; every other bit was stored and ignored. Now setting a bit puts the block's registers at
+  their reset values and stops what it does (a DMA copy, a timer, the watchdog, a conversion, the USB pull-up); while it
+  stays set, stores to the block are lost. USB: the controller's bit and the global one reset the registers, any of the
+  three (PHY too) takes the pull-up away. The two timer channels are reset separately. Accelerators: registers only,
+  their RAMs keep their contents [inferred]. SDMMC: PWREN goes to 0 with the rest, so the card starts anew. Not
+  modelled: SRAM, boot ROM, bus matrix, SDIO (that it is the EMMC host's is a guess), the PMU bridge, core A's own.
+  Evidence: the official firmware sets most of the bits 16 ms after its start and clears each before it sets the block
+  up (HIFIYF23: display controller, SD host, timers, watchdog, I2C0), except for one store to the VOP and the watchdog's
+  restarts, which it makes with those two still held. It does so at every start and works, so a store to a held block
+  does not hang the bus; that is why a lost store is a line in the log (once per reset) and not a hardware warning. What
+  a load gives on the device is not measured; here the reset values.
+  While playing, the same firmware clears I2S1, the mailbox, the high RAMs and the bridges just before their first use and
+  resets I2S1 between two tracks. It then enables the DMA channel 166 ms before DMACR.TDE. With the bit kept across
+  the reset that went unseen; now the channel has to wait, so I2S1's transmit request (DMAC1 line 2, TRM table 2-2) is a
+  request line: nothing moves until TDE is set.
+  HIFIYF23, 20 s: the same 1,448,460,684 instructions and frame in all three modes. Test: SoftResets (tests/softrst.c).

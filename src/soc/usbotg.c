@@ -436,7 +436,7 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
 {
     usbotg_t *u = ctx;
     uint32_t r = 0, o = off & ~3u;
-    u->touched = true;
+    if (!(u->soc->cru.softrst[0] & 5)) u->touched = true;
     if (o >= 0x1000 && o < 0x11000) {            /* FIFO window: pops the receive FIFO */
         if (!u->rx_left) {
             emu_hwwarn(u->soc->emu, "usb-rx-underrun", "usb: receive FIFO read with no packet data popped "
@@ -602,7 +602,7 @@ static void usb_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
 bool usbotg_pullup(soc_t *s)
 {
     usbotg_t *u = &g_usb;
-    (void)s;
+    if (s->cru.softrst[0] & 7) return false;     /* controller, PHY or both held in reset */
     return u->touched && !(u->dctl & 2) && !(u->pcgcctl & 1);
 }
 
@@ -804,6 +804,16 @@ void usbotg_init(soc_t *s, device_t *d)
     regs_reset(u);
     d->name = "usb"; d->base = 0x60080000u; d->size = 0x40000; d->ctx = u;
     d->read = usb_read; d->write = usb_write;
+}
+
+void usbotg_soft_reset(soc_t *s, bool regs)
+{
+    usbotg_t *u = &g_usb;
+    if (regs) {
+        regs_reset(u);
+        update(u);
+    }
+    kick(u, emu_now(s->emu));                    /* the host sees the pull-up go or come */
 }
 
 void usbotg_reset(soc_t *s)

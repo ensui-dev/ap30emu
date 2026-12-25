@@ -89,6 +89,10 @@ static void timer_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size
     (void)size;
     unsigned ch = off / 0x20;
     if (ch > 1) return;
+    if (soc_in_reset(s, 0x14 + ch)) {            /* each channel has its own reset */
+        emu_reset_store(s->emu, &s->timer_lost_noted[ch], ch ? "timer1" : "timer0", off, v, c->insn_pc);
+        return;
+    }
     timer_ch_t *t = &s->timer[ch];
     switch (off & 0x1F) {
     case 0x00:
@@ -126,14 +130,18 @@ void timer_init(soc_t *s, device_t *d)
     }
 }
 
+void timer_ch_reset(soc_t *s, unsigned n)
+{
+    timer_ch_t *t = &s->timer[n];
+    s->timer_lost_noted[n] = false;
+    event_cancel(s->emu, &t->ev);
+    t->load = 0; t->ctrl = 0; t->status = 0; t->start = 0;
+    irq_set(s->emu, t->irq, false);
+}
+
 void timer_reset(soc_t *s)
 {
-    for (int i = 0; i < 2; i++) {
-        timer_ch_t *t = &s->timer[i];
-        event_cancel(s->emu, &t->ev);
-        t->load = 0; t->ctrl = 0; t->status = 0; t->start = 0;
-        irq_set(s->emu, t->irq, false);
-    }
+    for (unsigned i = 0; i < 2; i++) timer_ch_reset(s, i);
 }
 
 /* ---- WDT ---------------------------------------------------------------------------------------- */

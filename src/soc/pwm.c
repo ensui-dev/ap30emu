@@ -47,13 +47,16 @@ void pwm_init(soc_t *s, device_t *d, unsigned n, uint32_t base)
     d->read = pwm_read; d->write = pwm_write;
 }
 
+void pwm_block_reset(soc_t *s, unsigned n)
+{
+    memset(s->pwm[n].period, 0, sizeof s->pwm[n].period);
+    memset(s->pwm[n].duty, 0, sizeof s->pwm[n].duty);
+    memset(s->pwm[n].ctrl, 0, sizeof s->pwm[n].ctrl);
+}
+
 void pwm_reset(soc_t *s)
 {
-    for (int i = 0; i < 2; i++) {
-        memset(s->pwm[i].period, 0, sizeof s->pwm[i].period);
-        memset(s->pwm[i].duty, 0, sizeof s->pwm[i].duty);
-        memset(s->pwm[i].ctrl, 0, sizeof s->pwm[i].ctrl);
-    }
+    for (unsigned n = 0; n < 2; n++) pwm_block_reset(s, n);
 }
 
 /* fraction of time the output is high (per mille) and the high pulse width in ps; false if off */
