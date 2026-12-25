@@ -66,25 +66,11 @@ static void write_clusters(exb_t *x, uint32_t first, const uint8_t *buf, size_t 
     free(pad);
 }
 
-/* UTF-8 -> UTF-16 (the BMP; other characters become '_', as in the FAT32 builder); returns the length (<= 255) */
-static unsigned utf16(const char *name, uint16_t *u)
-{
-    unsigned len = 0;
-    for (const unsigned char *p = (const unsigned char *)name; *p && len < 255;) {
-        unsigned c = *p++;
-        if (c >= 0xC0 && c < 0xE0 && *p) c = ((c & 0x1F) << 6) | (*p++ & 0x3F);
-        else if (c >= 0xE0 && c < 0xF0 && p[0] && p[1]) { c = ((c & 0x0F) << 12) | ((p[0] & 0x3F) << 6) | (p[1] & 0x3F); p += 2; }
-        else if (c >= 0xF0) { while (*p >= 0x80 && *p < 0xC0) p++; c = '_'; }
-        u[len++] = (uint16_t)c;
-    }
-    return len;
-}
-
 /* one file directory entry set (File, Stream Extension, File Name x n) at e; returns the entries used */
 static unsigned put_set(exb_t *x, uint8_t *e, const char *name, bool dir, uint32_t first, uint64_t size, bool nofat)
 {
-    uint16_t u[256];
-    unsigned len = utf16(name, u), nnames = (len + 14) / 15, count = 2 + nnames;
+    uint16_t u[255];
+    unsigned len = name_utf16(name, u), nnames = (len + 14) / 15, count = 2 + nnames;
     memset(e, 0, 32 * count);
     e[0] = 0x85;                                 /* File */
     e[1] = (uint8_t)(count - 1);                 /* SecondaryCount */
@@ -143,8 +129,8 @@ static int build_dir(exb_t *x, const char *path, bool root, int depth, const uin
     }
     unsigned slots = nhead;
     for (unsigned i = 0; i < n; i++) {
-        uint16_t u[256];
-        slots += 2 + (utf16(names[i], u) + 14) / 15;
+        uint16_t u[255];
+        slots += 2 + (name_utf16(names[i], u) + 14) / 15;
     }
     uint64_t bytes = (uint64_t)slots * 32;
     uint32_t ncl = (uint32_t)((bytes + x->cbytes - 1) / x->cbytes);

@@ -462,6 +462,23 @@ int main(void)
     unlink(img); unlink(f1); unlink(f2); rmdir(sub); rmdir(tree);
 
     unlink(backing); unlink(cow); rmdir(dir);
+    {   /* file names as UTF-16 */
+        static const struct { const char *name; unsigned len; uint16_t u[8]; } nm[] = {
+            { "a\xC3\xA9\xE6\x97\xA5", 3, { 'a', 0xE9, 0x65E5 } },
+            { "\xF0\xA0\xAE\xB7\xF0\x9F\x8E\xB5.x", 6, { 0xD842, 0xDFB7, 0xD83C, 0xDFB5, '.', 'x' } },   /* two pairs */
+            { "\xE9t\xE9", 3, { 0xE9, 't', 0xE9 } },                                       /* Latin-1 */
+            { "\xC0\xAF\xED\xA0\x80", 5, { 0xC0, 0xAF, 0xED, 0xA0, 0x80 } },              /* overlong, a lone surrogate */
+            { "x\xF0\x9F\x8E", 4, { 'x', 0xF0, 0x9F, 0x8E } },                             /* cut short */
+        };
+        uint16_t u[255];
+        bool ok = true;
+        for (unsigned i = 0; i < sizeof nm / sizeof nm[0]; i++)
+            ok = ok && name_utf16(nm[i].name, u) == nm[i].len && !memcmp(u, nm[i].u, 2 * nm[i].len);
+        char ln[300];
+        memset(ln, 'n', 254);
+        memcpy(ln + 254, "\xF0\x9F\x8E\xB5", 5);
+        CHECK(ok && name_utf16(ln, u) == 254, "names: UTF-8 to UTF-16, pairs whole, other bytes as Latin-1");
+    }
     /* geometry: the FAT has an entry for every cluster (+2), and the layout fits the volume, at many sizes */
     for (unsigned bits = 16; bits <= 32; bits += 16) {
         unsigned bad = 0, n = 0;

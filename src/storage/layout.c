@@ -186,6 +186,26 @@ static int alloc_chain(fatb_t *f, uint32_t n, uint32_t *first)
     return 0;
 }
 
+unsigned name_utf16(const char *name, uint16_t u[255])
+{
+    static const uint32_t least[4] = { 0, 0x80, 0x800, 0x10000 };
+    unsigned len = 0;
+    for (const uint8_t *p = (const uint8_t *)name; *p;) {
+        unsigned more = *p >= 0xF0 && *p < 0xF8 ? 3 : *p >= 0xE0 && *p < 0xF0 ? 2 : *p >= 0xC0 && *p < 0xE0 ? 1 : 0, i = 1;
+        uint32_t c = more ? *p & (0x3Fu >> more) : *p;
+        for (; i <= more && (p[i] & 0xC0) == 0x80; i++) c = c << 6 | (p[i] & 0x3F);
+        if (i <= more || c < least[more] || c > 0x10FFFF || (more && c >= 0xD800 && c < 0xE000)) { c = *p; more = 0; }
+        if (len + (c > 0xFFFF ? 2 : 1) > 255) break;
+        if (c > 0xFFFF) {
+            u[len++] = (uint16_t)(0xD800 + ((c - 0x10000) >> 10));
+            c = 0xDC00 + ((c - 0x10000) & 0x3FF);
+        }
+        u[len++] = (uint16_t)c;
+        p += more + 1;
+    }
+    return len;
+}
+
 static uint8_t lfn_sum(const uint8_t *sn)
 {
     uint8_t s = 0;
@@ -218,15 +238,8 @@ static unsigned put_entries(uint8_t *buf, const char *name, unsigned seq, uint8_
 {
     uint8_t sn[11];
     short_name(name, seq, sn);
-    uint16_t u[260];
-    unsigned len = 0;
-    for (const unsigned char *p = (const unsigned char *)name; *p && len < 255;) {   /* UTF-8 -> UTF-16 (BMP) */
-        unsigned c = *p++;
-        if (c >= 0xC0 && c < 0xE0 && *p) c = ((c & 0x1F) << 6) | (*p++ & 0x3F);
-        else if (c >= 0xE0 && c < 0xF0 && p[0] && p[1]) { c = ((c & 0x0F) << 12) | ((p[0] & 0x3F) << 6) | (p[1] & 0x3F); p += 2; }
-        else if (c >= 0xF0) { while (*p >= 0x80 && *p < 0xC0) p++; c = '_'; }
-        u[len++] = (uint16_t)c;
-    }
+    uint16_t u[255];
+    unsigned len = name_utf16(name, u);
     unsigned nl = (len + 12) / 13, k = 0;
     uint8_t sum = lfn_sum(sn);
     for (unsigned i = nl; i >= 1; i--, k++) {

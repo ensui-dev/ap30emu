@@ -13,6 +13,10 @@
 struct fat_geom { unsigned bits, spc, rsvd, rootsec; uint32_t fatsz, clusters; };
 int fat_geometry(uint64_t vsect, unsigned bits, unsigned cluster_bytes, struct fat_geom *g, char *err, int errlen);
 
+/* A file name for a FAT / exFAT directory: UTF-8 -> UTF-16, characters above U+FFFF as surrogate pairs, at most 255 units (a
+ * pair is not split). A byte that is not part of valid UTF-8 is taken as Latin-1. Returns the length. */
+unsigned name_utf16(const char *name, uint16_t u[255]);
+
 /* MBR with one FAT16 / FAT32 partition at `part_off` sectors, formatted, label `label` (<= 11 chars) */
 int fat_make_volume(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off, unsigned bits, unsigned cluster_bytes,
                     const char *label, char *err, int errlen);

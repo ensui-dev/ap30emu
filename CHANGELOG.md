@@ -7,6 +7,12 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+### Fixed
+
+* `--sd-dir` and `--internal-dir`: emoji and other characters above U+FFFF in file names are written as a PC writes them (two
+  UTF-16 units); they were replaced by `_`. In a name that is not valid UTF-8, an accented Latin-1 letter no longer takes the
+  letters after it with it.
+
 ## [0.2.0] - 2026-12-24
 
 Music from the internal storage, timing closer to the player's, a faster JIT, and a fix for dimmed screens.

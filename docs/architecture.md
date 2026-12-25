@@ -884,3 +884,12 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   by hand and without times.
   check_munix.py now prints the emulator's version and path first; without $AP30EMU it takes build/ap30emu, which may
   be older than the sources.
+* 2026-12-24, file names on generated volumes. Characters above U+FFFF are written as surrogate pairs on FAT and exFAT (they
+  became `_`), as Windows and Linux do; both builders share one converter (name_utf16 in layout.c). A byte that is not part of
+  valid UTF-8 is taken as Latin-1 by itself. Tests: storage_test, test_internal_dir_holds_the_folder and
+  test_sd_dir_as_exfat_holds_the_folder (which also checks the exFAT name hash).
+  V1.8.3 finds and plays files whose names hold Japanese, a kanji above U+FFFF, an emoji or a combining accent, on both file
+  systems. It draws the Japanese and leaves the other three kinds of character out. MUNIX's player (d046514) lists
+  such names with one box for each character it has no glyph for, and played the one with the kanji above U+FFFF.
+  Not changed: `?`, `:` and `"` in a host file's name go onto the volume as they are, though no PC would write them there.
+  V1.8.3 plays such files.

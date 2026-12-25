@@ -1329,12 +1329,13 @@ def exfat_tree(img, part_off):
             attr = struct.unpack_from("<H", es, 4)[0]
             flags, nlen, nhash = es[33], es[35], struct.unpack_from("<H", es, 36)[0]
             first, size = struct.unpack_from("<IQ", es, 52)
-            name = b"".join(es[32 * k + 2:32 * k + 32] for k in range(2, n)).decode("utf-16-le")[:nlen]
+            name = b"".join(es[32 * k + 2:32 * k + 32] for k in range(2, n))[:2 * nlen]
             h = 0
-            for ch in name:
-                c = up.get(ord(ch), ord(ch))
+            for ch in struct.unpack("<%dH" % nlen, name):
+                c = up.get(ch, ch)
                 for byte in (c & 0xFF, c >> 8):
                     h = (((h & 1) << 15) + (h >> 1) + byte) & 0xFFFF
+            name = name.decode("utf-16-le")
             assert h == nhash, "name hash of " + name
             path = prefix + name
             if attr & 0x10:
@@ -1415,7 +1416,7 @@ class InternalDir(unittest.TestCase):
             src, img, flash = (os.path.join(d, n) for n in ("src", "t.img", "flash.img"))
             os.makedirs(os.path.join(src, "Music", "Many"))
             files = {"readme.txt": b"hello FAT\n", "empty.bin": b"", "Music/A\u00e7\u00e3o \u00e9.flac": bytes(range(256)) * 300,
-                     "Music/" + "L" * 200 + ".txt": b"long name\n"}
+                     "Music/" + "L" * 200 + ".txt": b"long name\n", "Music/\U00020bb7\u91ce \U0001f3b5.txt": b"pairs\n"}
             files.update(("Music/Many/track number %03d.txt" % i, b"%d" % i) for i in range(300))   # a folder of many clusters
             for name, data in files.items():
                 with open(os.path.join(src, name), "wb") as fh:
@@ -1426,7 +1427,7 @@ class InternalDir(unittest.TestCase):
                                             capture_output=True, text=True, errors="replace", timeout=120)
             for fs in ((), ("--internal-fs", "fat32:2K"), ("--internal-fs", "fat16"), ("--internal-fs", "fat16:32K")):
                 p = run("--internal-dir", src, *fs, "--export-emmc", flash)
-                self.assertIn("304 files from", p.stderr)
+                self.assertIn("305 files from", p.stderr)
                 self.assertEqual(fat_tree(flash, user + 0x40), host_tree(src), fs)
             for bad, why in ((("--internal-fs", "fat32:32K"), "FAT32 needs 65525"), (("--internal-fs", "fat16:64K"), "FAT16 needs 4085"),
                              (("--internal-fs", "exfat"), "--internal-fs"), (("--emmc", flash), "--emmc")):
@@ -1443,7 +1444,7 @@ class SdExfat(unittest.TestCase):
             for sub in ("Music/Album One", "Empty", "Deep/a/b/c"):
                 os.makedirs(os.path.join(src, sub))
             files = {"readme.txt": b"hello exFAT\n", "empty.bin": b"", "Music/A\u00e7\u00e3o \u00e9.txt": b"utf-8\n",
-                     "Deep/a/b/c/" + "L" * 200 + ".txt": b"long name\n"}
+                     "Deep/a/b/c/" + "L" * 200 + ".txt": b"long name\n", "Music/\U00020bb7\u91ce \U0001f3b5.txt": b"pairs\n"}
             for name, size in (("Music/Album One/01.flac", 32768), ("Music/Album One/02.flac", 32769),
                                ("Music/Album One/cover.jpg", 1234567)):
                 files[name] = bytes((i * 7 + len(name)) & 255 for i in range(size))
@@ -1457,7 +1458,7 @@ class SdExfat(unittest.TestCase):
             for fs in ("exfat", "exfat:4K", "exfat:128K"):
                 p = subprocess.run([*EMU, img, "--headless", "--until", "0.01s", "--sd-dir", src, "--sd-fs", fs,
                                     "--export-sd", card], capture_output=True, text=True, timeout=120)
-                self.assertIn("7 files from", p.stderr)
+                self.assertIn("8 files from", p.stderr)
                 self.assertEqual(exfat_tree(card, 8192), host_tree(src), fs)
                 if shutil.which("fsck.exfat"):
                     part = os.path.join(d, "part.img")
