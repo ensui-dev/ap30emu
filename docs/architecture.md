@@ -893,3 +893,35 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   such names with one box for each character it has no glyph for, and played the one with the kanji above U+FFFF.
   Not changed: `?`, `:` and `"` in a host file's name go onto the volume as they are, though no PC would write them there.
   V1.8.3 plays such files.
+* 2026-12-24, bus errors in exception entry and return. Found with a MUNIX image (M6B, d046514) whose task overran its stack
+  and ran the start-up code again with PSP = 0: the register save hit unmapped memory, which raised a fault, whose save
+  hit it again, without end (a crash of the emulator). The save and restore raised PRECISERR faults through the path of an
+  ordinary store, and where that did end, the core locked up. Now after the ARMv7-M ARM (DDI 0403E.e, B1.5.11, B1.5.12
+  and B1.5.15):
+  - entry: STKERR, BFAR unchanged, the stack pointer moved all the same. The BusFault escalates to HardFault if it is disabled
+    or not more urgent than the interrupted code; the more urgent of it and the original exception is entered, the other
+    stays pending (the manual's DerivedLateArrival; when the late arrival happens is left to the implementation, and the
+    M3's choice is not measured);
+  - return: UNSTKERR, its handler entered by tail-chaining, the stack pointer as before the return;
+  - a vector that cannot be read: HFSR.VECTTBL and a HardFault;
+  - lockup only at priority -1 and above, or when the HardFault or NMI vector itself cannot be read.
+  M6B's fault now reaches MUNIX's handler, which resets the player. Tests: five in CpuPrograms (stacking, unstacking, vectors).
+  HIFIYF23, 20 s: 1,448,460,684 instructions, the same frame, in all three modes. MUNIX fixed the overrun in 3ad6e90.
+* 2026-12-25, firmware that misbehaves, and three rules of the core. New tests/fuzz_firmware.py: programs of 3,000 random
+  register reads and writes (all peripherals and the core's own registers; half of them first turn every clock on and release
+  every reset, core B's too, which finds no program and locks up), and images with 1-64 changed halfwords, on a build with
+  the address and undefined-behaviour sanitizers. The first 1,000 runs (750 of images, 250 of registers with the clocks as
+  at reset), on a build with the entry fix above, found one error, an unaligned word written to the last priority
+  register, past the end of the priority table. Fixed, with two more differences from the core that came up in the manual on the way:
+  - unaligned accesses to registers (undefined for device memory in ARMv7-M): split into aligned bytes and halfwords, for every
+    device, instead of being handed to it whole;
+  - LDM, STM, LDRD, STRD and the exclusives fault on an unaligned address whatever CCR.UNALIGN_TRP says (DDI 0403E.e,
+    A3.2.1), before anything changes, STREX even when it would not store. They were carried out. Compiled code already left
+    such an address to the handlers;
+  - SP bits 1:0 read as zero and ignore writes (B1.4.1). MOV, ADD, SUB, loads and write-back could set them; those
+    instructions now go through a handler that clears them, and aligned immediates keep the fast one.
+  Tests: four in CpuPrograms. HIFIYF23, 20 s: 1,448,460,684 instructions and the same frame in all three modes, so it relies on
+  none of these.
+  check_munix T13: the longest flush may be as short as the panel bus needs for a frame; the bound took MUNIX's display
+  driver of 2026-12-21 for granted.
+  T11 likewise: the reads that sleep may be as quick as the spinning one, now that a driver can wake with the transfer's end.

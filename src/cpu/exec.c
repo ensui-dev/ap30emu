@@ -252,6 +252,15 @@ static void multi_wait_once(core_t *c, uint32_t a0, unsigned cnt)
     c->stall -= (cnt - 1) * w;
 }
 
+/* multiple, dual and exclusive accesses fault on an address that is not aligned, whatever CCR.UNALIGN_TRP says (ARMv7-M
+ * ARM A3.2.1). PUSH and POP cannot: bits 1:0 of SP are always 0. */
+static inline bool misaligned(core_t *c, uint32_t a, uint32_t size)
+{
+    if (!(a & (size - 1))) return false;
+    cpu_fault(c, EXC_USAGEFAULT, CFSR_UNALIGNED);
+    return true;
+}
+
 static __attribute__((noinline)) unsigned pop16(core_t *c, uint32_t hw)
 {
     uint32_t list = (hw & 0xFF) | (BIT(hw, 8) << 15);
@@ -281,6 +290,7 @@ static __attribute__((noinline)) unsigned ldm16(core_t *c, uint32_t hw)
     unsigned n = BITS(hw, 10, 8), cnt = popcount16(hw & 0xFF);
     if (!cnt) return undef(c);
     uint32_t a = c->r[n], v[8];
+    if (misaligned(c, a, 4)) return 0;
     for (unsigned i = 0; i < 8; i++)
         if (hw & (1u << i)) {
             if (!mem_read(c, a, 4, &v[i])) return 0;
@@ -702,6 +712,7 @@ static unsigned op16_18(core_t *c, uint32_t hw, uint32_t h2)
     unsigned n = BITS(hw, 10, 8), cnt = popcount16(hw & 0xFF);
     if (!cnt) return undef(c);
     uint32_t a = c->r[n];
+    if (misaligned(c, a, 4)) return 0;
     for (unsigned i = 0; i < 8; i++)
         if (hw & (1u << i)) {
             if (!mem_write(c, a, 4, c->r[i])) return 0;
@@ -811,8 +822,9 @@ static __attribute__((noinline)) unsigned ldst_multiple(core_t *c, uint32_t h1, 
     uint32_t list = h2;
     unsigned cnt = popcount16(list);
     if (op == 0 || op == 3) return undef(c);     /* SRS / RFE: not in ARMv7-M */
-    if (!cnt || n == 15 || (list & 0x2000)) return undef(c);
+    if (!cnt || n == 15 || (list & 0x2000) || (!l && (list & 0x8000))) return undef(c);
     uint32_t base = c->r[n], a = op == 1 ? base : base - 4u * cnt;
+    if (misaligned(c, a, 4)) return 0;
     uint32_t wb = op == 1 ? base + 4u * cnt : base - 4u * cnt;
     if (l) {
         uint32_t v[16], a0 = a;
@@ -834,7 +846,6 @@ static __attribute__((noinline)) unsigned ldst_multiple(core_t *c, uint32_t h1, 
         }
         return multi_cost(c, true, a - 4, 2 + cnt);
     } else {
-        if (list & 0x8000) return undef(c);
         for (unsigned i = 0; i < 15; i++)
             if (list & (1u << i)) {
                 if (!mem_write(c, a, 4, c->r[i])) return 0;
@@ -854,6 +865,7 @@ static __attribute__((noinline)) unsigned ldst_dual_excl(core_t *c, uint32_t h1,
     if (op1 == 0 && op2 == 0) {                  /* STREX */
         uint32_t a = c->r[n] + (h2 & 0xFF) * 4u;
         d = BITS(h2, 11, 8);
+        if (misaligned(c, a, 4)) return 0;       /* before the monitor is looked at */
         if (c->excl_valid) {
             if (!mem_write(c, a, 4, c->r[t])) return 0;
             c->r[d] = 0;
@@ -865,6 +877,7 @@ static __attribute__((noinline)) unsigned ldst_dual_excl(core_t *c, uint32_t h1,
     }
     if (op1 == 0 && op2 == 1) {                  /* LDREX */
         uint32_t a = c->r[n] + (h2 & 0xFF) * 4u;
+        if (misaligned(c, a, 4)) return 0;
         if (!mem_read(c, a, 4, &v)) return 0;
         c->r[t] = v;
         c->excl_valid = true;
@@ -877,6 +890,7 @@ static __attribute__((noinline)) unsigned ldst_dual_excl(core_t *c, uint32_t h1,
         uint32_t base = n == 15 ? align4(c->insn_pc + 4) : c->r[n];
         uint32_t addr = u ? base + off : base - off;
         uint32_t a = p ? addr : base;
+        if (misaligned(c, a, 4)) return 0;
         if (l) {
             uint32_t v2;
             if (!mem_read(c, a, 4, &v) || !mem_read(c, a + 4, 4, &v2)) return 0;
@@ -891,6 +905,7 @@ static __attribute__((noinline)) unsigned ldst_dual_excl(core_t *c, uint32_t h1,
     }
     if (op1 == 1 && op2 == 0) {                  /* STREXB / STREXH */
         if (op3 != 4 && op3 != 5) return undef(c);
+        if (misaligned(c, c->r[n], op3 == 4 ? 1 : 2)) return 0;
         if (c->excl_valid) {
             if (!mem_write(c, c->r[n], op3 == 4 ? 1 : 2, c->r[t])) return 0;
             c->r[d] = 0;
@@ -914,6 +929,7 @@ static __attribute__((noinline)) unsigned ldst_dual_excl(core_t *c, uint32_t h1,
             return 3;
         }
         if (op3 == 4 || op3 == 5) {              /* LDREXB / LDREXH */
+            if (misaligned(c, c->r[n], op3 == 4 ? 1 : 2)) return 0;
             if (!mem_read(c, c->r[n], op3 == 4 ? 1 : 2, &v)) return 0;
             c->r[t] = v;
             c->excl_valid = true;
@@ -1268,7 +1284,38 @@ static exec_fn resolve32(uint32_t h1, uint32_t h2)
     }
 }
 
-static exec_fn resolve(uint32_t h1, uint32_t h2, bool wide) { return wide ? resolve32(h1, h2) : op16[h1 >> 11]; }
+/* bits 1:0 of SP read as zero and ignore writes (ARMv7-M ARM B1.4.1). The instructions that may write other values there
+ * run through sp_word(), which clears them; PUSH, POP, ADD / SUB SP, #imm7 * 4 and aligned immediates cannot, and keep
+ * their own handlers. */
+static bool sp_low_bits(uint32_t h1, uint32_t h2, bool wide)
+{
+    if (!wide) return (h1 & 0xFD87) == 0x4485;   /* ADD / MOV SP, Rm */
+    exec_fn gen = resolve32(h1, h2);
+    unsigned n = h1 & 0xF;
+    if (gen == ldst_single)                      /* a load to SP; write-back by an offset that is not of words */
+        return (BIT(h1, 4) && BITS(h2, 15, 12) == 13) ||
+               (n == 13 && !BIT(h1, 7) && BIT(h2, 11) && BIT(h2, 8) && (h2 & 3));
+    if ((gen != dp_shifted && gen != dp_modimm && gen != dp_plainimm && gen != dp_register) || BITS(h2, 11, 8) != 13)
+        return false;
+    if (n == 13 && gen == dp_modimm && (BITS(h1, 8, 5) == 8 || BITS(h1, 8, 5) == 13))
+        return dc_expand_imm(h1, h2) & 3;
+    if (n == 13 && gen == dp_plainimm && (BITS(h1, 8, 4) == 0 || BITS(h1, 8, 4) == 0xA))
+        return h2 & 3;
+    return true;
+}
+
+static unsigned sp_word(core_t *c, uint32_t h1, uint32_t h2)
+{
+    unsigned cyc = ((h1 >> 11) >= 0x1D ? resolve32(h1, h2) : op16[h1 >> 11])(c, h1, h2);
+    c->r[13] &= ~3u;
+    return cyc;
+}
+
+static exec_fn resolve(uint32_t h1, uint32_t h2, bool wide)
+{
+    if (sp_low_bits(h1, h2, wide)) return sp_word;
+    return wide ? resolve32(h1, h2) : op16[h1 >> 11];
+}
 
 /* ---- specialised handlers for the decoded-instruction cache ---------------------------------------
  * Picked by resolve_fast() for common encodings. They run only outside IT blocks (instructions in an
@@ -1394,6 +1441,7 @@ static unsigned f_bl(core_t *c, uint32_t h1, uint32_t h2)
 /* the specialised handler for an encoding, or the generic one; used only outside IT blocks */
 static exec_fn resolve_fast(uint32_t h1, uint32_t h2, bool wide)
 {
+    if (sp_low_bits(h1, h2, wide)) return sp_word;
     if (!wide) {
         unsigned g = h1 >> 11;
         switch (g) {

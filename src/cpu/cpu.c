@@ -85,26 +85,23 @@ static void stall(core_t *c, uint32_t addr, const char *what)
     c->state = CORE_STALL;
 }
 
-static bool data_fault(core_t *c, uint32_t addr)
-{
-    c->bfar = addr;
-    cpu_fault(c, EXC_BUSFAULT, CFSR_PRECISERR | CFSR_BFARVALID);
-    return false;
-}
-
 static void data_vars(core_t *c)                 /* after a change of a cached region: core_t.data_var */
 {
     c->data_var = (uint16_t)((c->data_wait + 2 * (c->data_base == c->fetch_base)) << 8);
     c->data2_var = (uint16_t)((c->data2_wait + 2 * (c->data2_base == c->fetch_base)) << 8);
 }
 
-static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool write)
+typedef enum { BUS_OK, BUS_ERROR, BUS_STALL } bus_result_t;
+
+/* one access; a bus error raises nothing here, *bad is its address */
+static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, bool write, uint32_t *bad)
 {
+    *bad = addr;
     region_t *r = bus_lookup(c->map, addr);
     if (!r || addr + (uint32_t)size - 1 - r->base >= r->size) {
         emu_log(c->emu, LOG_WARN, "%s: %s of unmapped 0x%08x (pc 0x%08x)", c->name, write ? "write" : "read",
                 addr, c->insn_pc);
-        return data_fault(c, addr);
+        return BUS_ERROR;
     }
     switch (r->kind) {
     case REG_RAM:
@@ -113,7 +110,7 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
             c->emu->ram_sync(c->emu, core_now(c));
         if (!ram_reachable(r->ram, r->ram_off + (addr - r->base))) {
             stall(c, addr, write ? "write" : "read");
-            return false;
+            return BUS_STALL;
         }
         if (!write)                              /* stores go through the write buffer without waiting */
             c->stall += r->ram->wait + r->xload;
@@ -138,7 +135,7 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
         }
         uint8_t *p = r->ram->data + r->ram_off + (addr - r->base);
         if (write) {
-            if (r->kind == REG_ROM) return data_fault(c, addr);
+            if (r->kind == REG_ROM) return BUS_ERROR;
             if (c->nwatch) {                     /* matched by RAM word, so a store through an alias counts */
                 uint32_t so = r->ram_off + (addr - r->base);
                 for (int i = cpu_watch_hit(c, r->ram, so, size, 0); i >= 0; i = cpu_watch_hit(c, r->ram, so, size, i + 1)) {
@@ -162,10 +159,23 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
         } else {
             *v = ram_get(p, size);
         }
-        return true;
+        return BUS_OK;
     }
     case REG_DEV: {
         device_t *d = r->dev;
+        if (addr & (uint32_t)(size - 1)) {       /* registers see aligned accesses only: the core splits an unaligned one
+                                                  * into bytes and halfwords (undefined for device memory in ARMv7-M) */
+            uint32_t all = 0;
+            for (int i = 0, n; i < size; i += n) {
+                n = ((addr + (uint32_t)i) & 1) || size - i == 1 ? 1 : 2;
+                uint32_t part = (*v >> (8 * i)) & (n == 1 ? 0xFFu : 0xFFFFu);
+                bus_result_t res = bus_try(c, addr + (uint32_t)i, n, &part, write, bad);
+                if (res != BUS_OK) return res;
+                all |= (part & (n == 1 ? 0xFFu : 0xFFFFu)) << (8 * i);
+            }
+            if (!write) *v = all;
+            return BUS_OK;
+        }
         c->bus_err = false;
         c->stall += write ? r->xstore : r->xload;
         uint32_t off = addr - d->base;
@@ -181,24 +191,37 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
         if (c->emu->trace_mask >> (d->trace_id & 63) & 1)
             emu_log(c->emu, LOG_INFO, "trace %s %s%d +0x%03x %s 0x%08x (%s pc 0x%08x)", d->name, write ? "W" : "R",
                     size * 8, off, write ? "<-" : "->", *v, c->name, c->insn_pc);
-        if (c->state == CORE_STALL) return false;
-        if (c->bus_err) return data_fault(c, addr);
-        return true;
+        if (c->state == CORE_STALL) return BUS_STALL;
+        if (c->bus_err) return BUS_ERROR;
+        return BUS_OK;
     }
     case REG_BITBAND: {
         uint32_t n = (addr - r->base) >> 2;
         uint32_t byte = r->bb_target + (n >> 3), bit = n & 7, b;
-        if (!bus_access(c, byte, 1, &b, false)) return false;
+        bus_result_t res = bus_try(c, byte, 1, &b, false, bad);
+        if (res != BUS_OK) return res;
         if (write) {
             b = (*v & 1) ? (b | (1u << bit)) : (b & ~(1u << bit));
-            return bus_access(c, byte, 1, &b, true);
+            return bus_try(c, byte, 1, &b, true, bad);
         }
         *v = (b >> bit) & 1;
-        return true;
+        return BUS_OK;
     }
     default:
-        return data_fault(c, addr);
+        return BUS_ERROR;
     }
+}
+
+/* a data access of an instruction: false after a fault or a stall */
+static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool write)
+{
+    uint32_t bad;
+    bus_result_t res = bus_try(c, addr, size, v, write, &bad);
+    if (res == BUS_ERROR) {
+        c->bfar = bad;
+        cpu_fault(c, EXC_BUSFAULT, CFSR_PRECISERR | CFSR_BFARVALID);
+    }
+    return res == BUS_OK;
 }
 
 /* Exception timing, fitted to MUNIX T10 on the device (an SVC with a BX LR handler: 26 cycles in all at 0 wait
@@ -371,28 +394,32 @@ static void lockup(core_t *c, const char *why)
     c->state = CORE_LOCKUP;
 }
 
-static void exc_entry(core_t *c, unsigned exc, uint32_t ret)
+/* A bus error while the registers of an exception are saved or restored is a BusFault of its own (ARMv7-M ARM B1.5.11-12,
+ * derived exceptions; BFAR keeps its value): the exception it is taken as, given the priority of the interrupted code or
+ * of the code returned to; 0: lockup. */
+static unsigned derived_fault(core_t *c, uint32_t bit, int prio, const char *what)
 {
-    sp_out(c);
-    uint32_t sp = using_psp(c) ? c->psp : c->msp;
-    bool align = (c->ccr & CCR_STKALIGN) && (sp & 4);
-    uint32_t frame = (sp - 0x20) & ~(align ? 4u : 0u);
-    uint32_t xp = xpsr(c) | (align ? (1u << 9) : 0);
-    uint32_t vals[8] = { c->r[0], c->r[1], c->r[2], c->r[3], c->r[12], c->r[14], ret, xp };
-    for (int i = 0; i < 8; i++)
-        if (!bus_access(c, frame + 4u * (unsigned)i, 4, &vals[i], true)) {
-            if (c->state == CORE_STALL) return;
-            lockup(c, "fault while stacking");
-            return;
-        }
-    if (using_psp(c)) c->psp = frame; else c->msp = frame;
-    uint32_t excret = c->ipsr ? 0xFFFFFFF1u : (using_psp(c) ? 0xFFFFFFFDu : 0xFFFFFFF9u);
+    c->cfsr |= bit;
+    emu_log(c->emu, LOG_WARN, "%s: %s: bus error at sp 0x%08x (pc 0x%08x)", c->name, what, using_psp(c) ? c->psp : c->msp,
+            c->insn_pc);
+    if (prio <= -1) { lockup(c, what); return 0; }
+    if ((c->shcsr & SHCSR_BUSFAULTENA) && exc_group(c, EXC_BUSFAULT) < prio) return EXC_BUSFAULT;
+    c->hfsr |= HFSR_FORCED;
+    return EXC_HARDFAULT;
+}
 
-    uint32_t vec;
-    if (!bus_access(c, (c->vtor & ~0x7Fu) + 4u * exc, 4, &vec, false)) {
-        if (c->state == CORE_STALL) return;
-        lockup(c, "vector fetch failed");
-        return;
+/* into the handler of exc, the registers saved */
+static void exc_take(core_t *c, unsigned exc, uint32_t excret)
+{
+    uint32_t vec, bad;
+    for (;;) {
+        bus_result_t res = bus_try(c, (c->vtor & ~0x7Fu) + 4u * exc, 4, &vec, false, &bad);
+        if (res == BUS_STALL) return;
+        if (res == BUS_OK) break;
+        c->hfsr |= HFSR_VECTTBL;                 /* always a HardFault, the exception stays pending */
+        if (exc == EXC_HARDFAULT || exc == EXC_NMI) { lockup(c, "vector fetch failed"); return; }
+        c->pending[exc] = true;
+        exc = EXC_HARDFAULT;
     }
     c->ipsr = exc;
     c->control &= ~2u;                           /* handler mode always uses MSP */
@@ -405,6 +432,38 @@ static void exc_entry(core_t *c, unsigned exc, uint32_t ret)
     c->active[exc] = true;
     c->excl_valid = false;
     arb_dirty(c);
+}
+
+static void exc_entry(core_t *c, unsigned exc, uint32_t ret)
+{
+    sp_out(c);
+    uint32_t sp = using_psp(c) ? c->psp : c->msp;
+    bool align = (c->ccr & CCR_STKALIGN) && (sp & 4);
+    uint32_t frame = (sp - 0x20) & ~(align ? 4u : 0u);
+    uint32_t xp = xpsr(c) | (align ? (1u << 9) : 0), bad;
+    uint32_t vals[8] = { c->r[0], c->r[1], c->r[2], c->r[3], c->r[12], c->r[14], ret, xp };
+    bus_result_t res = BUS_OK;
+    for (int i = 0; i < 8 && res == BUS_OK; i++)
+        res = bus_try(c, frame + 4u * (unsigned)i, 4, &vals[i], true, &bad);
+    if (res == BUS_STALL) return;
+    if (using_psp(c)) c->psp = frame; else c->msp = frame;   /* also after an error */
+    uint32_t excret = c->ipsr ? 0xFFFFFFF1u : (using_psp(c) ? 0xFFFFFFFDu : 0xFFFFFFF9u);
+    unsigned later = 0;
+    if (res == BUS_ERROR) {                      /* the one with the higher priority first, the other stays pending */
+        later = derived_fault(c, CFSR_STKERR, exec_priority(c, false), "saving the registers for an exception");
+        if (!later) return;
+        if (exc_group(c, later) < exc_group(c, exc)) { unsigned e = exc; exc = later; later = e; }
+    }
+    exc_take(c, exc, excret);
+    if (later) c->pending[later] = true;
+}
+
+/* interrupt lines still asserted pend again after their handler */
+static void repend_lines(core_t *c)
+{
+    for (unsigned i = 0; i < IRQ_LINES; i++)
+        if (c->irq_level[i] && !c->active[EXC_IRQ0 + i])
+            c->pending[EXC_IRQ0 + i] = true;
 }
 
 static void exc_return(core_t *c, uint32_t excret)
@@ -422,14 +481,20 @@ static void exc_return(core_t *c, uint32_t excret)
     sp_out(c);
     bool to_psp = low == 0xD;
     uint32_t frame = to_psp ? c->psp : c->msp;
-    uint32_t v[8];
+    uint32_t v[8], bad;
     unsigned stall0 = c->stall;                  /* the pops' wait states are in exc_exit_cycles (T10) */
-    for (int i = 0; i < 8; i++)
-        if (!bus_access(c, frame + 4u * (unsigned)i, 4, &v[i], false)) {
-            if (c->state == CORE_STALL) return;
-            lockup(c, "fault while unstacking");
+    for (int i = 0; i < 8; i++) {
+        bus_result_t res = bus_try(c, frame + 4u * (unsigned)i, 4, &v[i], false, &bad);
+        if (res == BUS_STALL) return;
+        if (res == BUS_ERROR) {                  /* its handler by tail-chaining, the stack pointer as it was */
+            unsigned e = derived_fault(c, CFSR_UNSTKERR, exec_priority(c, false), "restoring the registers of an exception");
+            if (!e) return;
+            c->stall = stall0 + exc_tailchain_cycles(c);
+            repend_lines(c);
+            exc_take(c, e, excret);
             return;
         }
+    }
     c->stall = stall0;
     frame += 0x20 + (((v[7] >> 9) & 1) && (c->ccr & CCR_STKALIGN) ? 4u : 0u);
     if (to_psp) c->psp = frame; else c->msp = frame;
@@ -450,10 +515,7 @@ static void exc_return(core_t *c, uint32_t excret)
     c->excl_valid = false;
     c->exit_pending = (uint8_t)exc_exit_cycles(c);   /* charged before the next instruction, or tail-chaining instead */
     fetch_reset(c);
-    /* level-sensitive lines still asserted pend again */
-    for (unsigned i = 0; i < IRQ_LINES; i++)
-        if (c->irq_level[i] && !c->active[EXC_IRQ0 + i])
-            c->pending[EXC_IRQ0 + i] = true;
+    repend_lines(c);
     arb_dirty(c);
 }
 

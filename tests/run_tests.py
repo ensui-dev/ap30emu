@@ -355,6 +355,134 @@ next:
 """)
         self.assertEqual(bkpt_imm(m), 6)
 
+    def test_accesses_that_must_be_aligned(self):
+        # multiple, dual and exclusive accesses fault without CCR.UNALIGN_TRP, before any register or memory changes
+        ops = ("ldmia.w r0, {r1, r2}", "ldmia.w r0!, {r1, r2}", "ldmdb r0!, {r1, r2}", "ldmia r0!, {r1, r2}",
+               "stmia.w r0, {r1, r2}", "stmdb r0!, {r1, r2}", "stmia r0!, {r1, r2}", "ldrd r1, r2, [r0]", "ldrd r1, r2, [r0], #8",
+               "strd r1, r2, [r0]", "ldrex r1, [r0]", "strex r3, r1, [r0]", "ldrexh r1, [r0]", "strexh r3, r1, [r0]")
+        for off in (1, 2, 3):
+            for op in ops:
+                m, st = run("  ldr r0, =0x%x\n  movs r1, #1\n  movs r2, #2\n  movs r3, #3\n  %s\n  bkpt #0\n" %
+                            (0x7100 + off, op))
+                if off == 2 and "exh" in op:
+                    self.assertEqual(bkpt_imm(m), 0, op)
+                    continue
+                self.assertEqual((st, bkpt_imm(m)), ("held", 3), op)
+                self.assertTrue(m.cfsr() & (1 << 24), op)
+                self.assertEqual([m.reg(i) for i in range(4)], [0x7100 + off, 1, 2, 3], op)
+                self.assertEqual(m.read(0x70F0, 32), bytes(32), op)
+
+    def test_sp_is_always_word_aligned(self):
+        # bits 1:0 of SP ignore writes, whatever writes them; in a loop, so that compiled code does it too
+        for op, want in (("mov sp, r0", 0x7000), ("add sp, r1", 0x7F04), ("add.w sp, sp, #3", 0x7F00),
+                         ("addw sp, sp, #7", 0x7F04), ("sub.w sp, sp, r1", 0x7EF8), ("sub.w sp, sp, #8", 0x7EF8),
+                         ("ldr sp, [r5]", 0x7000), ("ldr sp, [r5, r6]", 0x7000), ("ldr.w r3, [sp], #5", 0x7F04),
+                         ("str.w r3, [sp, #-5]!", 0x7EF8), ("itt ne\n  movne sp, r0\n  addne r7, #1", 0x7000)):
+            m, st = run("""
+  ldr r5, =0x7100
+  ldr r0, =0x7003
+  str r0, [r5]
+  movs r1, #7
+  movs r6, #0
+  mov r4, #300
+1: ldr r2, =0x7F00
+  msr msp, r2
+  cmp r4, #0            @ NE
+  %s
+  mov r2, sp
+  subs r4, #1
+  bne 1b
+  bkpt #0
+""" % op)
+            self.assertEqual((st, bkpt_imm(m), hex(m.reg(2))), ("held", 0, hex(want)), op)
+
+    def test_misaligned_multiple_in_a_loop(self):
+        # aligned until the code is compiled, then not
+        m, st = run("""
+  ldr r0, =0x7100
+  mov r4, #400
+1: ldmia.w r0, {r1, r2}
+  strd r1, r2, [r0, #16]
+  subs r4, #1
+  cmp r4, #20
+  it eq
+  addeq r0, #2
+  cmp r4, #0
+  bne 1b
+  bkpt #0
+""")
+        self.assertEqual((st, bkpt_imm(m), m.reg(4)), ("held", 3, 20))
+        self.assertTrue(m.cfsr() & (1 << 24))
+
+    def test_unaligned_access_to_registers(self):
+        # split into aligned bytes and halfwords; the last priority register has nothing after it
+        m, st = run("""
+  ldr r0, =0xE000E400
+  ldr r1, =0x40302010
+  str r1, [r0, #1]
+  ldr r2, [r0, #0]
+  ldr r3, [r0, #4]
+  ldr r4, [r0, #1]
+  mvn r1, #0
+  str r1, [r0, #61]
+  strh r1, [r0, #63]
+  ldr r5, [r0, #60]
+  bkpt #0
+""")
+        self.assertEqual((st, bkpt_imm(m)), ("held", 0))
+        mask = m.reg(5) >> 24                      # the priority bits there are
+        self.assertEqual(m.reg(5), mask * 0x01010100)
+        b = [x & mask for x in (0x10, 0x20, 0x30, 0x40)]
+        self.assertEqual(m.reg(2), b[0] << 8 | b[1] << 16 | b[2] << 24)
+        self.assertEqual(m.reg(3), b[3])
+        self.assertEqual(m.reg(4), b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24)
+
+    # Bus errors while an exception's registers are saved or restored (ARMv7-M ARM B1.5.11, B1.5.12)
+    BAD_SP = "  ldr r0, =0x30000000\n  mov sp, r0\n"          # nothing there
+
+    def check_stkerr(self, m, bit=12):
+        self.assertTrue(m.cfsr() & (1 << bit))
+        self.assertFalse(m.cfsr() & (1 << 15 | 1 << 9))         # neither BFARVALID nor PRECISERR
+
+    def test_stacking_error_is_a_hardfault(self):
+        m, st = run(self.BAD_SP + "  svc #0\n  bkpt #0\n")
+        self.assertEqual((st, bkpt_imm(m)), ("held", 3))
+        self.check_stkerr(m)
+        self.assertTrue(m.xreg("hfsr") & (1 << 30))
+        self.assertEqual(m.reg(13), 0x30000000 - 0x20)          # moved all the same
+
+    def test_stacking_error_takes_the_higher_priority_first(self):
+        for svc, bus, first in ((0x40, 0x00, 5), (0x00, 0x40, 11)):
+            m, st = run("""
+  ldr r0, =0xE000ED24
+  mov r1, #0x20000
+  str r1, [r0]          @ enable BusFault
+  ldr r0, =0xE000ED18
+  movs r1, #%d
+  strb r1, [r0, #1]     @ BusFault priority
+  movs r1, #%d
+  strb r1, [r0, #7]     @ SVCall priority
+""" % (bus, svc) + self.BAD_SP + "  svc #0\n  bkpt #0\nsvc_h:\n  bkpt #11\n", {11: "svc_h"})
+            self.assertEqual((st, bkpt_imm(m)), ("held", first))
+            self.check_stkerr(m)
+
+    def test_fault_on_a_lost_stack_ends(self):
+        # the fault, then its handler's own push at priority -1: lockup, not a fault without end
+        m, st = run(self.BAD_SP + "  udf #1\n  bkpt #0\nhard_h:\n  push {r0}\n  bkpt #9\n", {3: "hard_h"})
+        self.assertEqual(st, "lockup")
+        self.assertTrue(m.cfsr() & (1 << 12))
+
+    def test_unstacking_error_is_a_hardfault(self):
+        m, st = run("  svc #0\n  bkpt #0\nsvc_h:\n" + self.BAD_SP + "  bx lr\n", {11: "svc_h"})
+        self.assertEqual((st, bkpt_imm(m)), ("held", 3))
+        self.check_stkerr(m, 11)
+        self.assertEqual((m.reg(13), m.reg(14)), (0x30000000, 0xFFFFFFF9))   # tail-chained: nothing saved again
+
+    def test_unreadable_vectors_lock_up(self):
+        m, st = run("  ldr r0, =0xE000ED08\n  ldr r1, =0x30000000\n  str r1, [r0]\n  svc #0\n  bkpt #0\n")
+        self.assertEqual(st, "lockup")
+        self.assertTrue(m.xreg("hfsr") & (1 << 1))
+
     def test_divide_by_zero(self):
         m, st = run("  movs r0, #7\n  movs r1, #0\n  udiv r2, r0, r1\n  sdiv r3, r0, r1\n  bkpt #0\n")
         self.assertEqual((bkpt_imm(m), m.reg(2), m.reg(3)), (0, 0, 0))

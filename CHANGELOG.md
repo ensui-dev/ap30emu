@@ -12,6 +12,15 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * `--sd-dir` and `--internal-dir`: emoji and other characters above U+FFFF in file names are written as a PC writes them (two
   UTF-16 units); they were replaced by `_`. In a name that is not valid UTF-8, an accented Latin-1 letter no longer takes the
   letters after it with it.
+* The emulator crashed when a firmware's stack pointer had run out of memory and an exception came. It now does what the
+  ARMv7-M manual says: the failed save is a BusFault of its own (STKERR), and the more urgent of the two is handled first.
+  The same for a failed restore on return (UNSTKERR), and for a vector that cannot be read (HFSR.VECTTBL).
+* Unaligned LDM, STM, LDRD, STRD, LDREX and STREX raise a UsageFault, as on the player's Cortex-M3; they went through, which
+  hid such a bug in a firmware.
+* The stack pointer always stays a multiple of 4: an instruction that wrote another value to it left the low bits set.
+* An unaligned access to a peripheral or core register is split into aligned ones. One to the last interrupt priority
+  register wrote past the end of a table in the emulator.
+* Input scripts: a `dump` path of more than 199 characters was cut without a word.
 
 ## [0.2.0] - 2026-12-24
 

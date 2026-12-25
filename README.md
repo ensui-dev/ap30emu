@@ -99,6 +99,8 @@ reported as `HARDWARE:` in the log and listed at exit; `--strict` makes the firs
 Developer-only: `tests/diff_unicorn.py` compares random instructions, and with `--seq K` whole sequences run
 through the production run loop, against Unicorn (install it in a local `.venv`, see the script);
 `tests/jit_loops.py [LOOPS [SEED]]` compares the JIT with the interpreter on random loops, cycles included;
+`tests/fuzz_firmware.py` runs firmware that misbehaves (random register accesses, damaged images), best on a build with
+the address and undefined-behaviour sanitizers;
 `tests/bench.py` measures interpreter speed (MIPS), `tests/bench_ir.py` its cost in host instructions per emulated
 instruction (valgrind; deterministic); `tools/icount.c` counts the host instructions of any run with the CPU's
 counter (Linux; deterministic, native speed). See [docs/architecture.md](docs/architecture.md).

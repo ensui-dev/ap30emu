@@ -170,7 +170,7 @@ typedef struct sitem {
     emu_time_t t;
     int kind, action, arg;
     emu_time_t dur;                              /* S_BATTERY: ramp length (0 = a step) */
-    char path[200];
+    char path[220];                              /* as long as a word of the script */
 } sitem_t;
 
 struct script {

@@ -797,9 +797,10 @@ def check_t10(munix):
 
 def check_t11(munix):
     """T11: read rates of both storage devices by command size (KiB/s) against the device's run (MUNIX
-    tests/results/2026-12-21-t11-ap30.toml). The driver sleeps in 200 us steps while a transfer runs, so the small
-    reads land on whole steps that also depend on what else wakes the CPU (the device ran an older image): 12 %; the
-    spinning row is the plain transfer time: 1 %."""
+    tests/results/2026-12-21-t11-ap30.toml). The last row, spinning, is the plain transfer time: 1 %. In
+    the others the task sleeps while a transfer runs. The device's driver did so in steps of 200 us, so its small reads
+    landed on whole steps: at most 12 % slower. Later drivers wake with the transfer's end and are quicker, but never
+    quicker than spinning."""
     device = {"INTERNAL": (8000, 16000, 18287, 19350, 19696), "MICROSD": (4007, 11173, 17262, 19722, 19940)}
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "p.png")
@@ -809,7 +810,8 @@ def check_t11(munix):
     for name, want in device.items():
         part = text[text.find(name):] if name in text else ""
         rows = [int(m) for m in re.findall(r"^\d+ SECT.* (\d+)$", part, re.M)[:5]]
-        if len(rows) != 5 or any(abs(g - w) > w * (0.01 if i == 4 else 0.12) for i, (g, w) in enumerate(zip(rows, want))):
+        if len(rows) != 5 or abs(rows[4] - want[4]) > want[4] * 0.01 or \
+                any(not w * 0.88 <= g <= rows[4] * 1.01 for g, w in zip(rows[:4], want)):
             bad.append("%s %s (device %s)" % (name, rows, list(want)))
         else:
             device[name] = rows
@@ -839,8 +841,9 @@ def check_t12(munix):
 
 def check_t13(munix):
     """T13: the display service (full frames by DMA from a frame buffer) and direct drawing, one frame per panel period
-    each. The device (MUNIX tests/results/2026-12-21-t13-ap30.toml): 60 fps in both, no flush over 4867 us. FREE, the
-    rounds of an idle-priority loop, depends on the image's version: only the order of the two modes is checked."""
+    each. The device (MUNIX tests/results/2026-12-21-t13-ap30.toml): 60 fps in both, no flush over 4867 us. Later versions
+    of the display service are quicker, down to the time the panel's bus needs for a frame (76,800 pixels, 4.6 ms). FREE,
+    the rounds of an idle-priority loop, depends on the version too: only the order of the two modes is checked."""
     with tempfile.TemporaryDirectory() as d:
         sc, p = os.path.join(d, "in.txt"), [os.path.join(d, n) for n in ("service.png", "direct.png")]
         with open(sc, "w") as f:
@@ -857,7 +860,7 @@ def check_t13(munix):
         if [int(r) for r, _ in rows] != list(range(12)) or len({int(b[1]) - int(a[1]) for a, b in zip(rows, rows[1:])}) != 1:
             bad.append("%s: the rows of numbers are wrong" % name)
     m = re.search(r"MAX (\d+) US", text[0])
-    if not m or not 4700 <= int(m[1]) <= 4900:
+    if not m or not 4600 <= int(m[1]) <= 4900:
         bad.append("longest flush %s us (device 4867)" % (m[1] if m else "?"))
     if not free[0] > free[1]:
         bad.append("the service leaves no more CPU than direct drawing (%d / %d)" % tuple(free))
