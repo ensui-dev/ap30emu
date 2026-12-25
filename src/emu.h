@@ -62,9 +62,9 @@ void irq_set_core(emu_t *e, unsigned core, unsigned line, bool level);   /* to o
 enum { LOG_ERR, LOG_WARN, LOG_INFO, LOG_DEBUG };
 void emu_log(emu_t *e, int level, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 /* "real hardware would corrupt / hang here": counted, listed at exit, fatal with --strict */
+void emu_hwwarn(emu_t *e, const char *key, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 /* access to a block with its bus clock off, not in reset: a hardware warning; true = the store is lost */
 bool emu_clock_off(emu_t *e, const device_t *d, uint32_t off, uint32_t v, bool write, uint32_t pc);
-void emu_hwwarn(emu_t *e, const char *key, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 /* a store to a block held in its software reset is lost: logged once per reset (*noted) */
 void emu_reset_store(emu_t *e, bool *noted, const char *name, uint32_t off, uint32_t v, uint32_t pc);
 

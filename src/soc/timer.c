@@ -152,6 +152,8 @@ void timer_clock_gate(soc_t *s, unsigned n, bool off, emu_time_t now)
         s->cru.gate[0] |= 1u << (11 + n);
         event_cancel(s->emu, &t->ev);
     } else {
+        /* (a smaller load value written meanwhile, itself a warning: from there) */
+        if (t->held > t->load) t->held = t->load;
         t->start = now - ticks_to_ps(t->load - t->held, TIMER_HZ);
         if (t->held || !(t->ctrl & 2)) timer_sched(t);
     }
