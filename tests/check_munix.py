@@ -929,8 +929,9 @@ def check_m13a(munix):
         "device 1209:0001 at high speed", "LUN 0: 442368 blocks of 512 bytes", "LUN 0: blocks 0-127 (64 KiB) in one READ",
         "LUN 1: blocks 0-127 (64 KiB) in one READ", "mass storage probe done") if log.count(w) != 2]
     pull = re.search(r"PULL.*", pulled)
-    if pull and "SUSP 3000 " not in pull.group(0):
-        bad.append("cable pull: '%s', not suspend 3000 us after the last SOF" % pull.group(0))
+    susp = re.search(r"SUSP (\d+) ", pull.group(0)) if pull else None
+    if pull and not (susp and 2990 <= int(susp.group(1)) <= 3050):    # both stamps are taken in interrupt handlers
+        bad.append("cable pull: '%s', not suspend 3 ms after the last SOF" % pull.group(0))
     if "HARDWARE" in log:
         bad.append("hardware warning")
     return not bad, "; ".join(bad) or ("the controller's registers as on the device; both disks read by the PC, again after "
