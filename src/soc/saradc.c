@@ -39,7 +39,10 @@ static void sar_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     uint32_t keep_st = (v & (1u << 6)) ? (a->ctrl & (1u << 6)) : 0;
     a->ctrl = (v & 0x2F) | keep_st;
     if (!keep_st) irq_set(a->soc->emu, 20, false);
-    if ((v & (1u << 4)) && (v & (1u << 3)))
+    if ((v & (1u << 4)) && (v & (1u << 3)) && soc_gated(a->soc, 0x0A))
+        emu_hwwarn(a->soc->emu, "clock-off-conversion", "saradc: conversion started with its clock off (CRU CLKGATE0 bit 10): "
+                   "it never ends (pc 0x%08x)", c->insn_pc);
+    else if ((v & (1u << 4)) && (v & (1u << 3)))
         event_schedule(a->soc->emu, &a->ev, core_now(c) + CONV_PS);
 }
 

@@ -134,8 +134,9 @@ static bool dma_access(dmac_t *d, uint32_t addr, int size, uint32_t *v, bool wri
         d->xc += write ? r->xstore : r->xload;
         m->bus_err = false;
         m->insn_pc = 0;
+        bool lost = r->dev->clock_off && emu_clock_off(d->soc->emu, r->dev, addr - r->dev->base, *v, write, 0);
         if (write && r->dev->in_reset) emu_reset_store(d->soc->emu, &r->dev->lost_noted, r->dev->name, addr - r->dev->base, *v, 0);
-        else if (write) { if (r->dev->write) r->dev->write(r->dev->ctx, m, addr - r->dev->base, *v, size); }
+        else if (write) { if (r->dev->write && !lost) r->dev->write(r->dev->ctx, m, addr - r->dev->base, *v, size); }
         else *v = r->dev->read ? r->dev->read(r->dev->ctx, m, addr - r->dev->base, size) : 0;
         return !m->bus_err;
     }
@@ -191,7 +192,7 @@ static void step(emu_t *e, void *arg)
     (void)e;
     if (!c->active) return;
     if (c->ending) { c->ending = false; finish(c, false); return; }
-    if (c->cfg_lo & (1u << 8)) {                 /* suspended: check again later */
+    if ((c->cfg_lo & (1u << 8)) || soc_gated(d->soc, d == &g_dmac[0] ? 0x7D : 0x4B)) {   /* suspended or no clock: later */
         event_schedule(d->soc->emu, &c->ev, t + 10 * PS_PER_US);
         return;
     }

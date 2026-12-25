@@ -1335,6 +1335,31 @@ class SoftResets(unittest.TestCase):
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class ClockGates(unittest.TestCase):
+    def test_a_block_without_its_clock(self):
+        # CRU CLKGATE: stores to a block without its bus clock are lost, with a hardware warning; timer, watchdog and
+        # DMA copy stand still and go on, the ADC does not convert; the same from a state saved while a timer stands
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "clkgate.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img, st = os.path.join(d, "t.img"), os.path.join(d, "s.state")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            logs = []
+            for args in (["--until", "60ms", "--save-state", "3ms:" + st], ["--until", "57ms", "--load-state", st]):
+                p = subprocess.run([*EMU, img, "--headless", "--watch", "0x03080000"] + args, capture_output=True,
+                                   text=True, timeout=120)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                results = re.findall(r"watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)
+                self.assertEqual(results[-1:], ["0x00000001"], p.stderr[-3000:])
+                self.assertNotIn("system reset", p.stderr)
+                logs.append(p.stderr)
+        self.assertIn("HARDWARE: pwm0: its bus clock is off (CRU CLKGATE): the store of 0x00000037 to +0x004 is lost", logs[0])
+        self.assertIn("HARDWARE: saradc: conversion started with its clock off", logs[0])
+        counts = [re.findall(r"coreA: .* (\d+) instructions", x) for x in logs]
+        self.assertTrue(counts[0] and counts[0] == counts[1], counts)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class Usb(unittest.TestCase):
     def test_pc_enumerates_and_reads_a_mass_storage_device(self):
         body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))

@@ -959,3 +959,16 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   the reset that went unseen; now the channel has to wait, so I2S1's transmit request (DMAC1 line 2, TRM table 2-2) is a
   request line: nothing moves until TDE is set.
   HIFIYF23, 20 s: the same 1,448,460,684 instructions and frame in all three modes. Test: SoftResets (tests/softrst.c).
+* 2026-12-25, the blocks' clock gates. CRU CLKGATE0-9 [TRM ch3] acted only on the high RAMs and core B's mailbox signals.
+  With its bus clock off (hclk_x, pclk_x) a block now takes no store, and any access to it is a hardware warning
+  (clock-off-NAME). Timer 0 / 1 and the watchdog stand still while their clock is off and go on from there, a DMA
+  controller likewise, I2S1 and the card hosts have no output clock, the SAR-ADC does not convert. What a load gives is
+  not measured; here the register. Not modelled: gates of whole branches, of the RAM banks in PD_LOGIC and of core A, and
+  the VOP, USB and the accelerators stopping halfway.
+  Basis for the warning, counted before anything was modelled: four official versions (start, playback, USB), one
+  third-party firmware and all MUNIX images. The official ones touch a gated block only where they also hold it in
+  reset (a watchdog restart 0.67 s after the start, I2S0 between two tracks) and go on, so that alone does not hang the
+  bus and gives the reset's log line instead; the others never do. None of them gives a warning now.
+  The TRM's register table and its clock diagram number three gates differently (timer 0 / 1, SAR-ADC: 11, 12, 10 against
+  12, 13, 11). The official firmware opens bit 11 4 ms before it starts timer 0, and 13 is the PMU bus clock in both:
+  the table is right. HIFIYF23, 20 s: 1,448,460,684 instructions, the same frame. Test: ClockGates (tests/clkgate.c).

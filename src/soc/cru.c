@@ -78,6 +78,8 @@ static void cru_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         soc_clocks_changed(s);
     if (off == 0x20 || off == 0x0C)               /* CLKSEL3 (I2S1 clock), MODE_CON (acodec PLL select) */
         soc_audio_clock_changed(s);
+    if (off >= 0x80 && off <= 0xA4 && old != nv)
+        soc_clock_gates(s, (off - 0x80) / 4, old, nv, core_now(c));
     if ((off >= 0x80 && off <= 0xA4) || (off >= 0xC0 && off <= 0xCC))
         soc_highram_access(s);
 }

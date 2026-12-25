@@ -73,7 +73,7 @@ static void warn_once(mshc_t *m, unsigned slot, const char *key, const char *msg
 /* card clock in Hz; 0 = stopped */
 static uint64_t card_hz(mshc_t *m)
 {
-    if (!(m->clkena & 1)) return 0;
+    if (!(m->clkena & 1) || soc_gated(m->soc, m->which ? 0x19 : 0x18)) return 0;
     const cru_t *r = &m->soc->cru;
     uint32_t sel = r->clksel[7];
     unsigned div = m->which ? (sel >> 8) & 31 : sel & 31;

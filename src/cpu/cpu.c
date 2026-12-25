@@ -179,9 +179,10 @@ static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, boo
         c->bus_err = false;
         c->stall += write ? r->xstore : r->xload;
         uint32_t off = addr - d->base;
+        bool lost = d->clock_off && emu_clock_off(c->emu, d, off, *v, write, c->insn_pc);
         if (write) {
             if (d->in_reset) emu_reset_store(c->emu, &d->lost_noted, d->name, off, *v, c->insn_pc);
-            else if (d->write) d->write(d->ctx, c, off, *v, size);
+            else if (d->write && !lost) d->write(d->ctx, c, off, *v, size);
             for (unsigned i = 0; i < c->nwatch; i++)   /* a register: every write (reading back could have effects) */
                 if (addr <= c->watch[i] + 3 && addr + (uint32_t)size > c->watch[i])
                     emu_log(c->emu, LOG_INFO, "%s: watch 0x%08x: %s write%d of 0x%08x at 0x%08x by pc 0x%08x lr 0x%08x",

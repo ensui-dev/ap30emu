@@ -58,6 +58,8 @@ static uint64_t mclk_hz(soc_t *s, emu_time_t now, bool *locked)
     uint32_t sel = s->cru.clksel[3];
     unsigned src = (sel >> 8) & 3, div = (sel & 0x7F) + 1;
     *locked = true;
+    /* gates: clk_i2s1 behind the source select, clk_i2s1_src before the divider (the 12 MHz source bypasses it) */
+    if (soc_gated(s, 0x13) || (src != 2 && soc_gated(s, 0x10))) return 0;
     double in;
     if (src == 2) in = 12e6;
     else {
@@ -361,9 +363,11 @@ void soc_audio_clock_changed(soc_t *s)
     i2s_t *i = &g_i2s;
     if (!i->running) return;
     double old = i->fs;
+    bool had = i->period != 0;
     advance(i, emu_now(s->emu));
     compute_rate(i, emu_now(s->emu));
     serial_clock(i, emu_now(s->emu));
+    if (i->period && !had) { i->t_next = emu_now(s->emu) + i->period; schedule(i, emu_now(s->emu)); }   /* runs again */
     if (i->fs != old)
         emu_log(s->emu, LOG_DEBUG, "I2S1: clock changed while running: %.1f -> %.1f Hz", old, i->fs);
 }

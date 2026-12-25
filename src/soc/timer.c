@@ -30,9 +30,14 @@ static emu_time_t ticks_to_ps(uint64_t ticks, uint64_t hz)
 }
 
 /* ---- TIMER ---------------------------------------------------------------------------------- */
+/* clk_timer0 / 1: CRU gate ids 0x0B / 0x0C [TRM's register table; the official firmware opens 0x0B before it starts
+ * timer 0. The TRM's clock diagram numbers them one higher] */
+static bool timer_gated(const timer_ch_t *t) { return soc_gated(t->soc, 0x0B + (unsigned)(t - t->soc->timer)); }
+
 static uint64_t timer_cur(timer_ch_t *t, emu_time_t now)
 {
     if (!(t->ctrl & 1)) return t->load;
+    if (timer_gated(t)) return t->held;
     uint64_t n = ticks_since(t->start, now, TIMER_HZ);
     if (n <= t->load) return t->load - n;
     if (t->ctrl & 2) return 0;                   /* user mode: stays at zero */
@@ -49,7 +54,7 @@ static void timer_sched(timer_ch_t *t)
 {
     emu_t *e = t->soc->emu;
     event_cancel(e, &t->ev);
-    if (!(t->ctrl & 1)) return;
+    if (!(t->ctrl & 1) || timer_gated(t)) return;
     event_schedule(e, &t->ev, t->start + ticks_to_ps(t->load, TIMER_HZ));
 }
 
@@ -105,7 +110,13 @@ static void timer_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size
     case 0x10: {
         bool was = t->ctrl & 1;
         t->ctrl = v & 7;
-        if ((t->ctrl & 1) && !was) t->start = core_now(c);
+        if ((t->ctrl & 1) && !was) {
+            t->start = core_now(c);
+            t->held = t->load;
+            if (timer_gated(t))
+                emu_hwwarn(s->emu, ch ? "clock-off-timer1" : "clock-off-timer0", "timer%u: enabled with its clock off "
+                           "(CRU CLKGATE0 bit %u): it does not count (pc 0x%08x)", ch, 11 + ch, c->insn_pc);
+        }
         timer_sched(t);
         timer_update_irq(t);
         break;
@@ -130,12 +141,28 @@ void timer_init(soc_t *s, device_t *d)
     }
 }
 
+/* a counter stands still while its clock is off (bit = its gate just went on or off) */
+void timer_clock_gate(soc_t *s, unsigned n, bool off, emu_time_t now)
+{
+    timer_ch_t *t = &s->timer[n];
+    if (!(t->ctrl & 1)) return;
+    if (off) {
+        s->cru.gate[0] &= ~(1u << (11 + n));     /* the value it had with the clock on */
+        t->held = timer_cur(t, now);
+        s->cru.gate[0] |= 1u << (11 + n);
+        event_cancel(s->emu, &t->ev);
+    } else {
+        t->start = now - ticks_to_ps(t->load - t->held, TIMER_HZ);
+        if (t->held || !(t->ctrl & 2)) timer_sched(t);
+    }
+}
+
 void timer_ch_reset(soc_t *s, unsigned n)
 {
     timer_ch_t *t = &s->timer[n];
     s->timer_lost_noted[n] = false;
     event_cancel(s->emu, &t->ev);
-    t->load = 0; t->ctrl = 0; t->status = 0; t->start = 0;
+    t->load = 0; t->ctrl = 0; t->status = 0; t->start = 0; t->held = 0;
     irq_set(s->emu, t->irq, false);
 }
 
@@ -151,7 +178,7 @@ static void wdt_sched(wdt_t *w)
 {
     emu_t *e = w->soc->emu;
     event_cancel(e, &w->ev);
-    if (!(w->cr & 1) || !w->soc->cru.pclk_hz) return;
+    if (!(w->cr & 1) || !w->soc->cru.pclk_hz || soc_gated(w->soc, 0x8F)) return;
     event_schedule(e, &w->ev, w->start + ticks_to_ps(wdt_period(w), w->soc->cru.pclk_hz));
 }
 
@@ -171,6 +198,14 @@ static void wdt_fire(emu_t *e, void *arg)
     emu_request_reset(e, "watchdog");
 }
 
+void wdt_clock_gate(soc_t *s, bool off, emu_time_t now)
+{
+    wdt_t *w = &s->wdt;
+    if (off) w->held = now > w->start ? now - w->start : 0;
+    else w->start = now - w->held;
+    wdt_sched(w);
+}
+
 static uint32_t wdt_read(void *ctx, core_t *c, uint32_t off, int size)
 {
     soc_t *s = ctx;
@@ -181,7 +216,8 @@ static uint32_t wdt_read(void *ctx, core_t *c, uint32_t off, int size)
     case 0x04: return w->torr;
     case 0x08: {
         if (!(w->cr & 1) || !s->cru.pclk_hz) return (uint32_t)wdt_period(w);
-        uint64_t n = ticks_since(w->start, core_now(c), s->cru.pclk_hz), p = wdt_period(w);
+        uint64_t n = soc_gated(s, 0x8F) ? ticks_since(0, w->held, s->cru.pclk_hz)
+                                         : ticks_since(w->start, core_now(c), s->cru.pclk_hz), p = wdt_period(w);
         return (uint32_t)(n >= p ? 0 : p - n);
     }
     case 0x10: return w->stat;

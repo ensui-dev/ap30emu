@@ -31,6 +31,7 @@ typedef struct timer_ch {
     uint64_t load;
     uint32_t ctrl, status;
     emu_time_t start;                            /* time the counter was (re)loaded */
+    uint64_t held;                               /* where it stands while its clock is off */
     event_t ev;
     unsigned irq;
     struct soc *soc;
@@ -41,6 +42,7 @@ typedef struct wdt {
     uint32_t cr, torr, stat;
     unsigned torr_active;
     emu_time_t start;                            /* last restart */
+    emu_time_t held;                             /* time since then when its clock went off */
     bool irq_raised;
     event_t ev;
     struct soc *soc;
@@ -157,6 +159,10 @@ void soc_cross_costs(soc_t *s);                /* after a clock or an SRAM respo
 void soc_coreb_reset(soc_t *s, bool hold);
 /* the blocks' software resets, CRU SOFTRST0-3 (id = 16 * register + bit): after a write that changed SOFTRST<reg> */
 void soc_soft_resets(soc_t *s, unsigned reg, uint32_t old, uint32_t now);
+void soc_clock_gates(soc_t *s, unsigned reg, uint32_t old, uint32_t now, emu_time_t t);
+void timer_clock_gate(soc_t *s, unsigned n, bool off, emu_time_t now);
+void wdt_clock_gate(soc_t *s, bool off, emu_time_t now);
+static inline bool soc_gated(const soc_t *s, unsigned id) { return (s->cru.gate[id >> 4] >> (id & 15)) & 1; }
 static inline bool soc_in_reset(const soc_t *s, unsigned id) { return (s->cru.softrst[id >> 4] >> (id & 15)) & 1; }
 /* the boot loader's job: copy the image's sections, set the handoff state, start core A */
 bool soc_boot(soc_t *s);

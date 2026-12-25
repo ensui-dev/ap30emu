@@ -177,6 +177,22 @@ void emu_hwwarn(emu_t *e, const char *key, const char *fmt, ...)
     }
 }
 
+/* The official firmware touches a block without its clock only while it also holds it in reset (watchdog restarts, I2S0
+ * between two tracks), so elsewhere it is a forgotten clock. */
+bool emu_clock_off(emu_t *e, const device_t *d, uint32_t off, uint32_t v, bool write, uint32_t pc)
+{
+    char key[32];
+    if (d->in_reset) return write;
+    snprintf(key, sizeof key, "clock-off-%s", d->name);
+    if (write)
+        emu_hwwarn(e, key, "%s: its bus clock is off (CRU CLKGATE): the store of 0x%08x to +0x%03x is lost (pc 0x%08x)", d->name,
+                   v, off, pc);
+    else
+        emu_hwwarn(e, key, "%s: its bus clock is off (CRU CLKGATE): what a load from +0x%03x gives is not known (pc 0x%08x)",
+                   d->name, off, pc);
+    return write;
+}
+
 /* not a hardware warning: the official firmware does it at every start (one VOP register, watchdog restarts), without harm */
 void emu_reset_store(emu_t *e, bool *noted, const char *name, uint32_t off, uint32_t v, uint32_t pc)
 {

@@ -346,6 +346,40 @@ static void soft_reset_holds(soc_t *s)
     }
 }
 
+/* ---- the blocks' clock gates (CRU CLKGATE0-9, TRM ch3) ---------------------------------------------- */
+/* With its bus clock off a block takes no store [TRM: the clock stops]; that such a store does not hang the bus is what the
+ * official firmware shows for the watchdog and I2S0, both held in reset as well. The clocks a block runs on: the timers
+ * and the watchdog stand still, a DMA controller too, I2S1 and the card hosts have no output clock, the SAR-ADC does
+ * not convert. Not here: the high RAMs (soc_highram_access), core B's hclk (mailbox.c); not modelled: the gates of
+ * whole branches (hclk_logic, pclk_logic, the bus matrix and bridges), of the RAM banks in PD_LOGIC, of core A, and the
+ * VOP, USB and accelerators standing still in the middle of something. */
+static const struct { uint8_t id; const char *dev; } bus_clk[] = {
+    { 0x39, "hifiacc" }, { 0x4B, "dmac2" }, { 0x50, "pmu" }, { 0x53, "grf" }, { 0x54, "gpio2" }, { 0x6A, "usb" }, { 0x6B, "sdmmc" },
+    { 0x6C, "emmc" }, { 0x6D, "ebc" }, { 0x6E, "synth" }, { 0x6F, "sfc" }, { 0x7D, "dmac1" }, { 0x7E, "imdct" },
+    { 0x7F, "vop" }, { 0x81, "i2s0" }, { 0x82, "i2s1" }, { 0x83, "i2c0" }, { 0x84, "i2c1" }, { 0x85, "i2c2" },
+    { 0x86, "spi0" }, { 0x87, "spi1" }, { 0x88, "uart0" }, { 0x89, "uart1" }, { 0x8A, "uart2" }, { 0x8B, "uart3" },
+    { 0x8C, "uart4" }, { 0x8D, "uart5" }, { 0x8E, "timer" }, { 0x8F, "wdt" }, { 0x90, "pwm0" }, { 0x91, "pwm1" },
+    { 0x92, "mailbox" }, { 0x93, "saradc" }, { 0x94, "gpio0" }, { 0x95, "gpio1" }, { 0x96, "acodec" },
+};
+
+static void bus_clocks(soc_t *s)
+{
+    for (unsigned d = 0; d < s->ndevs; d++)
+        for (unsigned i = 0; i < sizeof bus_clk / sizeof bus_clk[0]; i++)
+            if (!strcmp(s->devs[d].name, bus_clk[i].dev)) s->devs[d].clock_off = soc_gated(s, bus_clk[i].id);
+}
+
+void soc_clock_gates(soc_t *s, unsigned reg, uint32_t old, uint32_t now, emu_time_t t)
+{
+    uint32_t ch = old ^ now;
+    bus_clocks(s);
+    if (reg == 0)
+        for (unsigned n = 0; n < 2; n++)
+            if (ch & (1u << (11 + n))) timer_clock_gate(s, n, now & (1u << (11 + n)), t);
+    if (reg == 1 && (ch & 9)) soc_audio_clock_changed(s);
+    if (reg == 8 && (ch & (1u << 15))) wdt_clock_gate(s, now & (1u << 15), t);
+}
+
 void soc_soft_resets(soc_t *s, unsigned reg, uint32_t old, uint32_t now)
 {
     if (old == now) return;
@@ -420,6 +454,7 @@ static void reset_devices(soc_t *s, bool power_on)
             s->usb_off_at_reset |= 2;
     }
     cru_reset(s);
+    bus_clocks(s);
     soft_reset_holds(s);
     soc_highram_access(s);
     grf_reset(s);
@@ -549,6 +584,6 @@ void soc_state(st_t *st, soc_t *s)
     st_bytes(st, "card present", s->card_present, sizeof s->card_present);
     st_bytes(st, "coreb noted", &s->noted_coreb_cycle, sizeof s->noted_coreb_cycle);
     st_bytes(st, "boot slot", &s->boot_slot, sizeof s->boot_slot);
-    if (st->load) soft_reset_holds(s);
+    if (st->load) { soft_reset_holds(s); bus_clocks(s); }
     if (st->load) soc_cross_costs(s);            /* the regions' costs follow the restored clocks and wait states */
 }
