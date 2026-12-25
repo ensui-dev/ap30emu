@@ -513,6 +513,8 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   at levels 5000 and 4000 (3970); check_official's APE boots pass on V1.8.3, V1.7.8, 5.0.0 and the July build. Not on a device: whether
   the hardware matches the format's maths in corner cases (saturation, 32-bit overflow of the dot product) is
   open.
+  2026-12-25: that 0 is Y (R - L) and 1 is X was read off V1.8.3 at work: with left = right, function 0 gets only zeros, with
+  left = -right function 1 does (level 2000, 6 s of noise); 0 comes first in each block, as Y does in the file.
 * 2026-12-20, exFAT cards and read latency (prompted by third-party firmware whose cover decoder re-walked a path
   every slice and ran 2-3x slower on a device with an exFAT card than emulated). src/storage/exfat.c builds exFAT volumes from
   the public specification (boot regions with checksum, one FAT holding chains only for the bitmap, up-case table and
@@ -938,3 +940,4 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   start), and the folder screen is back after the card fell silent or was pulled while a folder opened. MUNIX 6d32e36 fails the
   sound part, a57f487 and d4f7f2e the folder part. The screens are compared as whole pictures with a run without the fault.
   check_munix M13a: the suspend time may be 2990 to 3050 us; one image gives 2999 to 3011, with the moment of the pull.
+  check_munix T12 takes 4042 / 442 task switches a second as well: MUNIX 8930470 sleeps through each ADC conversion.

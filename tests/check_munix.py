@@ -823,20 +823,24 @@ def check_t11(munix):
 
 def check_t12(munix):
     """T12: wake-ups at rest in both input modes as on the device (2002 / 202 task switches, 10000 / 0 wheel samples
-    per second, 100 slow ticks), and a turn of 12 detents each way counted in LOW-WAKE without one lost."""
+    per second, 100 slow ticks), and a turn of 12 detents each way counted in LOW-WAKE without one lost. From MUNIX
+    8930470 on the input task sleeps through each ADC conversion, two switches more for each: 1000 / 100 of the key
+    ladder and 20 of the battery a second make 4042 / 442."""
     with tempfile.TemporaryDirectory() as d:
         sc, p = os.path.join(d, "in.txt"), [os.path.join(d, "%d.png" % i) for i in range(4)]
         with open(sc, "w") as f:
             f.write("5s dump %s\n5.2s tap a\n9s dump %s\n9.2s wheel +12\n11.5s dump %s\n12s wheel -12\n14.5s dump %s\n" % tuple(p))
         rc, log = run(os.path.join(munix, "build/t12/T12.IMG"), "15s", extra=["--input", sc])
         text = [screentext.screen_text(x, munix) if os.path.exists(x) else "" for x in p]
-    bad = []
-    for i, want in enumerate((("MODE FIXED", "TASK SWITCHES/S 2002", "WHEEL SAMPLES/S 10000", "EDGE IRQS/S     0"),
-                              ("MODE LOW-WAKE", "TASK SWITCHES/S 202", "WHEEL SAMPLES/S 0", "SLOW TICKS/S    100"),
+    bad, new = [], "TASK SWITCHES/S 4042" in text[0]
+    for i, want in enumerate((("MODE FIXED", "TASK SWITCHES/S %d" % (4042 if new else 2002), "WHEEL SAMPLES/S 10000", "EDGE IRQS/S     0"),
+                              ("MODE LOW-WAKE", "TASK SWITCHES/S %d" % (442 if new else 202), "WHEEL SAMPLES/S 0", "SLOW TICKS/S    100"),
                               ("WHEEL DETENTS 12  INVALID 0",), ("WHEEL DETENTS 0  INVALID 0",))):
         bad += ["page %d lacks '%s'" % (i + 1, w) for w in want if w not in text[i]]
-    return not bad, "; ".join(bad) or ("at rest 2002 / 202 task switches and 10000 / 0 wheel samples per second as on "
-                                       "the device; 12 detents each way, none lost")
+    switches = "4042 / 442 task switches (the ADC reads sleep; no device run yet)" if new else \
+        "2002 / 202 task switches as on the device,"
+    return not bad, "; ".join(bad) or ("at rest %s and 10000 / 0 wheel samples per second; 12 detents each way, none lost" %
+                                       switches)
 
 
 def check_t13(munix):
