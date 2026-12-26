@@ -26,6 +26,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * An unaligned access to a peripheral or core register is split into aligned ones. One to the last interrupt priority
   register wrote past the end of a table in the emulator.
 * Input scripts: a `dump` path of more than 199 characters was cut without a word.
+* `--watch` changed the timing a little: with the SRAMs' extra response cycle on (system clock from 180 MHz), a load of several
+  registers took that cycle for each word, not once. A run with `--watch` now takes the same cycles as one without.
 
 ## [0.2.0] - 2026-12-24
 

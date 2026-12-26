@@ -1254,8 +1254,34 @@ WATCH_ALIAS = """
 """
 
 
+# loads of several registers with SYSRAM0's extra response cycle on
+WATCH_TIMING = """
+  ldr r4, =0x50010000          @ GRF
+  ldr r1, =0x10001000
+  str r1, [r4, #0xC4]          @ GRF_INTER_CON0 bit 12: one more response cycle for SYSRAM0
+  ldr r0, =0x03020000
+1:ldmia r0, {r1, r2, r3, r5}
+  push {r1, r2, r3}
+  pop {r1, r2, r3}
+  ldmdb r0, {r1, r2}
+  b 1b
+"""
+
+
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Watch(unittest.TestCase):
+    def test_watching_does_not_change_the_timing(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(WATCH_TIMING))
+            counts = []
+            for args in ([], ["--no-jit"], ["--watch", "0x03080000"], ["--watch", "0x03080000", "--no-jit"]):
+                p = subprocess.run([*EMU, img, "--headless", "--until", "0.02s"] + args, capture_output=True, text=True,
+                                   timeout=120)
+                counts.append(re.findall(r"coreA: .* (\d+) instructions", p.stderr))
+            self.assertTrue(counts[0] and all(c == counts[0] for c in counts), counts)
+
     def test_alias_store_and_device_register(self):
         with tempfile.TemporaryDirectory() as d:
             img = os.path.join(d, "t.img")

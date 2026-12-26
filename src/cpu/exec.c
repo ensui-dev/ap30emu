@@ -248,7 +248,12 @@ static void multi_wait_once(core_t *c, uint32_t a0, unsigned cnt)
     unsigned w;
     if (c->data_size && bytes <= c->data_size && o <= c->data_size - bytes) w = c->data_wait;
     else if (c->data2_size && bytes <= c->data2_size && o2 <= c->data2_size - bytes) w = c->data2_wait;
-    else return;
+    else if (c->nwatch) {                        /* --watch keeps every region off the inline paths: same cost */
+        const region_t *r = bus_lookup(c->map, a0);
+        if (!r || (r->kind != REG_RAM && r->kind != REG_ROM) || r->ram->gated_banks || (r->xload | r->xstore) ||
+            a0 - r->base > r->size - bytes) return;
+        w = r->ram->wait;
+    } else return;
     c->stall -= (cnt - 1) * w;
 }
 
