@@ -331,7 +331,7 @@ static void data_tick(emu_t *e, void *arg)
         }
         if (m->data_dir == DATA_WRITE) {
             m->data_busy = true;                 /* programming: DAT0 low */
-            event_schedule(e, &m->busy_ev, e->now + dt + 250 * PS_PER_US);   /* [?] SD-NAND program time */
+            event_schedule(e, &m->busy_ev, e->now + dt + sdcard_prog_us(c) * PS_PER_US);
         } else if (dma_mode(m) && m->fcount) {
             m->dto_wait = true;                  /* DMA mode: data transfer over once the DMAC emptied the FIFO */
         } else {
@@ -396,7 +396,8 @@ static void cmd_done(emu_t *e, void *arg)
     if (idx == 0) m->identified = false;
     if (busy) {
         m->data_busy = true;
-        event_schedule(e, &m->busy_ev, e->now + 20 * PS_PER_US);
+        emu_time_t end = e->now + 20 * PS_PER_US;    /* a stop doesn't shorten the programming still running */
+        if (!event_queued(&m->busy_ev) || m->busy_ev.when < end) event_schedule(e, &m->busy_ev, end);
     }
     if (data && rt != RESP_NONE && dd != DATA_NONE && ((cmd >> 10) & 1) != (dd == DATA_WRITE)) {
         /* CMD bit 10 read_write sets the direction the controller moves data in (TRM ch. 10 CMD): a read command
@@ -494,12 +495,19 @@ static uint32_t mshc_read(void *ctx, core_t *c, uint32_t off, int size)
     }
 }
 
+/* the card lost power: it releases DAT0 */
+static void busy_cancel(mshc_t *m)
+{
+    event_cancel(m->soc->emu, &m->busy_ev);
+    m->data_busy = false;
+}
+
+/* the controller's state machines; a card that is programming goes on and holds DAT0 low */
 static void mshc_reset_state(mshc_t *m)
 {
     event_cancel(m->soc->emu, &m->cmd_ev);
     event_cancel(m->soc->emu, &m->data_ev);
-    event_cancel(m->soc->emu, &m->busy_ev);
-    m->cmd_busy = m->data_active = m->data_busy = m->dto_wait = m->drto_wait = false;
+    m->cmd_busy = m->data_active = m->dto_wait = m->drto_wait = false;
     m->fhead = m->fcount = 0;
     m->cmd &= ~(1u << 31);
 }
@@ -521,7 +529,7 @@ static void mshc_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         bool was = m->pwren & 1;
         m->pwren = v;
         sdcard_t *k = card(m);
-        if (was && !(v & 1) && k) { sdcard_power_cycle(k); m->identified = false; }
+        if (was && !(v & 1) && k) { sdcard_power_cycle(k); busy_cancel(m); m->identified = false; }
         break;
     }
     case 0x08: m->clkdiv = v; break;
@@ -569,6 +577,7 @@ void mshc_reset(soc_t *s, unsigned which)
 {
     mshc_t *m = &g_mshc[which];
     mshc_reset_state(m);
+    busy_cancel(m);
     m->ctrl = m->pwren = m->clkdiv = m->clksrc = m->clkena = m->ctype = m->intmask = m->cmdarg = m->cmd = 0;
     m->tmout = 0xFFFFFF40u;
     m->blksiz = m->bytcnt = 0x200;

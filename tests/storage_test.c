@@ -268,6 +268,46 @@ int main(void)
     disk_read(d, 11, sect, 1);
     CHECK(((rd(0x30) >> 9) & 15) == 4 && sect[127] == 0xCA0000FFu, "CMD25: tran after the busy, both blocks written");
 
+    /* --internal-write-busy: every third write command programs longer; neither CMD12 nor a controller reset ends it */
+    card.busy_us = 700;
+    card.long_us = 9000;
+    card.long_every = 3;
+    card.write_cmds = 0;
+    unsigned took[6];
+    for (unsigned k = 0; k < 6; k++) {
+        wr(0x44, 0xFFFF);
+        wr(0x20, 512);
+        cmd(24, 50 + k, RESP | DATA | WRITE);
+        push_words(128, 0xF0000000u);
+        while (!(rd(0x48) & (1u << 9))) run_us(2);
+        emu_time_t t0 = e->now;
+        while (rd(0x48) & (1u << 9)) run_us(10);
+        took[k] = (unsigned)((e->now - t0) / PS_PER_US);
+    }
+    bool as_set = true;
+    for (unsigned k = 0; k < 6; k++) {
+        unsigned want = k % 3 == 2 ? 9000 : 700;
+        if (took[k] < want || took[k] > want + 60) as_set = false;
+    }
+    CHECK(as_set, "write busy: 700 us, 9 ms for every third write command");
+    for (unsigned k = 0; k < 2; k++) {
+        card.write_cmds = 2;
+        wr(0x44, 0xFFFF);
+        wr(0x20, 1024);
+        cmd(25, 60, RESP | DATA | WRITE);
+        push_words(256, 0xF1000000u);
+        while (!(rd(0x48) & (1u << 9))) run_us(2);
+        emu_time_t t0 = e->now;
+        if (k) wr(0x00, 1);                      /* controller reset */
+        cmd(12, 0, RESP | STOP);
+        while (rd(0x48) & (1u << 9)) run_us(10);
+        cmd(13, rca << 16, RESP);
+        CHECK((e->now - t0) / PS_PER_US >= 9000 && ((rd(0x30) >> 9) & 15) == 4,
+              k ? "write busy: a controller reset doesn't end it" : "write busy: CMD12 doesn't shorten it");
+    }
+    card.busy_us = 250;
+    card.long_every = 0;
+
     /* a write command sent without CMD bit 10: no data moves, data read timeout, a warning */
     wr(0x44, 0xFFFF);
     wr(0x20, 512);
@@ -314,6 +354,19 @@ int main(void)
     wr(0x44, 0xFFFF);
     cmd(17, 30, RESP | DATA);
     CHECK(read_words(buf, 128) == 0 && buf[127] == 0xD000007Fu, "ECC: the sector before it reads normally");
+    /* the host gives up before its data timeout: the card is ready for the next command all the same */
+    wr(0x44, 0xFFFF);
+    wr(0x14, 0xFFFFFF40);
+    cmd(17, 31, RESP | DATA);
+    run_us(100);
+    CHECK(!(rd(0x44) & 8), "ECC: the host's data timeout still runs");
+    wr(0x00, rd(0x00) | 6);
+    run_us(10);
+    wr(0x44, 0xFFFF);
+    uint32_t r30 = cmd(17, 30, RESP | DATA);
+    CHECK(!(r30 & (1u << 8)) && read_words(buf, 128) == 0 && buf[127] == 0xD000007Fu,
+          "ECC: a CMD17 after giving up early on the torn sector is answered");
+    wr(0x14, 0x00100040);
     wr(0x44, 0xFFFF);
     cmd(24, 31, RESP | DATA | WRITE);
     push_words(128, 0xE1000000u);

@@ -727,7 +727,9 @@ def check_m12b(munix):
     the first boot commit's record (+10: the store must open fresh and see the torn slot), one inside a loop commit's
     record (+16: open OK, the torn slot seen, THEME and COUNTER kept), one at a commit boundary (+0: open OK, nothing
     torn). Every boot: never IO ERROR / READ-ONLY, BOOTS counting, COUNTER never going back, BELOW / ABOVE SAME; then
-    the guard probe refused with the sector the same; every write inside the area, no hardware warning."""
+    the guard probe refused with the sector the same; every write inside the area, no hardware warning.
+    Then 100 timed commits with --internal-write-busy set to the times of the device's flash (measured on 2026-12-27:
+    fastest 1.13-1.14 ms, longest 94.6-95.3 ms, average 5.3 ms over 100 commits, 6.2-6.5 ms over 200-1370)."""
     img = os.path.join(munix, "build/m12b/M12B.IMG")
     a = 10                                       # inside the first boot commit
     b = a + 1024 + 1024 + 300 * 1024 + 16        # boot commit, the theme commit (A), 300 loop commits, +16
@@ -744,6 +746,10 @@ def check_m12b(munix):
         end = screentext.screen_text(os.path.join(d, "end.png"), munix) if os.path.exists(os.path.join(d, "end.png")) else ""
         with open(wl) as f:
             runs = [l.split() for l in f if not l.startswith("#") and len(l.split()) == 4]
+        with open(sc, "w") as f:
+            f.write("2s tap down\n6s dump %s\n" % os.path.join(d, "busy.png"))
+        rc2, log2 = run(img, "6.1s", extra=["--input", sc, "--internal-write-busy", "755:94600:18"])
+        busy = screentext.screen_text(os.path.join(d, "busy.png"), munix) if os.path.exists(os.path.join(d, "busy.png")) else ""
     after = lambda t: text.get("f%06d.png" % (int(t / 0.5) + 4), "")    # noqa: E731  (~2 s after the reboot)
     before = lambda t: text.get("f%06d.png" % (int(t / 0.5) - 1), "")   # noqa: E731
     bad = []
@@ -770,9 +776,14 @@ def check_m12b(munix):
     outside = [r for r in runs if r[1] != "internal" or not (0x83800 <= int(r[2], 16) and int(r[2], 16) + int(r[3]) <= 0x83840)]
     if outside or "HARDWARE" in log:
         bad.append("%d writes outside 0x83800-0x8383F%s" % (len(outside), ", hardware warning" if "HARDWARE" in log else ""))
+    m = re.search(r"COMMIT US MIN (\d+) AVG (\d+) MAX (\d+) N 100", busy)
+    us = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    if not (1100 <= us[0] <= 1170 and 5000 <= us[1] <= 6500 and 94300 <= us[2] <= 95600) or "HARDWARE" in log2:
+        bad.append("with the device's write times: commits of %d / %d / %d us (min / average / max)" % us)
     return not bad, "; ".join(bad) or ("3 power cuts (in the boot commit, inside a record, at a boundary): fresh then OK "
                                        "opens, torn slots seen, BOOTS 1-3, THEME and COUNTER kept; guard refused; "
-                                       "%d write commands, all inside the area" % len(runs))
+                                       "%d write commands, all inside the area; with the device's write times "
+                                       "commits of %d / %d / %d us" % ((len(runs),) + us))
 
 
 def check_t10(munix):

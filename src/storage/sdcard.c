@@ -23,6 +23,7 @@ void sdcard_init(sdcard_t *c, const char *name, disk_t *d)
     static const uint8_t scr0[8] = { 0x02, 0x35, 0x80, 0, 0, 0, 0, 0 };   /* SD 2.0, bus widths 1 and 4 */
     memcpy(c->cid_reg, cid0, 16);
     memcpy(c->scr_reg, scr0, 8);
+    c->busy_us = 250;                            /* [?] no measurement of a microSD */
     sdcard_power_cycle(c);
 }
 
@@ -305,7 +306,9 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
         load_block(c);                           /* an unreadable first block: R1 bit 19 in this response */
         resp[0] = r1(c);
         c->data_dir = DATA_READ;
-        c->state = ST_DATA;
+        /* one unreadable block: the card is done with a CMD17 and takes the next command, however long the host still
+         * waits for the data [assumption: not measured]; a CMD18 stays in the data state until CMD12 */
+        c->state = c->ecc_fail && !c->multi ? ST_TRAN : ST_DATA;
         *data_dir = DATA_READ;
         return RESP_SHORT;
     case 24: case 25:
@@ -408,6 +411,12 @@ void sdcard_data_end(sdcard_t *c)
     c->ext_len = 0;
 }
 
+uint32_t sdcard_prog_us(sdcard_t *c)
+{
+    c->write_cmds++;
+    return c->long_every && c->write_cmds % c->long_every == 0 ? c->long_us : c->busy_us;
+}
+
 void sdcard_prog_done(sdcard_t *c)
 {
     if (c->state == ST_PRG) c->state = ST_TRAN;
@@ -416,5 +425,6 @@ void sdcard_prog_done(sdcard_t *c)
 void sdcard_state(st_t *st, sdcard_t *c)
 {
     ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk), ST_KEEP(sdcard_t, on_cut), ST_KEEP(sdcard_t, on_write),
-              ST_KEEP(sdcard_t, cb_ctx));
+              ST_KEEP(sdcard_t, cb_ctx), ST_KEEP(sdcard_t, busy_us), ST_KEEP(sdcard_t, long_us),
+              ST_KEEP(sdcard_t, long_every));
 }

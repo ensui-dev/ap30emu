@@ -65,6 +65,9 @@ static const char USAGE[] =
         "  --sd-read-latency US  microSD read access time before a command's first block, in microseconds (default:\n"
         "                      fitted to a card MUNIX M6a and T11 measured, ~0.9 / 0.73 ms per single-block read at 24 /\n"
         "                      48 MHz; 'm6a' names the default)\n"
+        "  --internal-write-busy US[:LONG:EVERY]  how long the internal flash programs after a write command, in\n"
+        "                      microseconds (default 250), and LONG for every EVERY-th write command from the start of\n"
+        "                      the run (one AP30 measured by MUNIX M12b: about 755:94600:18)\n"
         "  --sd-fs FS          file system of the built card (--sd-dir, --microsd): fat32[:CLUSTER] (default) or\n"
         "                      exfat[:CLUSTER] (cluster size such as 32K or 128K; default by card size; exFAT: files\n"
         "                      contiguous, NoFatChain)\n"
@@ -283,6 +286,7 @@ int main(int argc, char **argv)
     fs_opt_t sd_fs = { 32, 0 }, internal_fs = { 32, 0 };
     const char *internal_dir = 0;
     unsigned sd_access_us = 0;
+    unsigned wbusy[3] = { 250, 0, 0 };           /* --internal-write-busy: US, LONG, EVERY */
     const char *usb_end = "charger", *trace_devs = 0, *usbip_addr = 0;
     bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
     const char *profile_path = 0;
@@ -335,6 +339,21 @@ int main(int argc, char **argv)
             if (!strcmp(v, "m6a")) sd_access_us = 0;     /* the default since T11; kept for old command lines */
             else if ((sd_access_us = (unsigned)strtoul(v, &end, 10)) == 0 || *end || sd_access_us > 1000000)
                 return fail("--sd-read-latency: m6a or microseconds (1 to 1000000), not \"%s\"", v);
+            i++;
+        }
+        else if (!strcmp(a, "--internal-write-busy") && v) {
+            unsigned long n[3] = { 0, 0, 0 };
+            int got = 0;
+            char *end = (char *)v;
+            for (const char *p = v; got < 3 && *p >= '0' && *p <= '9'; p = end + 1) {
+                n[got++] = strtoul(p, &end, 10);
+                if (*end != ':') break;
+            }
+            if (*end || (got != 1 && got != 3) || n[0] > 1000000 || n[1] > 1000000 || n[2] > 1000000 ||
+                (got == 3 && !n[2]))
+                return fail("--internal-write-busy: US or US:LONG:EVERY (microseconds up to 1000000, EVERY from 1), "
+                            "not \"%s\"", v);
+            for (int k = 0; k < 3; k++) wbusy[k] = (unsigned)n[k];
             i++;
         }
         else if (!strcmp(a, "--sd-fs") && v) {
@@ -615,6 +634,11 @@ bad:
         cards[k].on_write = hook_write;
         if (hooks[k].ncuts) cards[k].cut_at = hooks[k].cuts[0];
         cards[k].torn_mode = (uint8_t)torn_mode;
+        if (k) {
+            cards[k].busy_us = wbusy[0];
+            cards[k].long_us = wbusy[1];
+            cards[k].long_every = wbusy[2];
+        }
         /* Read timing. The internal flash: 100 us before a command's first block (MUNIX M6a R1: CMD17 185 / 160 us at
          * 24 / 48 MHz, emulated 183 / 175) and 3.15 us between blocks (T11 at 256 sectors per command, spinning:
          * 19696 KiB/s measured, 19697 emulated). The microSD (the 512 GB

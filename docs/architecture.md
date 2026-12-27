@@ -102,8 +102,15 @@ with `--strict`):
 * SD/MMC host model (both controllers) and an SD-protocol card model for the internal SD-NAND and the microSD.
 * Writes (both controllers): CMD24 / CMD25 (+ CMD12 or auto stop) with CMD bit 10 read_write set, data from the
   TX FIFO by PIO or DMA, then the card's programming busy: STATUS bit 9 data_busy, CMD13 reporting state prg with
-  READY_FOR_DATA clear, data transfer over once DAT0 is released [?: 250 us per write command after its last block;
-  no busy between the blocks of a CMD25; no device measurement yet]. A data command whose bit 10 disagrees with the
+  READY_FOR_DATA clear, data transfer over once DAT0 is released (250 us per write command after its last block unless
+  `--internal-write-busy` says otherwise; no busy between the blocks of a CMD25 [assumption]). A CMD12 or a
+  controller reset doesn't end the programming; only a card without power releases DAT0.
+  Measured on one AP30's internal flash (MUNIX M12b, 2026-12-27; a commit = CMD25 of 2 sectors, CMD12, read back, core
+  at 48 MHz): 1.13-1.14 ms as a rule, 94.6-95.3 ms now and then, on average 6.2-6.5 ms over 200-1370 commits. The same
+  image takes 0.63 ms here with the default; `--internal-write-busy 755:94600:18` gives 1.13 / 95.0 ms, 5.8 ms on average
+  over 100 commits [fit; whether the long ones come regularly or depend on the address is not known, nor how the time splits
+  between the last block and CMD12]. The microSD's write time is not measured.
+  A data command whose bit 10 disagrees with the
   card moves no data (hardware warning `sd-cmd-direction`). The written sectors land in the overlay (`--persist`,
   `--export-sd` / `--export-emmc`); `--write-log FILE` lists each write command's sectors.
 * `--power-cut internal:N` / `sd:N` (sectors, or bytes with a `b` suffix, counted from the start of the run): the
