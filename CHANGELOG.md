@@ -26,6 +26,7 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * An unaligned access to a peripheral or core register is split into aligned ones. One to the last interrupt priority
   register wrote past the end of a table in the emulator.
 * Input scripts: a `dump` path of more than 199 characters was cut without a word.
+* More than 32 `--dump-frame` options were refused with a message about the time format; there is no limit now.
 * `--watch` changed the timing a little: with the SRAMs' extra response cycle on (system clock from 180 MHz), a load of several
   registers took that cycle for each word, not once. A run with `--watch` now takes the same cycles as one without.
 * A DMA memory copy takes 3 bus cycles a word, not 2, when it reads and writes on the same AHB master or within one RAM, as

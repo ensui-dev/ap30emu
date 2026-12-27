@@ -595,7 +595,7 @@ def check_m3b(munix):
                                                                          r["breaks"]))
     if "HARDWARE" in log or "underrun" in log:
         bad.append("log: " + "; ".join(l for l in log.splitlines() if "HARDWARE" in l or "underrun" in l)[:200])
-    # page 2: every DMA reach cell answered OK (the model gives every master every RAM: says nothing about the device)
+    # page 2: every DMA reach cell answered OK (as on the device)
     cells = re.findall(r"^(?:SYSRAM0|HIGHRAM0|HIGHRAM1|PMUSRAM) +((?:\S\S +){7}\S\S)$", pages[0], re.M)
     if len(cells) != 8 or any(set(c.split()) != {"OK"} for c in cells):
         bad.append("DMA reach: %d rows, %s" % (len(cells), [c for c in cells if set(c.split()) != {"OK"}]))

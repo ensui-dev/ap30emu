@@ -2054,6 +2054,13 @@ PAD  subs r0, #1
         self.assertEqual(rc, 1)
         self.assertIn("not understood", log)
 
+    def test_many_dump_frames(self):
+        with tempfile.TemporaryDirectory() as d:
+            names = [os.path.join(d, "%02d.png" % i) for i in range(40)]
+            extra = [x for i, n in enumerate(names) for x in ("--dump-frame", "%dms:%s" % (i + 1, n))]
+            run_script("  b .\n", "0.05s quit\n", extra=extra)
+            self.assertEqual([n for n in names if not os.path.exists(n)], [])
+
     def test_config_roundtrip_and_errors(self):
         with tempfile.TemporaryDirectory() as d:
             out = subprocess.run([*EMU, "--print-config"], capture_output=True, text=True).stdout

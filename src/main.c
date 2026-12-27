@@ -292,7 +292,8 @@ int main(int argc, char **argv)
     long long rtc_secs = -1;
     const char *config_path = 0, *input_path = 0, *emmc_path = 0, *sd_path = 0, *persist = 0, *sd_dir = 0;
     gui_opts_t go = { .zoom = 3, .overlays = 0, .speed = 1.0, .until = 0 };
-    struct { emu_time_t t; const char *path; } dumps[32], save_at = { 0, 0 };
+    struct dump { emu_time_t t; const char *path; } save_at = { 0, 0 };
+    static struct dump *dumps;                   /* one --dump-frame each: at most one per argument */
     const char *load_path = 0, *state_path = "ap30emu.state";
     int image_arg = 0;
     const char *gif_path = 0;
@@ -308,6 +309,7 @@ int main(int argc, char **argv)
     const char *write_log = 0;
     int torn_mode = SDCARD_TORN_MIX;
 
+    if (!(dumps = calloc((size_t)argc + 1, sizeof *dumps))) { perror("ap30emu"); return 1; }
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : 0;
@@ -398,7 +400,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--gpio-trace") && v) { gpio_trace = v; i++; }
         else if (!strcmp(a, "--log") && v) { logpath = v; i++; }
         else if (!strcmp(a, "--dump-on-exit") && v) { dump_exit = v; i++; }
-        else if (!strcmp(a, "--dump-frame") && v && ndumps < 32) {
+        else if (!strcmp(a, "--dump-frame") && v) {
             const char *colon = strchr(v, ':');
             char tbuf[32];
             if (!colon || (size_t)(colon - v) >= sizeof tbuf) goto bad;
