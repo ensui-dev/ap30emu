@@ -357,6 +357,23 @@ def main():
             ("USB Audio: left with B, then File Transfer works", at[1] < at[2] < at[3] and -1 not in at),
             ("USB Audio: no hardware warning", not warnings(log5) - allowed),
         ]
+        # the same mode with the PC playing a tone, and the Bluetooth module with headphones in reach
+        pc, heard = f("pc.wav"), f("usb-audio.wav")
+        write_tone(pc, 48000, 8)
+        _, log6 = run(image, d, "22.5s", "15s vbus on\n17.3s tap down\n18.2s tap a\n22s quit\n",
+                      ["--usb", "pc", "--usb-audio", pc, "--wav", heard])
+        rate, left, right = analyse(heard) if os.path.exists(heard) else (0, (0, 0), (0, 0))
+        _, log7 = run(image, d, "28s", "13s tap down\n13.6s tap right\n14.2s tap a\n15s tap a\n15.8s tap up\n16.4s tap a\n"
+                      "22s tap a\n26s bluetooth off\n27s quit\n",
+                      ["--bluetooth", "Test Cans"])
+        bt = [log7.find("bluetooth: " + w) for w in ("module ready", "scanning (1 in reach)", 'connected to "Test Cans"',
+                                                    'disconnected from "Test Cans"')]
+        checks += [
+            ("USB Audio: the PC's tone reaches the jacks",
+             rate == 48000 and abs(left[0] - 440) < 2 and abs(right[0] - 660) < 2),
+            ("Bluetooth: the headphones are found and connected", -1 not in bt and bt == sorted(bt)),
+            ("USB Audio, Bluetooth: no hardware warning", not warnings(log6 + log7) - allowed),
+        ]
     for name, good in checks:
         print("%s  %s" % ("PASS" if good else "FAIL", name))
         ok &= good

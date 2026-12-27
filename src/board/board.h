@@ -29,6 +29,11 @@ void board_set_audio_sink(board_t *b, audio_sink_fn fn, void *ctx);
 uint64_t board_audio_frames(const board_t *b, uint64_t *audible);
 void board_report(board_t *b);                 /* at exit: summaries of the board's parts (the DAC's rate check) */
 const struct cs43198 *board_dac(const board_t *b);   /* tests: the DAC's state */
+/* a character UARTn has sent, over at time t: goes to whatever is on its pins */
+void board_uart_byte(board_t *b, unsigned n, uint8_t byte, double baud, emu_time_t t);
+struct btmodule *board_bluetooth(board_t *b);
+bool board_usb_audio_frame(board_t *b, double fs, float l, float r);
+struct usbaudio *board_usbaudio(board_t *b);
 /* RTC clock fields at power-on: seconds since 1970, or -1 = host local time */
 void board_set_rtc(board_t *b, long long secs);
 void board_free(board_t *b);
@@ -80,6 +85,7 @@ void board_hang_sd(board_t *b, bool hung);
 /* the next n data blocks read from the microSD card arrive damaged (CRC error) or not at all (start bit error) */
 void board_fault_sd(board_t *b, bool no_start, unsigned n);
 void board_set_sd(board_t *b, bool inserted);
+bool board_swap_sd(board_t *b);                 /* the other card (--second-microsd) lies ready; false: none, or one is in */
 bool board_sd(const board_t *b);
 /* write GPIO output transitions as "<seconds> <bank>_<pin> <level>" lines */
 void board_set_gpio_trace(board_t *b, FILE *f);

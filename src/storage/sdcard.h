@@ -19,6 +19,8 @@ enum { SDCARD_TORN_MIX, SDCARD_TORN_OLD, SDCARD_TORN_ECC };
 
 typedef struct sdcard {
     disk_t *disk;
+    disk_t *other;                               /* the card lying next to the player (--second-microsd) */
+    bool second;                                 /* that one is in: disk and other have changed places */
     char name[16];
     unsigned state;                              /* SD current_state: 0 idle .. 8 dis */
     bool app_cmd, ccs, hs, width4, selected, inactive;
@@ -69,6 +71,8 @@ typedef struct sdcard {
 
 void sdcard_init(sdcard_t *c, const char *name, disk_t *d);
 void sdcard_power_cycle(sdcard_t *c);
+/* put the other card in the slot's place, with its own serial number; only while no card is inserted */
+void sdcard_swap(sdcard_t *c);
 /* the card stops answering (no response, no data, no CRC status) or comes back as after power-up */
 void sdcard_hang(sdcard_t *c, bool on);
 /* the AP30's internal chip as measured (MUNIX M6a): SD 2.0 standard capacity, byte addressing */

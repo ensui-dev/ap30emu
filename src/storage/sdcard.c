@@ -27,6 +27,24 @@ void sdcard_init(sdcard_t *c, const char *name, disk_t *d)
     sdcard_power_cycle(c);
 }
 
+static void swap_disks(sdcard_t *c)
+{
+    disk_t *d = c->disk;
+    c->disk = c->other;
+    c->other = d;
+}
+
+void sdcard_swap(sdcard_t *c)
+{
+    if (!c->other) return;
+    swap_disks(c);
+    c->second = !c->second;
+    c->cid_reg[12] ^= 1;                         /* the serial number's last byte */
+    c->rca_seed ^= 0x5bd1e995u;
+    c->buffer_page = 0;
+    c->nbad = 0;
+}
+
 /* MUNIX M6a on an AP30 (munix tests/results/2026-11-30-m6a-ap30.toml; AP30 storage.md § Internal storage): OCR
  * 0x80FF8000 (CCS 0), CSD 007F0032 535A80EF EEBBFF9F 168000BF (structure 1.0, READ_BL_LEN 10, C_SIZE 959,
  * C_SIZE_MULT 7: 983 040 sectors), CID MID 0xC8 OID 0x55AA PNM "APPSD" PRV 0xC8 MDT 0xA55 (the unit's serial number
@@ -424,7 +442,9 @@ void sdcard_prog_done(sdcard_t *c)
 
 void sdcard_state(st_t *st, sdcard_t *c)
 {
-    ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk), ST_KEEP(sdcard_t, on_cut), ST_KEEP(sdcard_t, on_write),
+    bool was = c->second;
+    ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk), ST_KEEP(sdcard_t, other), ST_KEEP(sdcard_t, on_cut), ST_KEEP(sdcard_t, on_write),
               ST_KEEP(sdcard_t, cb_ctx), ST_KEEP(sdcard_t, busy_us), ST_KEEP(sdcard_t, long_us),
               ST_KEEP(sdcard_t, long_every));
+    if (c->second != was) swap_disks(c);
 }

@@ -171,7 +171,7 @@ h. I2S, codec model, audio out: official playback.
 
 Known gaps (questions to the specifications' owner when a step reaches them): the HIFI / IMDCT / SYNTH accelerators
 used by the stock codecs; the stock firmware's handling of the reserved partition and the boot-loader area on a
-built layout; the Bluetooth module protocol on UART1.
+built layout.
 
 USB (2026-12-20): src/soc/usbotg.c models the OTG controller in device / slave mode (register layout from the public
 RK312X TRM ch26, the same controller family; features from TRM ch14); src/usb/host.c is the PC at the other end
@@ -979,3 +979,19 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   The TRM's register table and its clock diagram number three gates differently (timer 0 / 1, SAR-ADC: 11, 12, 10 against
   12, 13, 11). The official firmware opens bit 11 4 ms before it starts timer 0, and 13 is the PMU bus clock in both:
   the table is right. HIFIYF23, 20 s: 1,448,460,684 instructions, the same frame. Test: ClockGates (tests/clkgate.c).
+* 2026-12-27, the UART in both directions, the Bluetooth module, sound in USB audio mode. Save-state format 8.
+  UART (src/soc/uart.c, TRM ch. 23 and the clock selects CRU_CLKSEL9-12): characters take their time on the line, 32-byte
+  FIFOs, receive trigger levels and character timeout, overrun, interrupts in IIR's priority order. A byte written with
+  the transmit FIFO full is lost (uart-tx-overflow). With the divisor latch at 0 the text goes to the log at once, as
+  before: a convenience of the emulator. A system reset now resets the UARTs.
+  Bluetooth module (src/board/btmodule.c): GPIO2_7 is its power, UART1A on GPIO2_16 / 17 its link; the frames are those
+  of the public AP30 documentation. All its times are assumptions (0.5 s to CV1, a scan result every 0.7 s, 1.2 s to
+  connect, 5 s to give up), and so are the CKKK answers and the CTOK when headphones are switched off. No sound goes
+  over the link; the log says when the stream is on.
+  USB audio chip (src/board/usbaudio.c): the built-in PC sends a WAV file in packets of 1 ms. That the chip's analog
+  output is what GPIO0_12 = 1 selects is inferred: measured is only that the CS43198 no longer reaches the jacks. The
+  amplifier and mute pins act on it as on the CS43198. Its level against the CS43198's isn't known; full scale is 1.0.
+  Not modelled: the chip as a USB device for a real computer (its descriptors aren't documented), its microphone, HID
+  and volume. Test: tests/link_test.c.
+  A second microSD (--second-microsd, a card image or a folder; `microsd swap` with the slot empty): its own contents,
+  serial number and RCA sequence, the same timing. Part of save states and of --persist.

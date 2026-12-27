@@ -11,6 +11,8 @@
 #include "emu_int.h"
 #include "soc/soc.h"
 #include "board/board.h"
+#include "board/btmodule.h"
+#include "board/usbaudio.h"
 #include "board/panel.h"
 #include "util/png.h"
 #include "util/gif.h"
@@ -46,12 +48,16 @@ static const char USAGE[] =
         "  --usbip [ADDR:]PORT export the player's USB device to a real computer over USB/IP (bus id 1-1;\n"
         "                      127.0.0.1 unless ADDR is given); headless runs then keep to wall time\n"
         "  --headphone-35 / --headphone-44 / --microsd   plugged / inserted from the start\n"
+        "  --usb-audio FILE    with --usb pc: the PC plays this WAV file (48 kHz) to the player in USB Audio mode\n"
+        "  --bluetooth NAME    headphones in reach of the Bluetooth module; repeatable, up to 6; NAME=AA:BB:CC:DD:EE:FF\n"
+        "                      sets the address; none: the module does not answer\n"
         "  --dac-hp-detect J   jack wired to the CS43198's HP_DETECT pin: none (default), 3.5 or 4.4\n"
         "  --input FILE        timed input script (see docs: '1.5s press a', '3s wheel +5', ...)\n"
         "  --config FILE       configuration (default ./ap30emu.toml, then ~/.config/ap30emu/config.toml)\n"
         "  --print-config      print the configuration in effect (TOML) and exit\n"
         "  --emmc FILE         internal flash from a raw dump (read-only; default: built from the image)\n"
         "  --sd FILE           microSD card image (read-only; implies --microsd; default card: blank 1 GiB FAT32)\n"
+        "  --second-microsd P  another card, an image or a folder: `microsd swap` in an input script puts it in\n"
         "  --wav FILE          write the DAC output to FILE (32-bit float stereo WAV; a rate change starts FILE-2.wav)\n"
         "  --no-audio          no sound in the window\n"
         "  --rtc \"Y-M-D H:M:S\" RTC time at power-on (default: the host's local time)\n"
@@ -274,6 +280,37 @@ static uint8_t *read_file(const char *path, size_t *size)
     return buf;
 }
 
+/* a microSD card from a card image or from a host folder; NULL after an error message */
+static disk_t *card_disk(emu_t *e, const char *sd_path, const char *sd_dir, fs_opt_t sd_fs)
+{
+    char derr[300];
+    disk_t *d;
+    if (sd_path) {
+        FILE *f = fopen(sd_path, "rb");
+        if (!f) { fail("cannot open the microSD image '%s': %s", sd_path, strerror(errno)); return 0; }
+        fseek(f, 0, SEEK_END);
+        uint64_t n = (uint64_t)ftell(f) / SECTOR / 1024 * 1024;
+        fclose(f);
+        if (n < 1024) { fprintf(stderr, "ap30emu: %s: too small for an SD card image\n", sd_path); return 0; }
+        d = disk_new("microSD", n);
+        if (disk_add_file(d, 0, sd_path, 0, n, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 0; }
+    } else {
+        uint64_t n = fat32_size_for_dir(sd_dir, sd_fs.cluster, sd_fs.bits);
+        unsigned nfiles = 0;
+        d = disk_new("microSD", n);
+        int brc = sd_fs.bits ? fat_make_volume_from_dir(d, 0, n, 8192, 32, sd_fs.cluster, sd_dir, "AP30EMU SD", "microSD",
+                                                        derr, sizeof derr, &nfiles)
+                             : exfat_make_volume_from_dir(d, 0, n, 8192, sd_dir, sd_fs.cluster, derr, sizeof derr, &nfiles);
+        if (brc) {
+            fail("the microSD folder: %s", derr);
+            return 0;
+        }
+        emu_log(e, LOG_INFO, "microSD: %u files from %s, %llu MiB card (%s)", nfiles, sd_dir, (unsigned long long)(n >> 11),
+                sd_fs.bits ? "FAT32" : "exFAT");
+    }
+    return d;
+}
+
 int main(int argc, char **argv)
 {
     const char *image = 0, *gpio_trace = 0, *logpath = 0;
@@ -288,6 +325,9 @@ int main(int argc, char **argv)
     unsigned sd_access_us = 0;
     unsigned wbusy[3] = { 250, 0, 0 };           /* --internal-write-busy: US, LONG, EVERY */
     const char *usb_end = "charger", *trace_devs = 0, *usbip_addr = 0;
+    const char *bt_spec[BT_DEVICES + 1];
+    unsigned nbt = 0;
+    const char *usb_audio = 0, *second_path = 0;
     bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
     const char *profile_path = 0;
     const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *export_path[2] = { 0, 0 };
@@ -333,6 +373,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--print-config")) print_config = true;
         else if (!strcmp(a, "--emmc") && v) { emmc_path = v; i++; }
         else if (!strcmp(a, "--sd") && v) { sd_path = v; microsd = true; i++; }
+        else if (!strcmp(a, "--second-microsd") && v) { second_path = v; i++; }
         else if (!strcmp(a, "--sd-dir") && v) { sd_dir = v; microsd = true; i++; }
         else if (!strcmp(a, "--sd-read-latency") && v) {
             char *end;
@@ -391,6 +432,12 @@ int main(int argc, char **argv)
             if (h->ncuts && at <= h->cuts[h->ncuts - 1])
                 return fail("--power-cut: give a device's cuts in ascending order (\"%s\")", v);
             h->cuts[h->ncuts++] = at;
+            i++;
+        }
+        else if (!strcmp(a, "--usb-audio") && v) { usb_audio = v; i++; }
+        else if (!strcmp(a, "--bluetooth") && v) {
+            if (nbt == BT_DEVICES + 1) return fail("--bluetooth: at most %d devices", BT_DEVICES);
+            bt_spec[nbt++] = v;
             i++;
         }
         else if (!strcmp(a, "--trace-pc") && v) { trace_pcs = v; i++; }
@@ -574,34 +621,26 @@ bad:
             hooks[1].boot_lba = AP30_USER_LBA + AP30_USER_PART;
         }
     }
-    if (sd_path) {
-        FILE *f = fopen(sd_path, "rb");
-        if (!f) return fail("cannot open the microSD image '%s' (--sd): %s", sd_path, strerror(errno));
-        fseek(f, 0, SEEK_END);
-        uint64_t n = (uint64_t)ftell(f) / SECTOR / 1024 * 1024;
-        fclose(f);
-        if (n < 1024) { fprintf(stderr, "ap30emu: %s: too small for an SD card image\n", sd_path); return 1; }
-        disks[0] = disk_new("microSD", n);
-        if (disk_add_file(disks[0], 0, sd_path, 0, n, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
-    } else if (sd_dir) {
-        uint64_t n = fat32_size_for_dir(sd_dir, sd_fs.cluster, sd_fs.bits);
-        unsigned nfiles = 0;
-        disks[0] = disk_new("microSD", n);
-        int brc = sd_fs.bits ? fat_make_volume_from_dir(disks[0], 0, n, 8192, 32, sd_fs.cluster, sd_dir, "AP30EMU SD", "microSD",
-                                                        derr, sizeof derr, &nfiles)
-                             : exfat_make_volume_from_dir(disks[0], 0, n, 8192, sd_dir, sd_fs.cluster, derr, sizeof derr, &nfiles);
-        if (brc) {
-            fail("the microSD folder (--sd-dir): %s", derr);
-            return 1;
-        }
-        emu_log(e, LOG_INFO, "microSD: %u files from %s, %llu MiB card (%s)", nfiles, sd_dir, (unsigned long long)(n >> 11),
-                sd_fs.bits ? "FAT32" : "exFAT");
+    disk_t *second = 0;                          /* --second-microsd: put in with `microsd swap` */
+    char second_cow[600] = "";
+    if (sd_path || sd_dir) {
+        if (!(disks[0] = card_disk(e, sd_path, sd_dir, sd_fs))) return 1;
     } else {
         uint64_t n = sd_fs.bits ? fat32_size_for_dir(0, sd_fs.cluster, true) : 2097152;   /* 1 GiB, more for large clusters */
         disks[0] = disk_new("microSD", n);
         if (sd_fs.bits ? fat_make_volume(disks[0], 0, n, 8192, 32, sd_fs.cluster, "MICROSD", derr, sizeof derr)
                        : exfat_make_volume_from_dir(disks[0], 0, n, 8192, 0, sd_fs.cluster, derr, sizeof derr, 0))
             return fail("the microSD card (--sd-fs): %s", derr);
+    }
+    if (second_path) {
+        struct stat sb;
+        bool dir = !stat(second_path, &sb) && S_ISDIR(sb.st_mode);
+        if (!microsd) return fail("--second-microsd needs a first card (--microsd, --sd or --sd-dir)");
+        if (!(second = card_disk(e, dir ? 0 : second_path, dir ? second_path : 0, sd_fs))) return 1;
+        if (persist) {
+            snprintf(second_cow, sizeof second_cow, "%s/microsd-%016llx.cow", persist, (unsigned long long)disk_base_id(second));
+            if (disk_load_overlay(second, second_cow, derr, sizeof derr) < 0) return fail("%s", derr);
+        }
     }
     for (int k = 0; k < 2; k++) {
         if (persist) {
@@ -628,6 +667,7 @@ bad:
         }
         sdcard_init(&cards[k], k ? "internal" : "microsd", disks[k]);
         if (k) sdcard_set_ap30_internal(&cards[k]);
+        else cards[k].other = second;
         hooks[k].e = e;
         cards[k].cb_ctx = &hooks[k];
         cards[k].on_cut = hook_cut;
@@ -709,6 +749,15 @@ bad:
         board_set_gpio_trace(s->board, gt);
     }
 
+    if (usb_audio) {
+        const char *why;
+        if (usbip_addr || strcmp(usb_end, "pc")) return fail("--usb-audio needs --usb pc");
+        if (!usbaudio_open(board_usbaudio(s->board), usb_audio, &why)) return fail("--usb-audio %s: %s", usb_audio, why);
+    }
+    for (unsigned k = 0; k < nbt; k++)
+        if (!bt_add(board_bluetooth(s->board), bt_spec[k]))
+            return fail("--bluetooth: NAME (up to %d bytes), NAME=AA:BB:CC:DD:EE:FF or none, at most %d; not \"%s\"",
+                        BT_NAME_MAX, BT_DEVICES, bt_spec[k]);
     board_set_battery_mv(s->board, cfg.battery_mv);
     board_set_vbus(s->board, cfg.vbus);
     if (trace_devs) {
@@ -772,6 +821,7 @@ bad:
         usbhost_report(usbhost);
         usbhost_free(usbhost);
         audio_close(audio);
+        if (persist && second && disk_save_overlay(second, second_cow, derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
         for (int k = 0; k < 2; k++)
             if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
         if (gt) fclose(gt);
@@ -901,6 +951,7 @@ bad:
         if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
         if (export_path[k] && disk_export(disks[k], export_path[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
     }
+    if (persist && second && disk_save_overlay(second, second_cow, derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
     usbip_free(usbip);
     usbhost_report(usbhost);
     usbhost_free(usbhost);

@@ -30,9 +30,13 @@ Status: **in development**, steps a-h of [docs/architecture.md](docs/architectur
   enumerates it and reads both drives (internal volume and microSD) the way a computer does; the stock firmware shows
   its USB Mode menu and connected screen. `--usbip PORT` connects a real computer instead: attach the player with
   USB/IP (`usbip attach -r 127.0.0.1 -b 1-1` on Linux) and its two drives appear as disks.
-* USB audio mode: the PC finds the player's USB audio chip, as on the device; the chip itself is not emulated (no sound).
-* Not yet: Bluetooth. Window audio can stutter in heavy
-  phases on a slow host; headless output, including `--wav`, is exact regardless of speed.
+* USB audio mode: the PC finds the player's USB audio chip, as on the device, and with `--usb-audio FILE.wav` (after v0.2.0) plays a
+  48 kHz file through it. A real computer can't use the chip over USB/IP yet.
+* Bluetooth (after v0.2.0): `--bluetooth "My headphones"` puts headphones in reach of the player's Bluetooth module (repeatable, up to
+  6). They can be found, connected and disconnected, and their buttons pressed (`bluetooth next` in an input script).
+  The sound isn't encoded: what they would play is the player's normal output. The module's timing is assumed, not measured.
+* Window audio can stutter in heavy phases on a slow host; headless output, including `--wav`, is exact regardless of
+  speed.
 
 Not affiliated with Hidizs or Rockchip. No firmware is included: official images are your own copy.
 
@@ -81,6 +85,8 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 3s   wheel +5         # volume wheel steps, + = the firmware's "volume up" (`wheel +5 200ms`: 200 ms per detent)
 4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off; microsd hang|ok: the card stops answering
 4s   microsd bad_crc 3   # the next 3 blocks read from the card arrive damaged; microsd no_start 3: do not arrive (after v0.2.0)
+6s   microsd swap     # with the slot empty: the --second-microsd card is the next one put in (after v0.2.0)
+8s   bluetooth next   # a button on the headphones: play, next, previous; on / off switches them (after v0.2.0)
 5s   battery 3300 60s # battery voltage in mV: now, or a linear change over a time
 7s   reset            # a system reset, as the watchdog's: RAM is kept
 8s   power_cut        # the supply fails and comes back: RAM is lost

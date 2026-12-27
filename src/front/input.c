@@ -25,6 +25,7 @@
 #include <strings.h>
 #include "input.h"
 #include "../board/board.h"
+#include "../board/btmodule.h"
 #include "../board/panel.h"
 #include "../util/png.h"
 #include "../util/toml.h"
@@ -166,7 +167,7 @@ void config_write(const config_t *c, FILE *f)
 }
 
 /* ---- input scripts ------------------------------------------------------------------------- */
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_RESET };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_RESET, S_BT, S_SWAP };
 
 typedef struct sitem {
     emu_time_t t;
@@ -264,10 +265,19 @@ script_t *script_load(const char *path, char *err, int errlen)
                 continue;
             }
             bool sd = !strcmp(cmd, "microsd"), hang = sd && !strcmp(a1, "hang"), ok = sd && !strcmp(a1, "ok");
+            if (sd && !strcmp(a1, "swap")) { it.kind = S_SWAP; add(sc, it); continue; }
             if (strcmp(a1, "on") && strcmp(a1, "off") && !hang && !ok) goto bad;
             it.kind = hang || ok ? S_HANG : S_SET;
             it.action = action_from_name(cmd);
             it.arg = hang || !strcmp(a1, "on");
+            add(sc, it);
+        } else if (!strcmp(cmd, "bluetooth")) {
+            static const char *const what[] = { "play", "next", "previous", "on", "off" };
+            int k = 0;
+            while (k < 5 && strcmp(a1, what[k])) k++;
+            if (k == 5) goto bad;
+            it.kind = S_BT;
+            it.arg = k;
             add(sc, it);
         } else if (!strcmp(cmd, "battery") && nf >= 3) {
             char *e;
@@ -327,6 +337,14 @@ static void run_item(script_t *sc, const sitem_t *it)
         else if (it->action == A_HP35) board_set_headphone(b, 0, it->arg);
         else if (it->action == A_HP44) board_set_headphone(b, 1, it->arg);
         else if (it->action == A_MICROSD) board_set_sd(b, it->arg);
+        break;
+    case S_BT:
+        if (it->arg < 3) bt_remote(board_bluetooth(b), (bt_remote_t)it->arg);
+        else bt_set_away(board_bluetooth(b), it->arg == 4);
+        break;
+    case S_SWAP:
+        if (board_swap_sd(b)) emu_log(s->emu, LOG_INFO, "script: the other microSD card is next");
+        else emu_log(s->emu, LOG_WARN, "script: microsd swap needs --second-microsd, and the slot empty (microsd off)");
         break;
     case S_HANG:
         board_hang_sd(b, it->arg);

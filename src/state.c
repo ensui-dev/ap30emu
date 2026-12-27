@@ -13,7 +13,7 @@
 #include "util/compat.h"
 
 #define STATE_MAGIC   "AP30EMU-STATE\0\0"
-#define STATE_FORMAT  7u
+#define STATE_FORMAT  8u
 
 void st_fail(st_t *st, const char *fmt, ...)
 {
@@ -106,15 +106,22 @@ static void header(st_t *st, emu_t *e, soc_t *s)
     else if (g.image_hash != h.image_hash) st_fail(st, "saved with another firmware image");
 }
 
+static disk_t *second_disk(const soc_t *s)       /* --second-microsd, wherever it is now */
+{
+    const sdcard_t *c = s->card[0];
+    return !c ? 0 : c->second ? c->disk : c->other;
+}
+
 /* everything a state must match in this run, checked before anything is changed */
 static void compat(st_t *st, soc_t *s, disk_t *disks[2])
 {
-    struct { uint8_t card[2], disk[2]; uint64_t disk_id[2]; uint32_t nstubs, nevents, usb; } c = { { 0 }, { 0 }, { 0 }, 0, 0, 0 };
+    struct { uint8_t card[2], disk[2]; uint64_t disk_id[3]; uint32_t nstubs, nevents, usb; } c = { { 0 }, { 0 }, { 0 }, 0, 0, 0 };
     for (int k = 0; k < 2; k++) {
         c.card[k] = s->card[k] != 0;
         c.disk[k] = disks[k] != 0;
         c.disk_id[k] = disks[k] ? disk_base_id(disks[k]) : 0;
     }
+    c.disk_id[2] = second_disk(s) ? disk_base_id(second_disk(s)) : 0;
     c.nstubs = s->nstubs;
     c.nevents = emu_machine_events();
     c.usb = (uint32_t)usbhost_mode();
@@ -129,6 +136,8 @@ static void compat(st_t *st, soc_t *s, disk_t *disks[2])
         st_fail(st, "saved with other cards (--microsd / --sd / --sd-dir / --emmc / --internal-dir)");
     else if (g.disk_id[0] != c.disk_id[0])
         st_fail(st, "saved with another microSD (other card image or folder contents)");
+    else if (g.disk_id[2] != c.disk_id[2])
+        st_fail(st, "saved with another second microSD (--second-microsd)");
     else if (g.disk_id[1] != c.disk_id[1])
         st_fail(st, "saved with another internal flash (other image or dump)");
     else if (g.nstubs != c.nstubs || g.nevents != c.nevents)
@@ -162,6 +171,7 @@ static void machine(st_t *st, emu_t *e, soc_t *s, disk_t *disks[2])
         if (s->card[k]) sdcard_state(st, s->card[k]);
         if (disks[k]) disk_state(st, disks[k]);
     }
+    if (second_disk(s)) disk_state(st, second_disk(s));
     usbhost_state(st);                           /* after the board: a USB/IP export plugs in again if VBUS is on */
     emu_events_state(st, e);                     /* last: the modules' events are restored by now */
 }

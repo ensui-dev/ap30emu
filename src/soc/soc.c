@@ -462,6 +462,7 @@ static void reset_devices(soc_t *s, bool power_on)
     timer_reset(s);
     wdt_reset(s);
     for (int i = 0; i < 3; i++) gpio_reset(&s->gpio[i]);
+    for (unsigned n = 0; n < 6; n++) uart_reset(s, n);
     saradc_reset(s);
     pwm_reset(s);
     vop_reset(s);
@@ -573,7 +574,9 @@ void soc_state(st_t *st, soc_t *s)
                   ST_KEEP(timer_ch_t, soc));
     ST_STRUCT(st, "wdt", &s->wdt, ST_KEEP(wdt_t, ev.fn), ST_KEEP(wdt_t, ev.arg), ST_KEEP(wdt_t, soc));
     for (int k = 0; k < 3; k++) ST_STRUCT(st, "gpio", &s->gpio[k], ST_KEEP(gpio_t, soc));
-    for (int k = 0; k < 6; k++) ST_STRUCT(st, "uart", &s->uart[k], ST_KEEP(uart_t, soc));
+    for (int k = 0; k < 6; k++)
+        ST_STRUCT(st, "uart", &s->uart[k], ST_KEEP(uart_t, soc), ST_KEEP(uart_t, tx_ev.fn), ST_KEEP(uart_t, tx_ev.arg),
+                  ST_KEEP(uart_t, rx_ev.fn), ST_KEEP(uart_t, rx_ev.arg));
     ST_STRUCT(st, "saradc", &s->saradc, ST_KEEP(saradc_t, ev.fn), ST_KEEP(saradc_t, ev.arg), ST_KEEP(saradc_t, soc));
     ST_STRUCT(st, "acodec", &s->acodec, { 0, 0 });
     for (int k = 0; k < 2; k++) ST_STRUCT(st, "pwm", &s->pwm[k], ST_KEEP(pwm_t, soc));

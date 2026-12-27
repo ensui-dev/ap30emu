@@ -1118,6 +1118,27 @@ class SdFaults(unittest.TestCase):
         self.assertEqual(self.reads("0s microsd no_start 1\n"), [(0x2000, 0, 0), good[1]])
         self.assertEqual(self.reads("0s microsd no_start 9\n0s microsd no_start 0\n"), good)
 
+    def test_second_card(self):
+        """`microsd swap` puts the --second-microsd card in, when the slot is empty; a saved state remembers which."""
+        with tempfile.TemporaryDirectory() as d:
+            a, b, st = (os.path.join(d, n) for n in ("a.img", "b.img", "s.state"))
+            for path, byte in ((a, 1), (b, 2)):
+                with open(path, "wb") as f:
+                    f.write(bytes([byte]) * (1 << 20))
+            both = ["--sd", a, "--second-microsd", b]
+            swap = "0s microsd off\n0s microsd swap\n0s microsd on\n"
+            word = lambda log: [int(x, 16) for x in re.findall(r"uart1> 00000000 00000100 ([0-9A-F]{8})", log)]
+            one, two = [n * 0x01010101 * 256 & 0xFFFFFFFF for n in (1, 2)]
+            self.assertEqual(word(run_script(SD_READS, "0.5s quit\n", "0.6s", both)[1]), [one] * 2)
+            self.assertEqual(word(run_script(SD_READS, swap + "0.5s quit\n", "0.6s", both)[1]), [two] * 2)
+            log = run_script(SD_READS, "0s microsd swap\n0.5s quit\n", "0.6s", both)[1]
+            self.assertIn("microsd swap needs", log)          # a card is in
+            self.assertEqual(word(log), [one] * 2)
+            _, log = run_script(SD_READS, swap, "0.6s", both + ["--save-state", "0.001s:" + st])
+            _, again = run_script(SD_READS, "0.5s quit\n", "0.6s", both + ["--load-state", st])
+            self.assertEqual(word(again)[-1:], word(log)[-1:])
+            self.assertEqual(word(log)[-1], two)
+
     def test_bad_counts_are_refused(self):
         for word in ("x", "-1", "3x"):
             rc, log = run_script(SD_READS, "0s microsd bad_crc %s\n" % word, "0.01s", ["--microsd"])

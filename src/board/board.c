@@ -34,6 +34,7 @@
  *  - USB data lines: GPIO0_14 driven low switches them from the RKNanoD to the board's USB audio chip (Realtek
  *    ALC5686, enumerates as 0bda:4a35 "AP30" [measured]); the official firmware drives it low for "USB Audio" and high
  *    again on leaving [seen in its GPIO trace]. As an input the lines stay with the RKNanoD [?].
+ *  - Bluetooth module: power GPIO2_7, link UART1 on GPIO2_16 / GPIO2_17 (btmodule.c).
  *  - microSD card detect: GPIO0_11, active low.
  * (AP30 peripherals.md § 1.1, § 1.3, § Pins; display_input.md § Volume wheel;
  *  audio.md § Headphone detect; storage.md § microSD.)
@@ -42,6 +43,8 @@
 #include "board.h"
 #include "../storage/sdcard.h"
 #include "cs43198.h"
+#include "btmodule.h"
+#include "usbaudio.h"
 #include "rtc.h"
 #include "panel.h"
 #include "../soc/soc.h"
@@ -52,6 +55,7 @@
 #define BACKLIGHT_PIN  4
 #define POWER_KEY_PIN  5
 #define DAC_POWER_PIN  2                          /* GPIO2_2 */
+#define BT_POWER_PIN   7                          /* GPIO2_7 */
 #define USB_SWITCH_PIN 14                         /* GPIO0_14 */
 #define LCD_RESET_PIN  15                         /* GPIO2_15 (JTAG0 TCK while force_jtag = 1) */
 #define LCD_QUEUE      1024
@@ -79,6 +83,8 @@ struct board {
     int dac_hp;                                  /* jack wired to the CS43198's HP_DETECT pin, -1 = none */
     cs43198_t dac;
     rtc_t rtc;
+    btmodule_t bt;
+    usbaudio_t usbaudio;
     audio_sink_fn sink;
     void *sink_ctx;
     void (*vbus_fn)(void *ctx, bool on);           /* the USB host model follows the cable */
@@ -114,6 +120,8 @@ board_t *board_new(soc_t *s)
     cs43198_init(&b->dac, s);
     b->dac_hp = -1;
     rtc_init(&b->rtc, s, -1);
+    bt_init(&b->bt, s);
+    usbaudio_init(&b->usbaudio, s);
     i2c_attach(s, 1, &b->dac.slave);             /* I2C1 route C: CS43198 at 0x66 */
     i2c_attach(s, 0, &b->rtc.slave);             /* I2C0 route A: RTC at 0xA2 */
     return b;
@@ -123,6 +131,7 @@ void board_free(board_t *b)
 {
     if (!b) return;
     panel_free(b->panel);
+    usbaudio_close(&b->usbaudio);
     free(b);
 }
 
@@ -202,6 +211,7 @@ void board_reset(board_t *b)
     g->dr |= 1u << POWERHOLD_PIN;
     g->ddr |= 1u << POWERHOLD_PIN;
     cs43198_power(&b->dac, g->dr & g->ddr & (1u << DAC_POWER_PIN));   /* unpowered at boot (M7a) */
+    bt_power(&b->bt, false, emu_now(b->soc->emu));   /* its enable is an input after a reset: off [inferred] */
 }
 
 void board_gpio_changed(board_t *b, unsigned bank, uint32_t changed, uint32_t levels, uint32_t ddr, emu_time_t t)
@@ -221,6 +231,7 @@ void board_gpio_changed(board_t *b, unsigned bank, uint32_t changed, uint32_t le
     if (bank == 0 && (changed & (1u << USB_SWITCH_PIN)) && b->usb_lines_fn) b->usb_lines_fn(b->vbus_ctx, t);
     if (bank == 2 && (changed & (1u << DAC_POWER_PIN)))
         cs43198_power(&b->dac, ddr & levels & (1u << DAC_POWER_PIN));
+    if (bank == 2 && (changed & (1u << BT_POWER_PIN))) bt_power(&b->bt, ddr & levels & (1u << BT_POWER_PIN), t);
     if (bank == POWERHOLD_BANK && (changed & (1u << BACKLIGHT_PIN)))
         b->backlight_gpio = (ddr & levels) & (1u << BACKLIGHT_PIN);
     if (bank == 2 && (changed & (1u << LCD_RESET_PIN)) && (ddr & (1u << LCD_RESET_PIN))) {
@@ -339,8 +350,31 @@ void board_audio_frame(board_t *b, emu_time_t t, double fs, int32_t l, int32_t r
     b->frames++;
     if (on && (ol != 0 || orr != 0)) b->audible_frames++;
     if (!on) ol = orr = 0;
+    if (b->usbaudio.playing && gpio_output_level(b->soc, 0, 12, 0)) return;   /* the USB audio chip's frames go out */
     if (b->sink) b->sink(b->sink_ctx, fs, ol, orr);
 }
+
+/* a frame from the USB audio chip; returns whether the switches let it through to the jacks */
+bool board_usb_audio_frame(board_t *b, double fs, float l, float r)
+{
+    bool is_out;
+    if (!gpio_output_level(b->soc, 0, 12, 0)) return false;            /* the CS43198 is the source */
+    bool on = gpio_output_level(b->soc, 1, 4, &is_out) && is_out;
+    on &= !(gpio_output_level(b->soc, 2, 1, &is_out) && is_out);
+    if (!on) l = r = 0;
+    b->frames++;
+    if (l != 0 || r != 0) b->audible_frames++;
+    if (b->sink) b->sink(b->sink_ctx, fs, l, r);
+    return on;
+}
+struct usbaudio *board_usbaudio(board_t *b) { return &b->usbaudio; }
+
+/* ---- UART pins ---------------------------------------------------------------------------------- */
+void board_uart_byte(board_t *b, unsigned n, uint8_t byte, double baud, emu_time_t t)
+{
+    if (n == 1 && (b->soc->grf.reg[0x48 / 4] & 3) == 1) bt_byte(&b->bt, byte, baud, t);   /* GPIO2_16 as uart1a_tx */
+}
+struct btmodule *board_bluetooth(board_t *b) { return &b->bt; }
 
 void board_audio_clock(board_t *b, bool on, emu_time_t t) { cs43198_lrck(&b->dac, on, t); }
 
@@ -366,6 +400,14 @@ void board_fault_sd(board_t *b, bool no_start, unsigned n)
     if (!c) return;
     if (no_start) c->no_start = n;
     else c->bad_crc = n;
+}
+
+bool board_swap_sd(board_t *b)
+{
+    sdcard_t *c = b->soc->card[0];
+    if (!c || !c->other || b->sd) return false;
+    sdcard_swap(c);
+    return true;
 }
 
 void board_set_sd(board_t *b, bool inserted)
@@ -410,11 +452,13 @@ void board_set_gpio_trace(board_t *b, FILE *f) { b->gpio_trace = f; }
 void board_state(st_t *st, board_t *b)
 {
     ST_STRUCT(st, "board", b, ST_KEEP(board_t, soc), ST_KEEP(board_t, gpio_trace), ST_KEEP(board_t, panel),
-              ST_KEEP(board_t, wheel_ev.fn), ST_KEEP(board_t, wheel_ev.arg), ST_KEEP(board_t, dac),
+              ST_KEEP(board_t, wheel_ev.fn), ST_KEEP(board_t, wheel_ev.arg), ST_KEEP(board_t, dac), ST_KEEP(board_t, bt), ST_KEEP(board_t, usbaudio),
               ST_KEEP(board_t, rtc), ST_KEEP(board_t, sink), ST_KEEP(board_t, sink_ctx),
               ST_KEEP(board_t, vbus_fn), ST_KEEP(board_t, usb_lines_fn), ST_KEEP(board_t, vbus_ctx));
     ST_STRUCT(st, "dac", &b->dac, ST_KEEP(cs43198_t, soc), ST_KEEP(cs43198_t, slave), ST_KEEP(cs43198_t, hp_ev.fn),
               ST_KEEP(cs43198_t, hp_ev.arg), ST_KEEP(cs43198_t, pdn_ev.fn), ST_KEEP(cs43198_t, pdn_ev.arg));
     ST_STRUCT(st, "rtc", &b->rtc, ST_KEEP(rtc_t, soc), ST_KEEP(rtc_t, slave));
+    bt_state(st, &b->bt);
+    usbaudio_state(st, &b->usbaudio);
     panel_state(st, b->panel);
 }
