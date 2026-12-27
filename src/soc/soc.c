@@ -11,6 +11,8 @@
 #include "../state.h"
 #include "../loader/rkfw.h"
 #include "../board/board.h"
+#include "../storage/layout.h"
+#include "../storage/sdcard.h"
 
 static device_t *new_dev(soc_t *s)
 {
@@ -500,35 +502,66 @@ void soc_power_off(soc_t *s)
     board_stay_off(s->board);
 }
 
-bool soc_boot(soc_t *s)
+/* The loader's choice of a firmware slot, from the public AP30 documentation (firmware/boot_loader.md: "Boot markers in
+ * PMU_SYS_REG3", "Choosing FW1 or FW2, and the sticky fallback", "What the loader checks and loads"). Its own time, about
+ * 1.5 s there, is not modelled. That a watchdog reset keeps the marker as SYSRESETREQ does is an assumption. */
+static void set_marker(soc_t *s, uint32_t v) { s->pmu.reg[0x4C / 4] = (s->pmu.reg[0x4C / 4] & 0xFFFF0000u) | v; }
+
+/* an image on the internal flash, up to the end of its header copy (malloc); NULL: no header, a copy that differs, or either unreadable */
+static uint8_t *slot_read(const sdcard_t *c, uint64_t lba, size_t *size)
+{
+    disk_t *d = c->disk;
+    uint8_t h[SECTOR];
+    if (lba >= disk_sectors(d) || sdcard_unreadable(c, lba, 1)) return 0;
+    disk_read(d, lba, h, 1);
+    if (memcmp(h + 0x1F8, "RKnanoFW", 8)) return 0;
+    uint32_t hs = (uint32_t)h[0x1F4] | (uint32_t)h[0x1F5] << 8 | (uint32_t)h[0x1F6] << 16 | (uint32_t)h[0x1F7] << 24;
+    uint64_t n = ((uint64_t)hs + 2 * SECTOR - 1) / SECTOR;
+    if (n > disk_sectors(d) - lba || sdcard_unreadable(c, lba + hs / SECTOR, hs % SECTOR ? 2 : 1)) return 0;
+    uint8_t *p = malloc(n * SECTOR);
+    if (!p) return 0;
+    for (uint64_t k = 0; k < n; k += 2048) disk_read(d, lba + k, p + k * SECTOR, (unsigned)(n - k < 2048 ? n - k : 2048));
+    if (memcmp(p, p + hs, SECTOR)) { free(p); return 0; }
+    *size = (size_t)hs + SECTOR;
+    return p;
+}
+
+/* Where FW2 is, 0 = not found. Behind a valid FW1: 16 places 1 MiB apart, from the first one its header.size leaves free
+ * (the updater's rounding, update_process.md; the page gives the consequence, no FW2 with header.size < 0xDFC000).
+ * Without one: at half the system zone's size, from the IDB [that nothing else is tried then: assumption]. */
+static uint64_t fw2_find(const sdcard_t *c, const uint8_t *fw1)
+{
+    disk_t *d = c->disk;
+    uint8_t b[SECTOR];
+    unsigned mib, tries = 1;
+    if (fw1) {
+        uint32_t hs = (uint32_t)fw1[0x1F4] | (uint32_t)fw1[0x1F5] << 8 | (uint32_t)fw1[0x1F6] << 16 | (uint32_t)fw1[0x1F7] << 24;
+        mib = (unsigned)(((uint64_t)hs + 0x104000) >> 20);
+        tries = 16;
+    } else {
+        disk_read(d, 0x41, b, 1);
+        mib = (unsigned)(b[2] | b[3] << 8) / 2;
+    }
+    for (; tries--; mib++) {
+        uint64_t lba = AP30_FW1_LBA + (uint64_t)mib * 2048;
+        if (!mib || lba >= disk_sectors(d) || sdcard_unreadable(c, lba, 1)) continue;
+        disk_read(d, lba, b, 1);
+        if (!memcmp(b + 0x1F8, "RKnanoFW", 8)) return lba;
+    }
+    return 0;
+}
+
+/* one "try": false = the image fails a check, or what the loader reads of it (at lba of c, NULL: from a file) is unreadable */
+static bool try_image(soc_t *s, const uint8_t *image, size_t size, const sdcard_t *c, uint64_t lba, unsigned slot,
+                      uint32_t marker)
 {
     emu_t *e = s->emu;
     rkfw_t f;
     char err[160];
-    if (!s->image) { emu_log(e, LOG_ERR, "no image to boot"); e->stop = true; return false; }
-    if (rkfw_parse(&f, s->image, s->image_size, err, sizeof err)) {
-        emu_log(e, LOG_ERR, "loader: %s", err);
-        e->stop = true;
-        e->exit_code = 2;
-        return false;
-    }
-    /* loader marker in PMU_SYS_REG3 (low half): 0x18AF = stay in loader USB mode: the loader serves USB while VBUS
-     * is present and powers down when the cable is pulled; the panel keeps its last picture unless the backlight
-     * was switched off first [measured: MUNIX M13a]. */
-    uint32_t mark = s->pmu.reg[0x4C / 4] & 0xFFFF;
-    if (mark == 0x18AF && s->usb_off_at_reset)
-        emu_hwwarn(e, "loader-usb-off", "reboot to the loader with the USB off:%s%s the loader would find its USB dead "
-                   "(put them back to their reset values first, as the stock reboot does) [inferred]",
-                   (s->usb_off_at_reset & 1) ? " its clocks gated or held in reset (a SYSRESETREQ does not reset the "
-                   "CRU);" : "", (s->usb_off_at_reset & 2) ? " the PHY's GRF controls away from their reset values "
-                   "(GRF_UOC_CON1 bit 0 / GRF_UOC_CON2 bit 0 set or GRF_USBPHY_CON6 bit 2 clear; if a SYSRESETREQ "
-                   "keeps the GRF as it keeps the CRU, the PHY stays suspended);" : "");
-    if (mark == 0x18AF || mark == 0x18BF) {
-        emu_log(e, LOG_INFO, "loader: reboot-to-%s requested (PMU_SYS_REG3 0x%04x): stopping (USB modes not emulated)",
-                mark == 0x18AF ? "loader" : "MaskROM", mark);
-        e->stop = true;
-        return false;
-    }
+    set_marker(s, marker);
+    if (!image) { emu_log(e, LOG_WARN, "loader: no valid image in FW%u (header or its copy)", slot); return false; }
+    if (rkfw_parse(&f, image, size, err, sizeof err)) { emu_log(e, LOG_ERR, "loader: %s", err); return false; }
+    if (c && sdcard_unreadable(c, lba + f.stage3_off / SECTOR, 1)) { emu_log(e, LOG_ERR, "loader: FW%u: read error", slot); return false; }
     core_t *a = &e->core[0];
     unsigned nload = f.nsections < 3 ? f.nsections : 3;     /* the loader copies sections 0..2 */
     for (unsigned i = 0; i < nload; i++) {
@@ -537,8 +570,16 @@ bool soc_boot(soc_t *s)
         const uint8_t *code = rkfw_va(&f, sec.code_va, sec.code_sz), *data = rkfw_va(&f, sec.data_va, sec.data_sz);
         if ((sec.code_sz && !code) || (sec.data_sz && !data)) {
             emu_log(e, LOG_ERR, "loader: section %u lies outside the code stage", i);
-            e->stop = true;
             return false;
+        }
+        for (int half = 0; c && half < 2; half++) {
+            const uint8_t *p = half ? data : code;
+            uint32_t len = half ? sec.data_sz : sec.code_sz;
+            uint64_t off = len ? (uint64_t)(p - image) : 0;
+            if (len && sdcard_unreadable(c, lba + off / SECTOR, (off % SECTOR + len + SECTOR - 1) / SECTOR)) {
+                emu_log(e, LOG_ERR, "loader: FW%u: read error in section %u", slot, i);
+                return false;
+            }
         }
         for (uint32_t k = 0; k < sec.code_sz; k += 4) {
             uint32_t w = 0;
@@ -555,12 +596,69 @@ bool soc_boot(soc_t *s)
     }
     rkfw_section_t s0;
     rkfw_section(&f, 0, &s0);
-    s->pmu.reg[0x4C / 4] = (s->pmu.reg[0x4C / 4] & 0xFFFF0000u) | (s->boot_slot == 2 ? 0x18CFu : 0x18DFu);
     emu_log(e, LOG_INFO, "loader: %s %s %u.%u.%u (%04u-%02u-%02u), %u sections, vector table 0x%08x, booting FW%u",
-            f.vendor, f.model, f.major, f.minor, f.rev, f.year, f.month, f.day, f.nsections, s0.data_pa,
-            s->boot_slot == 2 ? 2 : 1);
+            f.vendor, f.model, f.major, f.minor, f.rev, f.year, f.month, f.day, f.nsections, s0.data_pa, slot);
+    s->boot_slot = slot;
     cpu_reset(a, s0.data_pa);
-    return a->state == CORE_RUN;
+    return true;
+}
+
+static bool boot_from_flash(soc_t *s, uint32_t mark)
+{
+    const sdcard_t *c = s->card[1];
+    size_t n1 = 0, n2 = 0;
+    uint8_t *fw1 = slot_read(c, AP30_FW1_LBA, &n1), *fw2 = 0;
+    bool force = s->fw2_first, ok = false, again = force || mark == 0x18CF;
+    s->fw2_first = false;
+    uint64_t at = force ? AP30_FW2_LBA : fw2_find(c, fw1);
+    if (at) fw2 = slot_read(c, at, &n2);
+    if (again) {
+        if (at) ok = try_image(s, fw2, n2, c, at, 2, 0x18CF);
+        else emu_log(s->emu, LOG_WARN, "loader: FW2 asked for (PMU_SYS_REG3 0x18cf) but not found%s",
+                     fw1 ? ": the search starts behind FW1 and ends after 16 MiB, so FW1's header.size must be 0xdfc000 or more" : "");
+        if (!ok) ok = try_image(s, fw1, n1, c, AP30_FW1_LBA, 1, 0x18EF);
+        if (ok && s->boot_slot == 1)
+            emu_log(s->emu, LOG_WARN, "loader: PMU_SYS_REG3 is left at 0x18ef: the next soft reset ends in loader USB mode");
+    } else {
+        ok = try_image(s, fw1, n1, c, AP30_FW1_LBA, 1, 0x18DF);
+        if (!ok && at) ok = try_image(s, fw2, n2, c, at, 2, 0x18CF);
+    }
+    free(fw1);
+    free(fw2);
+    return ok;
+}
+
+bool soc_boot(soc_t *s)
+{
+    emu_t *e = s->emu;
+    if (!s->image) { emu_log(e, LOG_ERR, "no image to boot"); e->stop = true; return false; }
+    /* loader marker in PMU_SYS_REG3 (low half): 0x18AF = stay in loader USB mode: the loader serves USB while VBUS
+     * is present and powers down when the cable is pulled; the panel keeps its last picture unless the backlight
+     * was switched off first [measured: MUNIX M13a]. 0x18EF = one more start in that mode. */
+    uint32_t mark = s->pmu.reg[0x4C / 4] & 0xFFFF;
+    if (mark == 0x18AF && s->usb_off_at_reset)
+        emu_hwwarn(e, "loader-usb-off", "reboot to the loader with the USB off:%s%s the loader would find its USB dead "
+                   "(put them back to their reset values first, as the stock reboot does) [inferred]",
+                   (s->usb_off_at_reset & 1) ? " its clocks gated or held in reset (a SYSRESETREQ does not reset the "
+                   "CRU);" : "", (s->usb_off_at_reset & 2) ? " the PHY's GRF controls away from their reset values "
+                   "(GRF_UOC_CON1 bit 0 / GRF_UOC_CON2 bit 0 set or GRF_USBPHY_CON6 bit 2 clear; if a SYSRESETREQ "
+                   "keeps the GRF as it keeps the CRU, the PHY stays suspended);" : "");
+    if (mark == 0x18AF || mark == 0x18EF || mark == 0x18BF) {
+        emu_log(e, LOG_INFO, "loader: reboot-to-%s requested (PMU_SYS_REG3 0x%04x): stopping (USB modes not emulated)",
+                mark == 0x18BF ? "MaskROM" : "loader", mark);
+        e->stop = true;
+        return false;
+    }
+    bool ok = s->boot_flash ? boot_from_flash(s, mark)
+                            : try_image(s, s->image, s->image_size, 0, 0, s->boot_slot == 2 ? 2 : 1, s->boot_slot == 2 ? 0x18CF : 0x18DF);
+    if (!ok) {
+        emu_log(e, LOG_ERR, "loader: nothing to start: a player hangs here with a dark screen, loader USB mode (Right held, "
+                "USB power) still works");
+        e->stop = true;
+        e->exit_code = 2;
+        return false;
+    }
+    return e->core[0].state == CORE_RUN;
 }
 
 /* ---- save states: the devices held in soc_t (the others serialize themselves) ------------------------------- */

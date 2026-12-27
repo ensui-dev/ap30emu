@@ -126,12 +126,12 @@ int fat_make_volume(disk_t *d, uint64_t start, uint64_t nsect, uint64_t part_off
     return 0;
 }
 
-int ap30_flash_from_image(disk_t *d, const char *image_path, const char *user_dir, unsigned user_bits, unsigned user_cluster,
+int ap30_flash_from_image(disk_t *d, const char *image_path, const char *fw2_path, const char *user_dir, unsigned user_bits, unsigned user_cluster,
                           char *err, int errlen, unsigned *files)
 {
-    /* both firmware slots hold the image; 0x1E000 / 2 sectors each (system zone 60 MiB) */
+    /* both firmware slots hold the image, or fw2_path the second; 0x1E000 / 2 sectors each (system zone 60 MiB) */
     if (disk_add_file(d, AP30_FW1_LBA, image_path, 0, 0xF000, err, errlen)) return -1;
-    if (disk_add_file(d, AP30_FW2_LBA, image_path, 0, 0xF000, err, errlen)) return -1;
+    if (disk_add_file(d, AP30_FW2_LBA, fw2_path ? fw2_path : image_path, 0, 0xF000, err, errlen)) return -1;
     uint8_t s[SECTOR];
     /* what the stock firmware checks at start-up (hidizs-ap30-docs formats/idb_and_flash_layout.md): sector 0 word 0 =
      * 0xFCDC8C3B (the IDB magic as stored), sector 1: +0x02 system zone MiB, +0x0A "NANO", +0x16 loader version,

@@ -91,6 +91,9 @@ $(BUILD)/storage_test$(EXE): tests/storage_test.c $(filter-out $(BUILD)/src/main
 $(BUILD)/link_test$(EXE): tests/link_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+$(BUILD)/slot_test$(EXE): tests/slot_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
 $(BUILD)/audio_test$(EXE): tests/audio_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -103,12 +106,13 @@ $(BUILD)/panel_test$(EXE): tests/panel_test.c $(filter-out $(BUILD)/src/main.o,$
 # the C unit tests alone (no Python or binutils needed; the macOS and Windows release builds run them, and
 # tests/jit_smoke.py and tests/jit_loops.py)
 test-c: $(BUILD)/ap30emu$(EXE) $(BUILD)/storage_test$(EXE) $(BUILD)/audio_test$(EXE) $(BUILD)/panel_test$(EXE) \
-        $(BUILD)/usb_test$(EXE) $(BUILD)/link_test$(EXE)
+        $(BUILD)/usb_test$(EXE) $(BUILD)/link_test$(EXE) $(BUILD)/slot_test$(EXE)
 	$(BUILD)/storage_test$(EXE)
 	$(BUILD)/audio_test$(EXE)
 	$(BUILD)/panel_test$(EXE)
 	$(BUILD)/usb_test$(EXE)
 	$(BUILD)/link_test$(EXE)
+	$(BUILD)/slot_test$(EXE)
 
 # the tests use this build's emulator and library, unless $AP30EMU names another emulator command
 TESTENV := AP30EMU="$${AP30EMU:-$(BUILD)/ap30emu$(EXE)}" AP30EMU_CPUTEST="$(BUILD)/libcputest.so"

@@ -9,6 +9,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Added
 
+* The boot loader's choice between FW1 and FW2, read from the internal flash at every start, as the public AP30 documentation
+  describes it: a firmware that updates itself comes up in its new version, FW2 starts when FW1 is damaged or when the
+  firmware asks for it (0x18CF in PMU_SYS_REG3 and a soft reset), also after a power cut in the middle of an update. The image
+  from the command line used to start every time. `--fw2-image FILE` puts another image into FW2. With `--emmc` the image from
+  the command line still starts.
 * Input scripts: `microsd bad_crc [N]` and `microsd no_start [N]` make the next N data blocks read from the card arrive
   damaged (CRC error) or not at all (start-bit error), to see how a firmware copes with a bad contact or a failing card.
 * Input scripts: `bluetooth send BYTES` makes the Bluetooth module send any bytes at that moment, such as `CV1` or `C\xFF`. With

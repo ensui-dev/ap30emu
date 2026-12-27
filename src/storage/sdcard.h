@@ -73,6 +73,8 @@ void sdcard_init(sdcard_t *c, const char *name, disk_t *d);
 void sdcard_power_cycle(sdcard_t *c);
 /* put the other card in the slot's place, with its own serial number; only while no card is inserted */
 void sdcard_swap(sdcard_t *c);
+/* one of these sectors cannot be read (torn by a power cut, SDCARD_TORN_ECC) */
+bool sdcard_unreadable(const sdcard_t *c, uint64_t lba, uint64_t n);
 /* the card stops answering (no response, no data, no CRC status) or comes back as after power-up */
 void sdcard_hang(sdcard_t *c, bool on);
 /* the AP30's internal chip as measured (MUNIX M6a): SD 2.0 standard capacity, byte addressing */

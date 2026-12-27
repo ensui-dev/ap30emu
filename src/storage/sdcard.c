@@ -169,6 +169,12 @@ static int bad_index(const sdcard_t *c, uint64_t lba)
     return -1;
 }
 
+bool sdcard_unreadable(const sdcard_t *c, uint64_t lba, uint64_t n)
+{
+    for (unsigned i = 0; i < c->nbad; i++) if (c->bad[i] >= lba && c->bad[i] - lba < n) return true;
+    return false;
+}
+
 static bool load_block(sdcard_t *c)
 {
     if (c->lba >= disk_sectors(c->disk)) {

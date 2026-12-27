@@ -46,7 +46,7 @@ int exfat_make_volume_from_dir(disk_t *d, uint64_t start, uint64_t nsect, uint64
 #define AP30_USER_LBA        0x84000u
 #define AP30_USER_PART       0x40u
 /* user_dir: a host directory for the user volume (NULL: empty), as FAT16 / FAT32 (user_bits, user_cluster: see fat_geometry) */
-int ap30_flash_from_image(disk_t *d, const char *image_path, const char *user_dir, unsigned user_bits, unsigned user_cluster,
+int ap30_flash_from_image(disk_t *d, const char *image_path, const char *fw2_path, const char *user_dir, unsigned user_bits, unsigned user_cluster,
                           char *err, int errlen, unsigned *files);
 
 #endif

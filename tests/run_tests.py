@@ -935,6 +935,32 @@ class Power(unittest.TestCase):
             self.assertIn("not understood", log, word)
             self.assertNotEqual(rc, 0, word)
 
+    def test_two_firmware_slots(self):
+        def image(name, size=0):                 # prints its name and the marker's digit (D FW1, C FW2, E FW1 after FW2 failed)
+            img = bytearray(mkfw.image(SLOT_SWITCH.replace("NAME", str(ord(name)))))
+            if size:
+                struct.pack_into("<I", img, 0x1F4, size)
+                img = img[:-0x200] + bytes(size + 0x200 - len(img)) + img[:0x200]
+            return bytes(img)
+        with tempfile.TemporaryDirectory() as d:
+            def run(a, b, script, *extra):
+                for n, body in (("a", a), ("b", b), ("s", script.encode())):
+                    with open(os.path.join(d, n), "wb") as f:
+                        f.write(body)
+                p = subprocess.run([*EMU, os.path.join(d, "a"), "--fw2-image", os.path.join(d, "b"), "--headless", "--until",
+                                    "0.3s", "--input", os.path.join(d, "s"), *extra], capture_output=True, text=True, timeout=120)
+                return p.returncode, re.findall(r"uart1> (\w\w)$", p.stderr, re.M), p.stderr
+            big, small, two = image("1", 0xDFC000), image("1"), image("2")
+            self.assertEqual(run(big, two, "0.1s reset\n0.2s power_cut\n")[:2], (0, ["1D", "2C", "2C", "1D", "2C"]))
+            rc, seen, log = run(small, two, "0.1s reset\n")
+            self.assertEqual((rc, seen), (2, ["1D", "1E"]), log)     # FW2 out of the search's reach, then loader mode
+            self.assertIn("FW2 asked for", log)
+            self.assertIn("reboot-to-loader", log)
+            self.assertEqual(run(small, two, "0.1s power_cut\n", "--fw2")[1], ["2C", "1D", "1E"])
+            rc, _, log = run(small, b"no image" * 100, "")
+            self.assertEqual(rc, 1)
+            self.assertIn("--fw2-image", log)
+
     def test_script_reset_keeps_ram_and_power_cut_loses_it(self):
         rc, log = run_script(POWER_CYCLES, "0.1s reset\n0.2s reset\n0.3s power_cut\n0.4s reset\n", "0.5s")
         self.assertEqual(rc, 0, log)
@@ -954,6 +980,31 @@ class Power(unittest.TestCase):
         self.assertIn("power-on reset (Power pressed)", log)
         self.assertIn("power-on reset (USB power connected)", log)
 
+
+# prints NAME and the second digit of the loader's marker; started from FW1 as usual, it asks for FW2 and resets
+SLOT_SWITCH = """
+  ldr r5, =0x400B0000          @ UART1
+  movs r0, #NAME
+  str r0, [r5]
+  ldr r4, =0x5002004C          @ PMU_SYS_REG3
+  ldr r1, [r4]
+  ubfx r0, r1, #4, #4
+  adds r0, #'A' - 10
+  str r0, [r5]
+  movs r0, #10
+  str r0, [r5]
+  uxth r1, r1
+  movw r2, #0x18DF
+  cmp r1, r2
+  bne 1f
+  ldr r1, =0xFFFF18CF
+  str r1, [r4]
+  ldr r4, =0xE000ED0C          @ AIRCR
+  ldr r1, =0x05FA0004          @ SYSRESETREQ
+  str r1, [r4]
+1:
+  b 1b
+"""
 
 MAILBOX_HELD = """
   ldr r4, =0x40110000          @ mailbox

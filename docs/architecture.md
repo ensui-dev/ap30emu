@@ -1002,3 +1002,11 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   and volume. Test: tests/link_test.c.
   A second microSD (--second-microsd, a card image or a folder; `microsd swap` with the slot empty): its own contents,
   serial number and RCA sequence, the same timing. Part of save states and of --persist.
+* Choice of the firmware slot (src/soc/soc.c, boot_from_flash): at every start the loader step reads FW1 and FW2 from the
+  internal flash, after the public AP30 documentation (firmware/boot_loader.md): the markers 0x18DF / 0x18CF / 0x18EF in
+  PMU_SYS_REG3, the header and its copy, the search for FW2 in 16 places 1 MiB apart behind the size FW1's header states (so
+  not found below header.size 0xDFC000). That page took these rules from the loader's code; the search is not tested on a
+  device. Assumptions: the start of the search is header.size + 0x104000 rounded down to 1 MiB (the updater's rounding; it
+  agrees with 0xDFC000), without a valid FW1 only the slot at half the system zone is tried, a watchdog reset keeps the marker
+  as SYSRESETREQ does, a sector that can't be read is a failed check. The loader's time (about 1.5 s) is not modelled, and
+  0x18AF / 0x18EF (loader USB mode) end the run. With --emmc the image from the command line starts. Test: tests/slot_test.c.

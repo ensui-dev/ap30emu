@@ -39,7 +39,8 @@ static const char USAGE[] =
         "  --mask / --lines    start with the glass mask / outline lines shown (F2 / F3)\n"
         "  --until TIME        stop after TIME of emulated time (e.g. 30s, 500ms; default 10s headless,\n"
         "                      no limit in the window)\n"
-        "  --fw2               boot as if from FW2 (PMU_SYS_REG3 marker 0x18CF)\n"
+        "  --fw2               the first start is from FW2 (PMU_SYS_REG3 marker 0x18CF)\n"
+        "  --fw2-image FILE    another firmware image in FW2 (default: the same one in both slots)\n"
         "  --battery MV        battery voltage (default 3950 mV)\n"
         "  --vbus              USB power connected from the start\n"
         "  --trace-dev NAME[,NAME]   log every register access to these devices (usb, mailbox, i2s, ...)\n"
@@ -115,7 +116,8 @@ static const char USAGE[] =
         "  --stop-on-reset     stop (exit 4) at the first system reset after boot\n"
         "  -h, --help          this text\n"
         "  --version           print the version\n"
-        "Exit status: 0 time limit reached, 1 usage, 2 image rejected, 3 strict warning,\n"
+        "Exit status: 0 time limit reached, 1 usage, 2 image rejected or restart into\n"
+        "             loader / MaskROM mode, 3 strict warning,\n"
         "             4 reset (with --stop-on-reset), 5 core A locked up / halted, 6 powered off\n"
         "             (a script that presses Power or connects USB power later starts the player again).\n";
 
@@ -316,6 +318,7 @@ int main(int argc, char **argv)
     const char *image = 0, *gpio_trace = 0, *logpath = 0;
     emu_time_t until = 10 * PS_PER_S, quantum = 0;   /* 0: keep emu_new's default (250 ns) */
     int log_level = LOG_INFO;
+    const char *fw2_image = 0;
     bool strict = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
@@ -511,6 +514,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--log-level") && v) { log_level = atoi(v); i++; }
         else if (!strcmp(a, "--strict")) strict = true;
         else if (!strcmp(a, "--fw2")) fw2 = true;
+        else if (!strcmp(a, "--fw2-image") && v) { fw2_image = v; i++; }
         else if (!strcmp(a, "--battery") && v) { battery = (unsigned)atoi(v); i++; }
         else if (!strcmp(a, "--dac-hp-detect") && v) {
             if ((dac_hp = config_dac_hp(v)) < -1) { fprintf(stderr, "ap30emu: --dac-hp-detect: none, 3.5 or 4.4\n"); return 1; }
@@ -594,11 +598,15 @@ bad:
     g_window = !headless;
     char imsg[1200];
     if (check_image(image, imsg, sizeof imsg)) return fail("%s", imsg);
+    if (fw2_image && emmc_path) return fail("--fw2-image fills the built storage's second slot; it can't go into a dump (--emmc)");
+    if (fw2_image && check_image(fw2_image, imsg, sizeof imsg)) return fail("--fw2-image: %s", imsg);
     if (persist && compat_make_dirs(persist)) return fail("--persist: cannot use the folder '%s': %s", persist, strerror(errno));
     soc_t *s = soc_new(e);
     s->image = read_file(image, &s->image_size);
     if (!s->image) return fail("cannot read the firmware image '%s': %s", image, strerror(errno));
     s->boot_slot = fw2 ? 2 : 1;
+    s->boot_flash = !emmc_path;                  /* a dump's slots need not hold the image given */
+    s->fw2_first = fw2;
 
     /* storage: internal SD-NAND and the microSD card, copy-on-write over read-only bases */
     char derr[300], cowpath[2][600] = { "", "" };
@@ -615,7 +623,7 @@ bad:
     } else {
         disks[1] = disk_new("internal flash", AP30_FLASH_SECTORS);
         unsigned nfiles = 0;
-        if (ap30_flash_from_image(disks[1], image, internal_dir, internal_fs.bits, internal_fs.cluster, derr, sizeof derr, &nfiles))
+        if (ap30_flash_from_image(disks[1], image, fw2_image, internal_dir, internal_fs.bits, internal_fs.cluster, derr, sizeof derr, &nfiles))
             return fail(internal_dir ? "the internal storage (--internal-dir): %s" : "the internal storage: %s", derr);
         if (internal_dir) {
             emu_log(e, LOG_INFO, "internal storage: %u files from %s (FAT%u)", nfiles, internal_dir, internal_fs.bits);
@@ -654,7 +662,7 @@ bad:
                 disk_t *plain = disk_new("internal flash", AP30_FLASH_SECTORS);
                 char from[600];
                 snprintf(from, sizeof from, "%s/internal.cow", persist);
-                if (ap30_flash_from_image(plain, image, 0, 32, 0, derr, sizeof derr, 0)) return fail("%s", derr);
+                if (ap30_flash_from_image(plain, image, fw2_image, 0, 32, 0, derr, sizeof derr, 0)) return fail("%s", derr);
                 lr = disk_load_overlay_below(disks[k], from, disk_base_id(plain), AP30_USER_LBA, derr, sizeof derr);
                 disk_free(plain);
                 if (lr > 0) {
