@@ -594,7 +594,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   write, or time the DAC needs after LRCK restarts. Not the I2C time: M7b's output-on phase (8 accesses and 12 ms) is
   17 ms emulated, 16 on the device. With the ramp over PDN_DONE comes at once, clocks or not [?]. Output path: GPIO1_4 = amp enable (high = on), GPIO0_12 = source (1 = away, input pull-up), with
   GPIO2_1 mute as before; GPIO2_14 no effect. Both jacks carry the output.
-  check_munix m7b (munix 97f01b4): one WAV per rate (48 / 88.2 / 96 / 176.4 / 192 / 44.1 kHz), tone and level
+  check_munix m7b (munix c383a61): one WAV per rate (48 / 88.2 / 96 / 176.4 / 192 / 44.1 kHz), tone and level
   (-49.1 dBFS) as the image plays them, 176.4 kHz at 177606 Hz, no underrun.
 * 2026-11-30, M7a device results (munix tests/results/2026-11-30-m7a-ap30.toml). DAC supply:
   GPIO2_2 output high = on; otherwise the CS43198 NAKs its address, and powering it again starts from the reset
@@ -604,7 +604,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   subrevision 06, PCM filter 0x090000 = 0x0A (DS 0x02). HP detect: one PLUG_INT at enable; UNPLUG_INT reads as a
   level while UNPLUG_DBC is set; the DAC pin sees neither jack (dac_hp_detect default none, now measured). Jacks:
   GPIO0_13 = 3.5 mm, 1 = plugged; GPIO2_8 stays 1, the 4.4 mm plug changes no input.
-  check_munix m7a (munix d3fb45e): 2 NAKs (before the lines, GPIO2_2 low), a block reset after each, the stock
+  check_munix m7a (munix 1a9bf3c): 2 NAKs (before the lines, GPIO2_2 low), a block reset after each, the stock
   line order and gaps from the GPIO trace, the headphone-detect part reached; --strict.
 * 2026-11-29, core B's accelerators (src/soc/accel.c, own code, from AP30 dualcore.md § Accelerator behaviour;
   nothing measured on an AP30 yet). IMDCT36: 36-point transform on the store of the 18th input, x 2^-12 in mode 3,
@@ -727,7 +727,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   per cover 92 / 92 (96), 197 / 205 (215), 492 / 505 (526), 144 / 148 (154), 115 / 114 (123), 264 / 274 (287), 301 /
   309 (321); T13 FREE 17.9 / 16.1 (16.4) and 11.8 / 10.2 (9.3) M rounds/s; M4D busy loop 318 / 300 % (300); M3 core-B
   start 32.2 / 35.0 us (36.2); M2 round trip 715 / 716 ticks (726); core B from its first instruction to READY in
-  T10's split (MUNIX 434fb9a, which the device ran), clearing 784 bytes in its code bank, at 48 / 100 / 200 MHz: 32.0 /
+  T10's split (MUNIX c8d0566, which the device ran), clearing 784 bytes in its code bank, at 48 / 100 / 200 MHz: 32.0 /
   40.6 us (45.3), 15.3 / 19.5 (21.5), 11.0 / 14.5 (17.5). Instruction counts (HIFIYF23, 20 s): 1,627,612,804
   -> 1,491,584,231, the same frame; x86-64, ARM64 (qemu-user) and Windows (Wine) alike in all three modes.
 * 2026-12-24, what is left of T16. Counting every instruction of the seven covers by class and fitting the missing time
@@ -792,7 +792,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   contain the USB transfer and the PC's own time, so neither gives a programming time, but their difference is the
   cards' own: the model's 250 us for every write is an unmeasured placeholder and likely several times too short. Left
   as it is until a device run times the busy signal itself.
-* 2026-12-24, USB packet time, open. MUNIX M13a's image of its second device run (3f2a374), one 512-byte packet per
+* 2026-12-24, USB packet time, open. MUNIX M13a's image of its second device run (ec054df), one 512-byte packet per
   transfer: 32 us from one packet's start to the next here, 30 of them the 128 FIFO stores; a 64 KiB READ takes 10.1 ms
   with the first card read. The device's rates (200 MiB in 51.3 s with 64 KiB card reads; 3.8 and 3.6 MB/s with 16 KiB
   ones, overlapped or not) leave about 105-130 us a packet after the card reads [inferred, assuming 120-128 KiB commands
@@ -807,8 +807,8 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   (the chip's own start-up time isn't known). Lines back: a normal attach when the pull-up is on. Without the firmware
   driving the pin the lines stay with the RKNanoD [?]. The chip's sound isn't modelled: output is silent in this mode, as
   GPIO0_12 takes the CS43198's path away. A USB/IP client sees the device go. Save-state format 5.
-  Checked: the four official versions through "USB Audio", back and into File Transfer; MUNIX b92ceeb's images, and M8a,
-  M8b, T13, T16, M13a and the player of 7b63f4d; the same USB log, instruction count and frame with JIT, --no-jit, ARM64 (qemu-user) and Windows (Wine).
+  Checked: the four official versions through "USB Audio", back and into File Transfer; MUNIX 23d4dd9's images, and M8a,
+  M8b, T13, T16, M13a and the player of 7a339fc; the same USB log, instruction count and frame with JIT, --no-jit, ARM64 (qemu-user) and Windows (Wine).
 * 2026-12-24, faster JITs. The fetch unit's model had made them slower: a table look-up per instruction or run, and more
   for a load's wait. Now, in jit_x64.c and jit_arm64.c alike:
   - a run of register-only instructions (fixed-cost 32-bit data processing included) and the branch, load or store
@@ -832,7 +832,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   test_jit_blocks_that_jump_to_a_rewritten_one (fails without the patching back; the random loops don't catch that).
   Checked: V1.8.3, 20 s with a fixed --rtc, the same instruction count and frame by default, with --jit-hot 1 and with
   --no-jit; the first two also on Windows (Wine), and 6 s of it on ARM64 (qemu-user), as is the rewriting test program;
-  random loops without a difference: 30,000 on x86-64, 6,000 on ARM64; make test; make check with MUNIX e24047b's
+  random loops without a difference: 30,000 on x86-64, 6,000 on ARM64; make test; make check with MUNIX 462d145's
   images; make check-official on the four versions.
 * 2026-12-24, USB SOFs. GINTSTS.Sof is worked out when the register is read (a frame boundary since it was last cleared),
   with an event per (micro)frame only while the interrupt is unmasked: firmware that leaves it masked costs nothing. No
@@ -856,7 +856,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   Checked: 30,000 random loops on x86-64, 6,000 each on ARM64 (qemu-user) and Windows (Wine), none differ; an error
   planted in the new code shows in 48 of 600; the boot and 10 s of playback, sound included, identical by default, with
   --jit-hot 1 and --no-jit; make test, make check, make check-official on the four versions. M10b's check takes placing
-  times from 3.0 ms on: 3.7 ms became 3.3 with MUNIX 5be04c5, with the same emulator. (Its author found the cause: not
+  times from 3.0 ms on: 3.7 ms became 3.3 with MUNIX 80bd7b8, with the same emulator. (Its author found the cause: not
   that change itself, but the loop clearing the app's memory, which it moved to another alignment. With memset instead
   the placing takes 1.8 ms; the check takes 1.6-2.2 as well.)
 * 2026-12-24, files on the internal storage (prompted by a third-party firmware that can now run without a card, from a user
@@ -876,7 +876,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   mistake; Aerogel 1.6 read 1000 and now reads 630. The other GRF readers use the right offsets. Checked: panel_test
   drives the pin through the registers (fails with the old offset); the official V1.8.3, V1.7.8, 5.0.0 and July
   builds as before, V1.8.3 also with the screen turned off and on by Power.
-  The player check opens the track on MUNIX players that list the volumes first (88ec004) as well as on earlier ones, and
+  The player check opens the track on MUNIX players that list the volumes first (a4a6cb0) as well as on earlier ones, and
   reports a player that never starts it. T16's and M11b's times are held to the device's in both directions only with the
   very image the device ran, as M3's already were; other builds may be faster (MUNIX's JPEG decoder now is).
 * 2026-12-24, the FAT32 hint for the next free cluster on the internal volume (no change to the emulator). The author of an
@@ -893,7 +893,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   The pull request's build also plays from `--internal-dir` without a card, as FAT16 with 32 KiB clusters and as FAT32
   with 512-byte ones: index, list, playback, no audible gap.
   The MUNIX player check now also plays from the internal storage without a card (players that list both volumes).
-* 2026-12-24, MUNIX 467effd (every image and the player built from that commit): all checks pass. T14, T15 and T17-T23, until
+* 2026-12-24, MUNIX 83de92a (every image and the player built from that commit): all checks pass. T14, T15 and T17-T23, until
   now run by hand, have checks of their own: T14's tone plays on while core A goes through 200, 100, 50 and 200 MHz; T15's
   screen goes off after 15 s and Power brings it back, the music playing on; the others draw their pages without a reset
   or a hardware warning. They hold no times against the device: MUNIX records a device run of only one of the nine, T19,
@@ -905,11 +905,11 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   valid UTF-8 is taken as Latin-1 by itself. Tests: storage_test, test_internal_dir_holds_the_folder and
   test_sd_dir_as_exfat_holds_the_folder (which also checks the exFAT name hash).
   V1.8.3 finds and plays files whose names hold Japanese, a kanji above U+FFFF, an emoji or a combining accent, on both file
-  systems. It draws the Japanese and leaves the other three kinds of character out. MUNIX's player (d046514) lists
+  systems. It draws the Japanese and leaves the other three kinds of character out. MUNIX's player (30b54cf) lists
   such names with one box for each character it has no glyph for, and played the one with the kanji above U+FFFF.
   Not changed: `?`, `:` and `"` in a host file's name go onto the volume as they are, though no PC would write them there.
   V1.8.3 plays such files.
-* 2026-12-24, bus errors in exception entry and return. Found with a MUNIX image (M6B, d046514) whose task overran its stack
+* 2026-12-24, bus errors in exception entry and return. Found with a MUNIX image (M6B, 30b54cf) whose task overran its stack
   and ran the start-up code again with PSP = 0: the register save hit unmapped memory, which raised a fault, whose save
   hit it again, without end (a crash of the emulator). The save and restore raised PRECISERR faults through the path of an
   ordinary store, and where that did end, the core locked up. Now after the ARMv7-M ARM (DDI 0403E.e, B1.5.11, B1.5.12
@@ -922,7 +922,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   - a vector that cannot be read: HFSR.VECTTBL and a HardFault;
   - lockup only at priority -1 and above, or when the HardFault or NMI vector itself cannot be read.
   M6B's fault now reaches MUNIX's handler, which resets the player. Tests: five in CpuPrograms (stacking, unstacking, vectors).
-  HIFIYF23, 20 s: 1,448,460,684 instructions, the same frame, in all three modes. MUNIX fixed the overrun in 3ad6e90.
+  HIFIYF23, 20 s: 1,448,460,684 instructions, the same frame, in all three modes. MUNIX fixed the overrun in e473bb8.
 * 2026-12-25, firmware that misbehaves, and three rules of the core. New tests/fuzz_firmware.py: programs of 3,000 random
   register reads and writes (all peripherals and the core's own registers; half of them first turn every clock on and release
   every reset, core B's too, which finds no program and locks up), and images with 1-64 changed halfwords, on a build with
@@ -946,15 +946,15 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   transfer ends there with data transfer over [assumption]. The TRM (ch. 10) names both errors and says that the data received may
   have errors, for any block of a transfer, but not how the transfer ends; neither is measured. A DMA channel
   waiting for the rest is left waiting, so a driver that only waits for the DMA shows it. What firmware does with one bad
-  block in a playing WAV (HIFIYF23 and MUNIX 6d32e36, both faults alike): the official firmware skips that read of 12 KiB,
+  block in a playing WAV (HIFIYF23 and MUNIX 28d8906, both faults alike): the official firmware skips that read of 12 KiB,
   70 ms of sound, and plays on (two failed reads in a row: silence); MUNIX's player stopped reading and repeated its last
   buffer, reported there. Tests: SdFaults.
-  Later that day MUNIX read a bad block again and started a silent card anew. check_munix "card" (from MUNIX f6b90aa on): a file
+  Later that day MUNIX read a bad block again and started a silent card anew. check_munix "card" (from MUNIX 15d1559 on): a file
   plays through three missing blocks and a card silent for 0.1 s with nothing lost or repeated (0.75 s of silence for the new
-  start), and the folder screen is back after the card fell silent or was pulled while a folder opened. MUNIX 6d32e36 fails the
-  sound part, a57f487 and d4f7f2e the folder part. The screens are compared as whole pictures with a run without the fault.
+  start), and the folder screen is back after the card fell silent or was pulled while a folder opened. MUNIX 28d8906 fails the
+  sound part, 9958102 and fe72ee4 the folder part. The screens are compared as whole pictures with a run without the fault.
   check_munix M13a: the suspend time may be 2990 to 3050 us; one image gives 2999 to 3011, with the moment of the pull.
-  check_munix T12 takes 4042 / 442 task switches a second as well: MUNIX 8930470 sleeps through each ADC conversion.
+  check_munix T12 takes 4042 / 442 task switches a second as well: MUNIX 0347766 sleeps through each ADC conversion.
 * 2026-12-25, the blocks' software resets (prompted by a third-party firmware that holds the DMA controller in reset for
   good, so that the RAM the loader's transfers used is safe). CRU SOFTRST0-3 [TRM ch3] acted only on I2C0-2, core B and
   the high RAMs' infrastructure; every other bit was stored and ignored. Now setting a bit puts the block's registers at

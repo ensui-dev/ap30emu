@@ -713,7 +713,7 @@ def m8_check(munix, name):
             ("07_192K24.WAV", "1920/24"), ("08_44K16_MONO.WAV", "441/16 M"), ("09_FLOAT.WAV", reasons[0]),
             ("10_BROKEN.WAV", reasons[1]), ("11_22K.WAV", reasons[2])]
     for fname, what in rows:
-        # M8b since MUNIX b92ceeb (256 tracks a folder) keeps the format of the track being played only
+        # M8b since MUNIX 23d4dd9 (256 tracks a folder) keeps the format of the track being played only
         if not re.search(r"%s +%s$" % (re.escape(fname), re.escape(what)), pages[2], re.M) and not (
                 name == "m8b" and what not in reasons and re.search(r"^\d\d %s$" % re.escape(fname), pages[2], re.M)):
             bad.append("page 3: %s not shown as '%s'" % (fname, what))
@@ -856,7 +856,7 @@ def check_t11(munix):
 def check_t12(munix):
     """T12: wake-ups at rest in both input modes as on the device (2002 / 202 task switches, 10000 / 0 wheel samples
     per second, 100 slow ticks), and a turn of 12 detents each way counted in LOW-WAKE without one lost. From MUNIX
-    8930470 on the input task sleeps through each ADC conversion, two switches more for each: 1000 / 100 of the key
+    0347766 on the input task sleeps through each ADC conversion, two switches more for each: 1000 / 100 of the key
     ladder and 20 of the battery a second make 4042 / 442."""
     with tempfile.TemporaryDirectory() as d:
         sc, p = os.path.join(d, "in.txt"), [os.path.join(d, "%d.png" % i) for i in range(4)]
@@ -996,7 +996,7 @@ def check_m10b(munix):
     """M10b: apps from the card (MUNIX docs/m10b.md): the list and its refusals, the first five crash tests with the
     fault addresses and causes the device showed, and the load times (device, at 200 MHz with music: read 672-883 us,
     placed 3.8-4.0 ms. Most of the placing is clearing the app's memory: a loop in those images, whose
-    speed depends on its alignment, 3.3-3.7 ms here; memset in MUNIX after dda40ad, 1.8 ms here, not yet timed on a device)."""
+    speed depends on its alignment, 3.3-3.7 ms here; memset in MUNIX after 395c802, 1.8 ms here, not yet timed on a device)."""
     apps = os.path.join(munix, "build/m10b/apps")
     with tempfile.TemporaryDirectory() as d:
         card, sc = os.path.join(d, "card"), os.path.join(d, "in.txt")
@@ -1126,7 +1126,7 @@ def check_player(munix):
     RAM is lost). The file's pitch rises every half second, so the recording shows which part of it played.
     From the microSD card and, if the player lists both volumes, from the internal one without a card."""
     keys = ("3.5s tap a\n5s tap a\n6.5s tap a\n", "3.5s tap a\n4.5s tap a\n5.5s tap a\n6.5s tap a\n")
-    # Folders, the folder, the track; from MUNIX 88ec004 on Folders lists the volumes first (microSD, internal)
+    # Folders, the folder, the track; from MUNIX a4a6cb0 on Folders lists the volumes first (microSD, internal)
     ok, what = player_run(munix, "--sd-dir", keys[0])
     if what is not None:                         # an older player: no list, the card only
         return ok, what
@@ -1202,7 +1202,7 @@ def player_run(munix, where, keys):
 
 
 def check_player_card(munix):
-    """The AP30 player with a card that fails (from MUNIX f6b90aa on; its docs/design_review.md S4, S5). Sound: three
+    """The AP30 player with a card that fails (from MUNIX 15d1559 on; its docs/design_review.md S4, S5). Sound: three
     blocks without a start bit and a card that is silent for 0.1 s while a file plays: nothing of the file is lost or
     repeated, one short pause. Folders: the card falls silent, or is pulled, just as a folder is opened, with a paused
     track: the screen is in the end the one of a run without the fault, or the one before the key. How the real card
