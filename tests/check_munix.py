@@ -568,14 +568,17 @@ def check_m3b(munix):
     """M3b: DMA reach, core-B interrupt routing, PCM ring placement (MUNIX docs/m3b.md, emulator pre-check). The M7
     tone ring plays at 48 kHz from HIGHRAM1 (core B's memory load switched on mid-run, A), then PMU-SRAM and SYSRAM0
     (Right), then 88.2 kHz (Up): each placement's tone unbroken (1000 Hz = 48 frames, 1102.5 Hz = 80 frames per period),
-    -49.1 dBFS; no hardware warning, no underrun (a reset would break the runs)."""
+    -49.1 dBFS; no hardware warning, no underrun (a reset would break the runs). Page 5: the time of each 4 KiB copy against
+    the device's (R2: SYSRAM0 <-> PMU-SRAM 47-50 us with two AHB masters, 63-67 with one; within SYSRAM0 66-73, and
+    more now and then, as its audio ran at 192 kHz)."""
     with tempfile.TemporaryDirectory() as d:
         sc = os.path.join(d, "in.txt")
         with open(sc, "w") as f:
-            q = [os.path.join(d, "p%d.png" % k) for k in (2, 3, 4)]
+            q = [os.path.join(d, "p%d.png" % k) for k in (2, 3, 4, 5)]
             f.write("5s tap a\n8s tap right\n11s tap right\n17s tap up\n20s tap function\n21s dump %s\n"
-                    "21.5s tap function\n22.5s dump %s\n23s tap function\n24s dump %s\n" % tuple(q))
-        rc, log = run(os.path.join(munix, "build/m3b/M3B.IMG"), "24.5s",
+                    "21.5s tap function\n22.5s dump %s\n23s tap function\n24s dump %s\n"
+                    "24.2s tap function\n25.2s dump %s\n" % tuple(q))
+        rc, log = run(os.path.join(munix, "build/m3b/M3B.IMG"), "25.5s",
                       extra=["--input", sc, "--wav", os.path.join(d, "o.wav")])
         pages = [screentext.screen_text(p, munix) if os.path.exists(p) else "" for p in q]
         r48 = wav_runs(os.path.join(d, "o.wav"), 48) if os.path.exists(os.path.join(d, "o.wav")) else (0, [])
@@ -605,9 +608,18 @@ def check_m3b(munix):
     for want in ("CORE B READY", "DMA REACH DONE (IDLE + LOAD)", "IRQ ROUTING DONE", "DAC SETUP OK"):
         if want not in pages[2]:
             bad.append("log lacks '%s'" % want)
+    # page 5: masters source / destination 11 12 21 22, to the region and from it, core B idle and loading its memory
+    times = re.findall(r"^(SYSRAM0|PMUSRAM) +((?:\d+ +){7}\d+)$", pages[3], re.M)
+    if len(times) != 4:
+        bad.append("copy times: %d rows" % len(times))
+    for name, row in times:
+        for k, us in enumerate(int(x) for x in row.split()):
+            lo, hi = (44, 52) if name == "PMUSRAM" and k % 4 in (1, 2) else (62, 74)
+            if not lo <= us <= hi:
+                bad.append("copy %s, masters %s: %d us (want %d-%d)" % (name, ("11", "12", "21", "22")[k % 4], us, lo, hi))
     return not bad, "; ".join(bad) or ("tone unbroken from HIGHRAM1 (with core B's load), PMU-SRAM and SYSRAM0, 48 and "
-                                       "88.2 kHz; DMA reach all OK, routing lines 6 / 11 / 12 on core B; no warning or "
-                                       "underrun")
+                                       "88.2 kHz; DMA reach all OK, routing lines 6 / 11 / 12 on core B; copy times "
+                                       "as on the device; no warning or underrun")
 
 
 def check_m7d(munix):
@@ -764,8 +776,9 @@ def check_m12b(munix):
 
 
 def check_t10(munix):
-    """T10's cost table (cycles per operation at 48 / 200 MHz) against the device's two runs: MUNIX
-    tests/results/2026-12-21-t10-ap30.toml and 2026-12-22-t10-ap30.toml. Rows still off have a wider margin."""
+    """T10's cost table (cycles per operation at 48 / 200 MHz) against the device's three runs: MUNIX
+    tests/results/2026-12-21-t10-ap30.toml and 2026-12-22-t10-ap30.toml, and R3 of 2026-12-26 (J, page 6). Rows still off have
+    a wider margin."""
     device = {
         "A": (4.12, 15.51), "B1": (1.24, 2.26), "B2": (1.11, 1.25), "B3": (1.87, 3.48), "C1": (25.99, 28.98),
         "C2": (21.00, 25.98), "D": (29.99, 36.98), "E1": (1.99, 3.99), "E2": (1.99, 4.25), "E3": (1.99, 4.01),
@@ -774,20 +787,23 @@ def check_t10(munix):
         "H1": (1.00, 1.99), "H2": (2.99, 3.98), "H3": (2.99, 3.02), "H4": (3.25, 4.22), "H5": (1.00, 1.99),
         "H5I": (2.99, 3.98), "H5M": (1.00, 2.01), "H6": (1.00, 2.00), "H6R": (1.00, 1.98), "H6C": (3.00, 3.13),
         "H7": (2.25, 2.75), "H8": (3.62, 15.50), "H9": (19.99, 20.99), "H10": (5.87, 6.86),
+        "J1": (1.24, 2.26), "J2": (1.12, 1.26), "J3": (1.87, 3.50), "J4": (1.87, 3.52), "J5": (2.25, 2.75),
+        "J6": (4.12, 5.90), "J7": (1.24, 2.26), "J8": (1.12, 1.26), "J9": (1.25, 2.26), "J10": (1.12, 1.26),
+        "J11": (2.99, 3.97),
     }
     margin = {"A": .06, "B3": .08, "C1": .05, "C2": .23, "D": .17, "F1": .07, "F2": .05, "F3": .06, "F4": .05,
-              "G1": .03, "G2": .07, "G3": .19, "G4": .21, "H6C": .05, "H7": .12}
+              "G1": .03, "G2": .07, "G3": .19, "G4": .21, "H6C": .05, "H7": .12, "J3": .08, "J4": .08, "J5": .12, "J6": .04}
     with tempfile.TemporaryDirectory() as d:
-        sc, p1, p5 = (os.path.join(d, n) for n in ("t10.txt", "1.png", "5.png"))
+        sc, p1, p5, p6 = (os.path.join(d, n) for n in ("t10.txt", "1.png", "5.png", "6.png"))
         with open(sc, "w") as f:
             f.write("15.8s dump %s\n16s tap function\n16.4s tap function\n16.8s tap function\n17.4s tap function\n"
-                    "17.8s dump %s\n18s quit\n" % (p1, p5))
+                    "17.8s dump %s\n18s tap function\n18.8s dump %s\n19s quit\n" % (p1, p5, p6))
         rc, log = run(os.path.join(munix, "build/t10/T10.IMG"), "60s", extra=["--input", sc])
-        if not (os.path.exists(p1) and os.path.exists(p5)):
+        if not all(os.path.exists(p) for p in (p1, p5, p6)):
             return False, "no result pages (exit %d)" % rc
-        text = screentext.screen_text(p1, munix) + "\n" + screentext.screen_text(p5, munix)
+        text = "\n".join(screentext.screen_text(p, munix) for p in (p1, p5, p6))
     got = {m[1]: (float(m[2]), float(m[3]))
-           for m in re.finditer(r"^([A-H]\d*[A-Z]?) .*?(\d+\.\d+) +(\d+\.\d+)$", text, re.M)}
+           for m in re.finditer(r"^([A-J]\d*[A-Z]?) .*?(\d+\.\d+) +(\d+\.\d+)$", text, re.M)}
     bad = ["%s %s" % (k, "%.2f / %.2f (device %.2f / %.2f)" % (got[k] + v) if k in got else "missing")
            for k, v in device.items()
            if k not in got or any(abs(g - w) > max(0.07, w * margin.get(k, 0)) for g, w in zip(got[k], v))]

@@ -28,6 +28,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * Input scripts: a `dump` path of more than 199 characters was cut without a word.
 * `--watch` changed the timing a little: with the SRAMs' extra response cycle on (system clock from 180 MHz), a load of several
   registers took that cycle for each word, not once. A run with `--watch` now takes the same cycles as one without.
+* A DMA memory copy takes 3 bus cycles a word, not 2, when it reads and writes on the same AHB master or within one RAM, as
+  measured on the player (MUNIX M3b, page 5).
+* A load from the RAM the code runs from takes 1 cycle more, 2 with the extra response cycle on, unless it follows another
+  such access directly (MUNIX T10, page 6). MUNIX T13's direct drawing now leaves as much CPU as on the player. Saved states
+  of earlier versions cannot be loaded (save state format 6).
 
 ## [0.2.0] - 2026-12-24
 

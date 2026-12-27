@@ -14,7 +14,10 @@
  *  - with LLP_SRC_EN or LLP_DST_EN set at enable the channel first loads the item
  *    at LLP (SAR, DAR, LLP, CTL_LO, CTL_HI); a block whose LLP is 0 ends the
  *    transfer (the stock driver relies on that with the enables still set).
- * Timing: an item costs 2 hclk cycles on the bus, plus each access's crossing of the bridge to the other clock
+ * Timing: an item costs 2 hclk cycles on the bus while its read and the write of the item before overlap, 3 when they
+ * cannot: both on one AHB master (CTL_LO SMS 26:25 = DMS 24:23) or both in one RAM [measured: MUNIX M3b R2, 1024 words
+ * at 48 MHz with the polling: SYSRAM0 <-> PMU-SRAM 47-49 us with two masters, 63-67 us with one; within SYSRAM0 66-73 us
+ * with either]; plus each access's crossing of the bridge to the other clock
  * domain as the cores pay it (soc_cross_costs: DMAC1 sits with core A, so HIGHRAM costs it what it costs core A)
  * [measured: MUNIX M3b R1, 1024 words SYSRAM0 <-> HIGHRAM1 at 48 / 48 MHz, 225 / 226 us with the polling, about
  * 10.5 hclk per word; emulated 2 + 8 = 10]; the transfer ends, with its interrupt, when the last item has been
@@ -143,6 +146,13 @@ static bool dma_access(dmac_t *d, uint32_t addr, int size, uint32_t *v, bool wri
     return false;
 }
 
+/* two addresses in one RAM, which serves one access at a time */
+static bool same_ram(dmac_t *d, uint32_t a, uint32_t b)
+{
+    const region_t *x = bus_lookup(d->master.map, a), *y = bus_lookup(d->master.map, b);
+    return x && y && x->kind == REG_RAM && y->kind == REG_RAM && x->ram == y->ram;
+}
+
 /* ---- transfers ---------------------------------------------------------------------------- */
 static unsigned width(uint32_t ctl, int shift) { return 1u << ((ctl >> shift) & 7); }
 
@@ -234,6 +244,7 @@ static void step(emu_t *e, void *arg)
         unsigned ms = (c->ctl_lo >> 14) & 7;
         budget = ms ? 2u << ms : 1;
     }
+    unsigned alone = ((c->ctl_lo >> 25) & 3) == ((c->ctl_lo >> 23) & 3) || same_ram(d, c->cur_src, c->cur_dst);
     emu_time_t tb = t;                           /* the bus's share: the items, not a peripheral's stall (the VOP's FIFO
                                                   * full: on the device its handshake stops requesting meanwhile) */
     for (unsigned k = 0; k < budget && c->left; k++) {
@@ -256,7 +267,7 @@ static void step(emu_t *e, void *arg)
             return;
         }
         emu_time_t after = core_now(&d->master);      /* includes a VOP FIFO-full wait */
-        emu_time_t ips = item_ps + (emu_time_t)((uint64_t)d->xc * PS_PER_S / hz);
+        emu_time_t ips = item_ps + (emu_time_t)((uint64_t)(d->xc + alone) * PS_PER_S / hz);
         t = (after > t ? after : t) + ips;
         tb += ips;
         c->cur_src += (uint32_t)si;

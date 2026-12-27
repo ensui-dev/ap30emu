@@ -1386,6 +1386,21 @@ class ClockGates(unittest.TestCase):
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class DmaTime(unittest.TestCase):
+    def test_a_copy_takes_three_cycles_a_word_on_one_master_or_in_one_ram(self):
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dmatime.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            p = subprocess.run([*EMU, img, "--headless", "--until", "100ms", "--watch", "0x03080000"], capture_output=True,
+                               text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        results = re.findall(r"watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)
+        self.assertEqual(results[-1:], ["0x00000001"], p.stderr[-3000:])
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class Usb(unittest.TestCase):
     def test_pc_enumerates_and_reads_a_mass_storage_device(self):
         body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))
@@ -2000,7 +2015,8 @@ PAD  subs r0, #1
             n = [int(x, 16) for x in re.findall(r"uart1> ([0-9A-F]{8})$", log, re.M)]
             self.assertEqual(len(n), 2, log)
             self.assertGreater(n[1], 40000)
-            self.assertLessEqual(abs(n[0] - n[1]), 1, (pad, n))
+            # each count also holds the way into its loop, whose fetches differ by a cycle or two, however many passes
+            self.assertLessEqual(abs(n[0] - n[1]), 2, (pad, n))
 
     def test_ram_init(self):
         # a word of SYSRAM0 the program never writes: 0 by default, noise with --ram-init random, the same per seed

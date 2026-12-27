@@ -78,7 +78,10 @@ static unsigned finish(fu_t *f, unsigned ev, int n, int w)
         int occ = ev == FE_LOAD ? 1 + w : max(n - 2, 1 + w), t = max(n - occ, 1);
         if (f->sb > t) { n += f->sb - t; t = f->sb; }
         run(f, t, w);
-        int s = max(f->end + f->turn + f->ifetch, t);
+        /* left alone, the bank serves the fetch side, for nothing when the buffer is full: a load that doesn't follow
+         * data directly waits for one such access, 1 + w cycles [measured: MUNIX T10 R3 at w = 0 / 1, dependent loads
+         * (J6) 4.12 / 5.90 cycles, 3 / 4 from another RAM; that it is a fetch is inferred] */
+        int s = max(f->end + f->turn + f->ifetch, t + (f->end >= t && !f->ifetch ? 0 : 1 + w));
         n += s - t;
         f->end = (int8_t)(s + occ);
         f->turn = f->ifetch = 0;
