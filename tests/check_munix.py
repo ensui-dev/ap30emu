@@ -1122,8 +1122,10 @@ def check_m11b(munix):
 
 def check_player(munix):
     """The AP30 player preset (MUNIX docs/ap30-player.md): it plays a folder; paused, reset and started again
-    with Play it goes on at the same place (the resume point, kept in PMU-SRAM); after a power cut it stays silent (that
-    RAM is lost). The file's pitch rises every half second, so the recording shows which part of it played.
+    with Play it goes on at the same place (the resume point, kept in PMU-SRAM). A power cut loses that RAM: a player
+    without settings in the flash stays silent then; from MUNIX 0c29d6c on it plays again by itself, from the place written
+    last, which can be earlier in the file (the script's last Play then pauses it). The file's pitch rises every half second,
+    so the recording shows which part of it played.
     From the microSD card and, if the player lists both volumes, from the internal one without a card."""
     keys = ("3.5s tap a\n5s tap a\n6.5s tap a\n", "3.5s tap a\n4.5s tap a\n5.5s tap a\n6.5s tap a\n")
     # Folders, the folder, the track; from MUNIX a4a6cb0 on Folders lists the volumes first (microSD, internal)
@@ -1190,7 +1192,11 @@ def player_run(munix, where, keys):
     if not heard:
         return False, None
     steps, jumps, _ = heard
-    bad = []
+    bad, cut = [], None
+    if len(jumps) == 1 and jumps[0][1] < jumps[0][0]:        # back once: after the power cut, the place in the flash
+        k = next(i for i, (a, b) in enumerate(zip(steps, steps[1:])) if (a, b) == jumps[0]) + 1
+        if len(steps) - k <= 80:                 # (from the start after the cut to that Play: 4 s, a piece per 50 ms)
+            cut, steps, jumps = steps[k], steps[:k], []
     if jumps:
         bad.append("the file's half seconds jump: %s" % jumps)
     if not steps or steps[0] != 0 or not 9 <= steps[-1] <= 12:
@@ -1198,7 +1204,8 @@ def player_run(munix, where, keys):
     if log.count("system reset (script") != 1 or log.count("power-on reset") != 1 or "HARDWARE" in log:
         bad.append("another reset, or a hardware warning")
     return not bad, "; ".join(bad) or ("plays; paused and reset, it goes on at the same place (%d half seconds heard in "
-                                       "order); silent after a power cut" % (steps[-1] + 1))
+                                       "order); %s" % (steps[-1] + 1, "silent after a power cut" if cut is None else
+                                                               "after a power cut from half second %d" % cut))
 
 
 def check_player_card(munix):
