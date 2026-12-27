@@ -13,6 +13,8 @@
  *   4s   microsd no_start 3    ... do not arrive: no start bit, the transfer ends there
  *   5s   battery 3600     battery voltage in mV, from now on
  *   6s   battery 3300 60s linear change from the voltage at 6 s to 3300 mV over 60 s (10 ms steps)
+ *   8s   bluetooth play   a button on the headphones (play, next, previous); on / off: they are switched on / off
+ *   8s   bluetooth send CV1    the Bluetooth module sends these bytes (\xNN for others) at that moment, in any state
  *   7s   reset            a system reset as the watchdog's: RAM and the PMU's scratch registers keep their contents
  *   8s   power_cut        the supply fails and comes back at once: RAM is lost, the firmware boots anew
  *   9s   dump out.png     panel picture (296x240 PNG)
@@ -201,6 +203,24 @@ static bool parse_time(const char *s, emu_time_t *out)
     return true;
 }
 
+/* "CP00\x0D" to bytes, in place; their number, 0 = an escape that isn't one */
+static unsigned unescape(char *s)
+{
+    unsigned n = 0;
+    for (const char *p = s; *p; n++) {
+        if (*p != '\\') { s[n] = *p++; continue; }
+        char h[3] = { 0 }, *e;
+        if (p[1] != 'x' || !p[2] || !p[3]) return 0;
+        h[0] = p[2]; h[1] = p[3];
+        if (!strchr("0123456789abcdefABCDEF", h[0])) return 0;
+        unsigned long v = strtoul(h, &e, 16);
+        if (*e) return 0;
+        s[n] = (char)v;
+        p += 4;
+    }
+    return n;
+}
+
 static void add(script_t *sc, sitem_t it)
 {
     if (sc->n == sc->cap) {
@@ -272,10 +292,16 @@ script_t *script_load(const char *path, char *err, int errlen)
             it.arg = hang || !strcmp(a1, "on");
             add(sc, it);
         } else if (!strcmp(cmd, "bluetooth")) {
-            static const char *const what[] = { "play", "next", "previous", "on", "off" };
+            static const char *const what[] = { "play", "next", "previous", "on", "off", "send" };
             int k = 0;
-            while (k < 5 && strcmp(a1, what[k])) k++;
-            if (k == 5) goto bad;
+            while (k < 6 && strcmp(a1, what[k])) k++;
+            if (k == 6) goto bad;
+            if (k == 5) {
+                if (sscanf(line, "%*s %*s %*s %219s", it.path) != 1) goto bad;
+                unsigned n = unescape(it.path);
+                if (!n || n > BT_FRAME) goto bad;
+                it.action = (int)n;
+            }
             it.kind = S_BT;
             it.arg = k;
             add(sc, it);
@@ -339,7 +365,8 @@ static void run_item(script_t *sc, const sitem_t *it)
         else if (it->action == A_MICROSD) board_set_sd(b, it->arg);
         break;
     case S_BT:
-        if (it->arg < 3) bt_remote(board_bluetooth(b), (bt_remote_t)it->arg);
+        if (it->arg == 5) bt_send(board_bluetooth(b), it->path, (unsigned)it->action);
+        else if (it->arg < 3) bt_remote(board_bluetooth(b), (bt_remote_t)it->arg);
         else bt_set_away(board_bluetooth(b), it->arg == 4);
         break;
     case S_SWAP:

@@ -11,6 +11,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 * Input scripts: `microsd bad_crc [N]` and `microsd no_start [N]` make the next N data blocks read from the card arrive
   damaged (CRC error) or not at all (start-bit error), to see how a firmware copes with a bad contact or a failing card.
+* Input scripts: `bluetooth send BYTES` makes the Bluetooth module send any bytes at that moment, such as `CV1` or `C\xFF`. With
+  `--bluetooth none` the module says nothing else, so a script can play its whole part.
 
 ### Fixed
 

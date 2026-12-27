@@ -925,6 +925,16 @@ class Power(unittest.TestCase):
     def lines(self, log):
         return re.findall(r"uart1> (\d\d)", log)
 
+    def test_script_bluetooth_send_words(self):
+        for word in ("CV1", "C\\x00\\xfF", "\\x43" * 48):
+            rc, log = run_script(POWER_CYCLES, "0.1s bluetooth send %s\n" % word, "0.15s")
+            self.assertEqual(rc, 0, log)
+            self.assertIn("bluetooth: nothing sent: the module has no power", log)
+        for word in ("", "C\\x0", "C\\", "C\\n", "C\\x+1", "C\\x1g", "C" * 49):
+            rc, log = run_script(POWER_CYCLES, "0.1s bluetooth send %s\n" % word, "0.15s")
+            self.assertIn("not understood", log, word)
+            self.assertNotEqual(rc, 0, word)
+
     def test_script_reset_keeps_ram_and_power_cut_loses_it(self):
         rc, log = run_script(POWER_CYCLES, "0.1s reset\n0.2s reset\n0.3s power_cut\n0.4s reset\n", "0.5s")
         self.assertEqual(rc, 0, log)

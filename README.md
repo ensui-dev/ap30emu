@@ -87,6 +87,7 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 4s   microsd bad_crc 3   # the next 3 blocks read from the card arrive damaged; microsd no_start 3: do not arrive (after v0.2.0)
 6s   microsd swap     # with the slot empty: the --second-microsd card is the next one put in (after v0.2.0)
 8s   bluetooth next   # a button on the headphones: play, next, previous; on / off switches them (after v0.2.0)
+8s   bluetooth send CV1   # the Bluetooth module sends these bytes; \xNN for unprintable ones (after v0.2.0)
 5s   battery 3300 60s # battery voltage in mV: now, or a linear change over a time
 7s   reset            # a system reset, as the watchdog's: RAM is kept
 8s   power_cut        # the supply fails and comes back: RAM is lost

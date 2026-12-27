@@ -133,6 +133,12 @@ static void bluetooth_tests(void)
     bt_set_away(m, true); listen(20);
     CHECK(!bt_streaming(m) && heard("CTOK"), "headphones switched off");
     bt_set_away(m, false);
+    bt_send(m, "\0C\xFF" "9", 4); listen(20);
+    CHECK(nin == 4 && !memcmp(in, "\0C\xFF" "9", 4), "bytes from the script");
+    bt_send(m, "CQ", 2); listen(3);
+    CHECK(heard("CQ"), "half a frame, at once");
+    bt_send(m, "I", 1); listen(1);
+    CHECK(heard("I"), "the rest 3 ms later");
     send("CH06\x11\x22\x33\x44\x55\x66", 10); listen(1500);
     CHECK(heard("CHOK"), "reconnected");
     setup(26);
@@ -142,6 +148,15 @@ static void bluetooth_tests(void)
     setup(13);
     send("CQ00", 5); listen(20);
     CHECK(nin == 0 && m->state == 0, "no power, no answer");
+    bt_send(m, "CV1", 3); listen(20);
+    CHECK(nin == 0, "nor bytes from the script");
+    CHECK(bt_add(m, "none"), "a module that says nothing");
+    pin(2, 7, true);
+    listen(2000);
+    send("CQ00", 5); listen(20);
+    CHECK(nin == 0, "none: silent");
+    bt_send(m, "CV1", 3); listen(20);
+    CHECK(heard("CV1"), "none: only what the script sends");
 }
 
 static unsigned nsink;

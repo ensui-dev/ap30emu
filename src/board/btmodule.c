@@ -32,14 +32,16 @@ enum { IDLE, SCANNING, LINKING, CONNECTED };
 
 static emu_time_t char_ps(void) { return (emu_time_t)(10e12 / BAUD); }
 
-static void send(btmodule_t *m, const void *p, unsigned n, emu_time_t t)
+static void queue(btmodule_t *m, const void *p, unsigned n, bool raw, emu_time_t t)
 {
     if (m->qn == BT_QUEUE || n > BT_FRAME) return;
     unsigned i = (m->qhead + m->qn++) % BT_QUEUE;
     memcpy(m->q[i].b, p, n);
-    m->q[i].n = (uint8_t)n;
-    if (!event_queued(&m->tx_ev)) event_schedule(m->soc->emu, &m->tx_ev, t + ANSWER_PS + char_ps());
+    m->q[i].n = n & 0x7F;
+    m->q[i].raw = raw;
+    if (!event_queued(&m->tx_ev)) event_schedule(m->soc->emu, &m->tx_ev, t + (raw ? 0 : ANSWER_PS) + char_ps());
 }
+static void send(btmodule_t *m, const void *p, unsigned n, emu_time_t t) { queue(m, p, n, false, t); }
 static void say(btmodule_t *m, const char *s, emu_time_t t) { send(m, s, (unsigned)strlen(s), t); }
 
 static void say_device(btmodule_t *m, const char *what, const bt_device_t *d, emu_time_t t)
@@ -64,7 +66,7 @@ static void tx_byte(emu_t *e, void *arg)
     }
     bool last = m->qpos == m->q[m->qhead].n;
     if (last) { m->qpos = 0; m->qhead = (m->qhead + 1) % BT_QUEUE; m->qn--; }
-    if (m->qn) event_schedule(e, &m->tx_ev, t + char_ps() + (last ? ANSWER_PS : 0));
+    if (m->qn) event_schedule(e, &m->tx_ev, t + char_ps() + (last && !m->q[m->qhead].raw ? ANSWER_PS : 0));
 }
 
 static void later(btmodule_t *m, emu_time_t t) { event_schedule(m->soc->emu, &m->ev, t); }
@@ -210,6 +212,13 @@ void bt_set_away(btmodule_t *m, bool away)
 {
     m->away = away;
     if (away && m->state == CONNECTED) { link_down(m, "switched off"); say(m, "CTOK", emu_now(m->soc->emu)); }
+}
+
+void bt_send(btmodule_t *m, const void *p, unsigned n)
+{
+    if (!m->power) { LOGI(m, "nothing sent: the module has no power (GPIO2_7)"); return; }
+    if (m->qn == BT_QUEUE) { LOGI(m, "nothing sent: %d frames are waiting already", BT_QUEUE); return; }
+    queue(m, p, n, true, emu_now(m->soc->emu));
 }
 
 bool bt_streaming(const btmodule_t *m) { return m->state == CONNECTED && m->stream; }

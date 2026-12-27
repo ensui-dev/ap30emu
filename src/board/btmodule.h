@@ -28,7 +28,7 @@ typedef struct btmodule {
     uint8_t in[BT_FRAME];                        /* the frame being received */
     unsigned nin;
     bool baud_noted, pins_noted;
-    struct { uint8_t b[BT_FRAME]; uint8_t n; } q[BT_QUEUE];   /* frames to send */
+    struct { uint8_t b[BT_FRAME]; uint8_t n : 7, raw : 1; } q[BT_QUEUE];   /* frames to send; raw: no silence before */
     unsigned qhead, qn, qpos;
     event_t rx_ev, tx_ev, ev;
 } btmodule_t;
@@ -40,6 +40,7 @@ void bt_power(btmodule_t *m, bool on, emu_time_t t);
 void bt_byte(btmodule_t *m, uint8_t b, double baud, emu_time_t t);
 void bt_remote(btmodule_t *m, bt_remote_t key);     /* a button on the headphones */
 void bt_set_away(btmodule_t *m, bool away);
+void bt_send(btmodule_t *m, const void *p, unsigned n);   /* these bytes at once, up to BT_FRAME, in any state */
 bool bt_streaming(const btmodule_t *m);
 struct st;
 void bt_state(struct st *st, btmodule_t *m);
