@@ -617,6 +617,11 @@ def check_m3b(munix):
             lo, hi = (44, 52) if name == "PMUSRAM" and k % 4 in (1, 2) else (62, 74)
             if not lo <= us <= hi:
                 bad.append("copy %s, masters %s: %d us (want %d-%d)" % (name, ("11", "12", "21", "22")[k % 4], us, lo, hi))
+    # core B's code is in HIGHRAM0: its load loop holds copies there up (R2: 66-82 us more, as medians of the row 75)
+    rows = [[int(x) for x in r.split()] for r in re.findall(r"^HIGHRAM0 +((?:\d+ +){7}\d+)$", pages[3], re.M)]
+    more = sorted(b - a for a, b in zip(*rows)) if len(rows) == 2 else []
+    if len(more) != 8 or not 60 <= (more[3] + more[4]) / 2 <= 90:
+        bad.append("copies with HIGHRAM0 under core B's load: %s us more (want about 75)" % more)
     return not bad, "; ".join(bad) or ("tone unbroken from HIGHRAM1 (with core B's load), PMU-SRAM and SYSRAM0, 48 and "
                                        "88.2 kHz; DMA reach all OK, routing lines 6 / 11 / 12 on core B; copy times "
                                        "as on the device; no warning or underrun")

@@ -224,8 +224,15 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   costs 2 hclk plus each access's crossing to the other clock domain as core A pays it (M3b R1: 1024 words
   SYSRAM0 <-> HIGHRAM1 at 48 MHz 225 / 226 us on the device with the polling, emulated 215-231 us). M3b at 192 kHz
   with the old all-zero priorities: one underrun per long-Play rerun of the copies, as on the device; with each
-  channel's reset priority none. Not modelled: a copy's slow-down by core B's load on the same RAM (device +20 us)
-  or by the I2S stream (device +100 us to HIGHRAM1).
+  channel's reset priority none. Core B's load and the I2S stream slow the copies down too: next entry.
+* 2026-12-27, memory copies against core B. MUNIX M3b R2 has all 64 copy times on the device while 192 kHz plays from
+  HIGHRAM1. Core B idle: as here, within about 5 % but for single copies that a task or an interrupt held up. Core B's
+  load loop (48 MHz, 6 instructions in 10.5 cycles, code in HIGHRAM0, a load and a store in HIGHRAM1): copies to and
+  from HIGHRAM0 take 66-82 us more, HIGHRAM1 18-29 us more, SYSRAM0 and PMU-SRAM nothing. One rule fits both: about
+  0.55 cycles a word for each access of core B to that RAM. Modelled for its code: 0.6 of a cycle per instruction
+  executed during a transaction, paid after it (HIGHRAM0 277-316 us, device 270-309). Not modelled: its data accesses,
+  which nothing counts, and what the copy costs core B. Peripheral transfers are left alone. Save-state
+  format 9.
 * 2026-11-25, calibration against the device's M4D run (MUNIX tests/results/2026-11-25-m4d-ap30.toml): PLL lock
   328 reference cycles (device 82 us at 4 MHz; the TRM's 1500 is a maximum); SRAM response cycle charged on loads
   and instruction fetches, not on stores (write buffer): busy-loop ratio 305 vs 300 on the device; the panel took

@@ -45,6 +45,8 @@ typedef struct dmach {
     bool active;
     bool waiting;                                /* parked until its handshake interface requests */
     bool ending;                                 /* the last items are on their way: done at the event */
+    bool contend;                                /* the transaction shares a RAM with core B's code */
+    uint64_t insns;                              /* core B's instruction count at that transaction's start */
     unsigned line;
     event_t ev;
     struct dmac *d;
@@ -153,6 +155,18 @@ static bool same_ram(dmac_t *d, uint32_t a, uint32_t b)
     return x && y && x->kind == REG_RAM && y->kind == REG_RAM && x->ram == y->ram;
 }
 
+/* Core B's code in one of a memory copy's RAMs: each of its instructions holds the copy up by 0.6 of its cycles, paid
+ * after the transaction. Measured: MUNIX M3b R2, 4 KiB SYSRAM0 <-> HIGHRAM0 while core B loops there at 48 MHz, 6
+ * instructions in 10.5 cycles: 66-82 us more, 3.6 cycles a word. Not modelled: its data accesses (HIGHRAM1 there,
+ * 2 in 10.5 cycles: 18-29 us more). Core A's own code is in the fitted item costs. */
+static const core_t *codes_ram(dmac_t *d, const dmach_t *c)
+{
+    const core_t *b = &d->soc->emu->core[1];
+    if (b->state != CORE_RUN || !b->fetch_ram) return 0;
+    const region_t *x = bus_lookup(d->master.map, c->cur_src), *y = bus_lookup(d->master.map, c->cur_dst);
+    return (x && x->kind == REG_RAM && x->ram == b->fetch_ram) || (y && y->kind == REG_RAM && y->ram == b->fetch_ram) ? b : 0;
+}
+
 /* ---- transfers ---------------------------------------------------------------------------- */
 static unsigned width(uint32_t ctl, int shift) { return 1u << ((ctl >> shift) & 7); }
 
@@ -201,6 +215,16 @@ static void step(emu_t *e, void *arg)
     emu_time_t t = c->ev.when;
     (void)e;
     if (!c->active) return;
+    if (c->contend) {
+        const core_t *b = &d->soc->emu->core[1];
+        emu_time_t held = (emu_time_t)((b->insn_count - c->insns) * 3u * PS_PER_S / (5u * (b->hz ? b->hz : 24000000u)));
+        c->contend = false;
+        if (held) {
+            if (d->bus_free < t + held) d->bus_free = t + held;
+            event_schedule(e, &c->ev, t + held);
+            return;
+        }
+    }
     if (c->ending) { c->ending = false; finish(c, false); return; }
     if ((c->cfg_lo & (1u << 8)) || soc_gated(d->soc, d == &g_dmac[0] ? 0x7D : 0x4B)) {   /* suspended or no clock: later */
         event_schedule(d->soc->emu, &c->ev, t + 10 * PS_PER_US);
@@ -245,6 +269,9 @@ static void step(emu_t *e, void *arg)
         budget = ms ? 2u << ms : 1;
     }
     unsigned alone = ((c->ctl_lo >> 25) & 3) == ((c->ctl_lo >> 23) & 3) || same_ram(d, c->cur_src, c->cur_dst);
+    const core_t *b = tt == 0 && line == 16 ? codes_ram(d, c) : 0;
+    c->contend = b != 0;
+    c->insns = b ? b->insn_count : 0;
     emu_time_t tb = t;                           /* the bus's share: the items, not a peripheral's stall (the VOP's FIFO
                                                   * full: on the device its handshake stops requesting meanwhile) */
     for (unsigned k = 0; k < budget && c->left; k++) {
@@ -300,7 +327,7 @@ static void enable(dmac_t *d, unsigned n, emu_time_t now)
         return;
     }
     c->active = true;
-    c->waiting = c->ending = false;
+    c->waiting = c->ending = c->contend = false;
     master_at(d, now);
     if ((c->ctl_lo & ((1u << 27) | (1u << 28))) && (c->llp & ~3u)) {
         if (!load_lli(c, c->llp)) { finish(c, true); return; }
