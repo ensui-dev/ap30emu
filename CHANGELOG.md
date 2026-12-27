@@ -14,6 +14,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Fixed
 
+* `--persist DIR` makes the folder if it's missing, and one that can't be used is refused at the start. The run used to go on, lose
+  everything the firmware had written and end with status 0; a scripted run whose saves fail at the end now ends with 1.
 * `--sd-dir` and `--internal-dir`: emoji and other characters above U+FFFF in file names are written as a PC writes them (two
   UTF-16 units); they were replaced by `_`. In a name that is not valid UTF-8, an accented Latin-1 letter no longer takes the
   letters after it with it.

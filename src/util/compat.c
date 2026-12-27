@@ -2,8 +2,11 @@
 /* Copyright (c) the ap30emu contributors */
 #include "compat.h"
 
-#ifdef _WIN32
 #include <errno.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <direct.h>
 #include <fcntl.h>
 #include <io.h>
 #include <process.h>
@@ -53,6 +56,10 @@ int compat_rename_replace(const char *from, const char *to)
     errno = EACCES;
     return -1;
 }
+
+static int make_dir(const char *path) { return _mkdir(path); }
+static int is_sep(char c) { return c == '/' || c == '\\'; }
+static int writable(const char *path) { return _access(path, 2); }
 
 int compat_temp_dir(char *buf, size_t n, const char *prefix)
 {
@@ -111,6 +118,10 @@ int64_t compat_file_size(int fd)
 
 int compat_rename_replace(const char *from, const char *to) { return rename(from, to); }
 
+static int make_dir(const char *path) { return mkdir(path, 0777); }
+static int is_sep(char c) { return c == '/'; }
+static int writable(const char *path) { return access(path, W_OK | X_OK); }
+
 int compat_temp_dir(char *buf, size_t n, const char *prefix)
 {
     const char *base = getenv("TMPDIR");
@@ -139,3 +150,24 @@ void compat_sleep_us(unsigned us)
 }
 
 #endif
+
+int compat_make_dirs(const char *path)
+{
+    char p[1024];
+    size_t n = strlen(path);
+    if (!n || n >= sizeof p) { errno = n ? ENAMETOOLONG : ENOENT; return -1; }
+    memcpy(p, path, n + 1);
+    while (n > 1 && is_sep(p[n - 1])) p[--n] = 0;   /* Windows' stat does not take "dir/" */
+    for (size_t i = 1; i < n; i++) {                /* the folders above it; the last step reports what went wrong */
+        if (!is_sep(p[i]) || is_sep(p[i - 1])) continue;
+        char c = p[i];
+        p[i] = 0;
+        make_dir(p);
+        p[i] = c;
+    }
+    struct stat st;
+    int why = make_dir(p) ? errno : 0;
+    if (stat(p, &st)) { errno = why; return -1; }
+    if ((st.st_mode & S_IFMT) != S_IFDIR) { errno = ENOTDIR; return -1; }
+    return writable(p);
+}

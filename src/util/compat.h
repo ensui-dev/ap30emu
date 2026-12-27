@@ -20,6 +20,9 @@ int     compat_truncate(int fd, uint64_t size);                   /* 0 on succes
 int64_t compat_file_size(int fd);                                 /* -1 on error */
 int     compat_rename_replace(const char *from, const char *to);  /* rename over an existing file; 0 on success */
 
+/* make a folder, and the ones above it, unless it is there. 0 if it is a folder that can be written to, else -1 + errno */
+int     compat_make_dirs(const char *path);
+
 /* a new empty folder in the system's temporary folder (TMPDIR, /tmp; Windows: %TEMP%), named PREFIX + a
  * unique suffix; its path in buf. 0 on success */
 int     compat_temp_dir(char *buf, size_t n, const char *prefix);

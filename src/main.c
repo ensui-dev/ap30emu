@@ -89,7 +89,7 @@ static const char USAGE[] =
         "                      reads get R1 bit 19 ERROR and no data, the host's data timeout runs out)\n"
         "  --write-log FILE    write each write command's sectors as 'time device first-sector count' lines\n"
         "                      (physical sectors of the card or the internal flash)\n"
-        "  --persist DIR       keep what the firmware writes in DIR/internal.cow and DIR/microsd-<card>.cow\n"
+        "  --persist DIR       keep what the firmware writes in DIR/internal.cow and DIR/microsd-<card>.cow; DIR is made if missing\n"
         "                      (one per card) across runs\n"
         "                      (backing files are never written; without --persist writes vanish at exit)\n"
         "  --quantum TIME      longest slice a core runs ahead (default 250ns)\n"
@@ -594,6 +594,7 @@ bad:
     g_window = !headless;
     char imsg[1200];
     if (check_image(image, imsg, sizeof imsg)) return fail("%s", imsg);
+    if (persist && compat_make_dirs(persist)) return fail("--persist: cannot use the folder '%s': %s", persist, strerror(errno));
     soc_t *s = soc_new(e);
     s->image = read_file(image, &s->image_size);
     if (!s->image) return fail("cannot read the firmware image '%s': %s", image, strerror(errno));
@@ -944,18 +945,19 @@ bad:
         hooks_flush(&hooks[1]);
         fclose(hooks[0].log);
     }
+    int unsaved = 0;                                /* the --persist folder could not be written after all */
     for (int k = 0; k < 2; k++) {
         emu_log(e, LOG_INFO, "%s: %llu sectors read, %llu written%s", disk_name(disks[k]),
                 (unsigned long long)cards[k].reads, (unsigned long long)cards[k].writes,
                 persist ? "" : (cards[k].writes ? " (discarded: no --persist)" : ""));
-        if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
+        if (persist && disk_save_overlay(disks[k], cowpath[k], derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); unsaved = 1; }
         if (export_path[k] && disk_export(disks[k], export_path[k], derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
     }
-    if (persist && second && disk_save_overlay(second, second_cow, derr, sizeof derr)) fprintf(stderr, "ap30emu: %s\n", derr);
+    if (persist && second && disk_save_overlay(second, second_cow, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); unsaved = 1; }
     usbip_free(usbip);
     usbhost_report(usbhost);
     usbhost_free(usbhost);
-    int rc = e->exit_code;
+    int rc = e->exit_code ? e->exit_code : unsaved;
     if (gt) fclose(gt);
     if (e->logf) fclose(e->logf);
     emu_free(e);

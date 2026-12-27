@@ -1139,6 +1139,21 @@ class SdFaults(unittest.TestCase):
             self.assertEqual(word(again)[-1:], word(log)[-1:])
             self.assertEqual(word(log)[-1], two)
 
+    def test_persist_folder(self):
+        """--persist makes the folder; one that can't be used is refused before the run, not after it."""
+        with tempfile.TemporaryDirectory() as d:
+            new, taken = os.path.join(d, "a", "b"), os.path.join(d, "file")
+            open(taken, "w").close()
+            rc, log = run_script(SD_READS, "", "0.01s", ["--microsd", "--persist", new])
+            self.assertEqual(rc, 0, log)
+            self.assertIn("internal.cow", os.listdir(new))
+            self.assertEqual(run_script(SD_READS, "", "0.01s", ["--microsd", "--persist", new])[0], 0)
+            for bad in (taken, os.path.join(taken, "x")):
+                rc, log = run_script(SD_READS, "", "0.01s", ["--persist", bad])
+                self.assertEqual(rc, 1)
+                self.assertIn("--persist: cannot use the folder", log)
+                self.assertNotIn("coreA", log)
+
     def test_bad_counts_are_refused(self):
         for word in ("x", "-1", "3x"):
             rc, log = run_script(SD_READS, "0s microsd bad_crc %s\n" % word, "0.01s", ["--microsd"])

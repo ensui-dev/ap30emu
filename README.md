@@ -143,7 +143,7 @@ tag sectors, the image in both firmware slots, an empty settings partition (the 
 defaults and formats the user volume on its first boot), and an MBR + FAT32 user volume. The microSD card is
 `--sd IMAGE` or a blank 1 GiB FAT32 card (with `--microsd` / F8). Writes land in a copy-on-write overlay; backing
 files are opened read-only. `--persist DIR` saves the overlays as `DIR/internal.cow` and `DIR/microsd-<card>.cow` (one per card) and
-loads them next time; an overlay saved for a different base (other image, dump or emulator layout) is refused.
+loads them next time (DIR is made if it's missing); an overlay saved for a different base (other image, dump or emulator layout) is refused.
 A write to the boot area (physical sectors below 0x2000) raises a hardware warning: on the device it would
 destroy the loader and the recovery path.
 
