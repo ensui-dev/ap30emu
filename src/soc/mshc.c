@@ -99,7 +99,7 @@ static void check_speed(mshc_t *m)
 {
     sdcard_t *c = card(m);
     uint64_t hz = card_hz(m);
-    if (!c || !hz) return;
+    if (!c || !hz || c->restarted) return;       /* a stop command after a timeout still goes out at the old clock */
     if (!m->identified && hz > 404000)
         warn_once(m, 0, "sd-ident-clock", "identification above 400 kHz (SD spec: 100-400 kHz until CMD3)");
     if (hz > (c->hs ? 50500000ull : 25250000ull))

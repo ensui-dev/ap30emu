@@ -389,9 +389,12 @@ int main(void)
     wr(0x44, 0xFFFF);
     CHECK(cmd(13, rca << 16, RESP) & (1u << 8), "hung card: no response to CMD13");
     sdcard_hang(&card, false);
+    CHECK(card.restarted, "a card back from a hang waits for CMD0");
     CHECK(card.state == 0, "hung card: idle again once it answers");
     wr(0x14, 0xFFFFFF40u);
 
+    { uint32_t rs[4]; bool bz; int dd; sdcard_cmd(&card, 0, 0, rs, &bz, &dd); }
+    CHECK(!card.restarted, "CMD0: the host has started it again");
     sdcard_power_cycle(&card);
     CHECK(!card.dead && card.state == 0, "power cut: the card comes back idle at power-on");
 

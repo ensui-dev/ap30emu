@@ -71,6 +71,7 @@ void sdcard_power_cycle(sdcard_t *c)
     c->data_dir = DATA_NONE;
     c->buffer_page = 0;
     c->buffer_hit = false;
+    c->restarted = false;
     c->dead = c->ecc_fail = false;               /* torn sectors stay unreadable until written */
 }
 
@@ -78,7 +79,9 @@ void sdcard_hang(sdcard_t *c, bool on)
 {
     if (c->hung == on) return;
     c->hung = on;
-    if (!on) sdcard_power_cycle(c);
+    if (on) return;
+    sdcard_power_cycle(c);
+    c->restarted = true;
 }
 
 static uint32_t r1(sdcard_t *c)

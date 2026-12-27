@@ -57,6 +57,7 @@ typedef struct sdcard {
     uint64_t bytes_in, cut_at;
     bool dead;
     bool hung;                                   /* answers nothing though inserted (input script `microsd hang`) */
+    bool restarted;                              /* back from that as after power-up, and the host hasn't sent CMD0 since */
     unsigned bad_crc, no_start;                  /* so many of the next read blocks arrive damaged / without a start bit
                                                   * (input script `microsd bad_crc`, `microsd no_start`) */
     uint8_t torn_mode;                           /* SDCARD_TORN_*: what the sector in progress holds after a cut */

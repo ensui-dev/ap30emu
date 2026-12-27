@@ -43,6 +43,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * A load from the RAM the code runs from takes 1 cycle more, 2 with the extra response cycle on, unless it follows another
   such access directly (MUNIX T10, page 6). MUNIX T13's direct drawing now leaves as much CPU as on the player. Saved states
   of earlier versions cannot be loaded (save state format 6).
+* Input scripts: after `microsd hang` and `microsd ok`, the stop command a driver sends when its read times out no longer raises
+  `sd-clock-too-fast`: the driver can't know yet that the card has started again. The clock is checked from its next CMD0 on.
 
 ## [0.2.0] - 2026-12-24
 
