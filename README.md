@@ -19,7 +19,7 @@ Status: **in development**, steps a-h of [docs/architecture.md](docs/architectur
   IMDCT36 / SYNTH / HIFIACC (FLAC, ALAC, APE) accelerators, the SD/MMC hosts with the internal SD-NAND and a microSD card
   built from a host folder, I2C with the RTC and the CS43198 DAC, the ACODEC PLL, I2S1 out (to a WAV file or the
   window's sound) and I2S0 in, inputs, an SDL3 window.
-* MUNIX test images T0, M2, M3, M3B, M4, M4D, M4N, M5, M5B, M6A, M6B, M7A, M7B, M7C, M7D, M8A, M8B, M10A, M10B, M11A, M11B, M12B, T10, T11, T12 and MUNIX's player preset pass their checks (`make check`), several
+* MUNIX test images from T0 to T23 and M2 to M13A, and MUNIX's player preset, have checks (`make check`), several
   against values measured on a device (M4's frame times within 0.1 %, the panel's tear drift within 10 %, M7B's
   176.4 kHz running 0.68 % fast as on the device).
 * Official firmware, from your own copy: V1.8.3, V1.7.8, the factory 5.0.0 and the July 0.0.0 build boot to their
@@ -69,8 +69,8 @@ F8 microSD; F1 help, F2 glass mask (rounded corners, radius 60 px), F3 outline l
 layout circle), F4 status line, F9 pause, F12 screenshot, R record a GIF, F11 / F10 save / load state, Esc quit.
 Drop an image on the window to restart with it (same options), or a `.state` file to load it.
 
-Bindings and start-up settings come from `ap30emu.toml` in the current directory, else
-`~/.config/ap30emu/config.toml` (Windows: `%APPDATA%\ap30emu\config.toml`), else `--config FILE`; `ap30emu --print-config > ap30emu.toml` writes the defaults
+Bindings and start-up settings come from one file: `--config FILE`, else `ap30emu.toml` in the current directory, else
+`~/.config/ap30emu/config.toml` (`$XDG_CONFIG_HOME/ap30emu` if set; Windows: `%APPDATA%\ap30emu\config.toml`); `ap30emu --print-config > ap30emu.toml` writes the defaults
 to edit (`[keys]` action = ["SDL key name", ...], `[window]`, `[board]`). Command-line options override the file.
 
 Headless runs take a timed input script (`--input FILE`), one command per line, times from the start of the run:
@@ -80,7 +80,7 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 2s   tap play 300ms   # press + release (default 100 ms)
 3s   wheel +5         # volume wheel steps, + = the firmware's "volume up" (`wheel +5 200ms`: 200 ms per detent)
 4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off; microsd hang|ok: the card stops answering
-4s   microsd bad_crc 3   # the next 3 blocks read from the card arrive damaged; microsd no_start 3: do not arrive
+4s   microsd bad_crc 3   # the next 3 blocks read from the card arrive damaged; microsd no_start 3: do not arrive (after v0.2.0)
 5s   battery 3300 60s # battery voltage in mV: now, or a linear change over a time
 7s   reset            # a system reset, as the watchdog's: RAM is kept
 8s   power_cut        # the supply fails and comes back: RAM is lost
@@ -115,7 +115,7 @@ starts at the host's local time (`--rtc "2026-11-25 12:00:00"` to set it).
 To play music with the official firmware: `--sd-dir ~/Music/some-album` (a FAT32 card holding a copy of the
 folder tree, long names kept; nothing is copied into memory), then Files -> SD Card (confirm "Update Library?"
 with a long press of A), select a file, long-press A. `--export-sd FILE` / `--export-emmc FILE` write the card or
-the internal flash as the firmware left them, as sparse raw images.
+the internal flash as the firmware left them, as sparse raw images (headless runs only).
 
 To play from the internal storage instead, start the firmware once with `--persist DIR` (its first start formats that
 storage), quit at the menu, then add `--internal-dir ~/Music/some-album` (216 MiB; Files -> the only entry). The
