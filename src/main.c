@@ -115,7 +115,12 @@ static const char USAGE[] =
         "  --log-level N       0 error, 1 warn, 2 info (default), 3 debug\n"
         "  --log FILE          write the log to FILE instead of stderr\n"
         "  --rom-write WHAT    what a store to the boot ROM (core A, 0 to 0x3FFF) does: ignore (default, as on the AP30;\n"
-        "                      the log names it) or fault (a bus error: finds stores through a null pointer)\n"
+        "                      the log names it), fault (a bus error: finds stores through a null pointer) or\n"
+        "                      stop (exit 3 with the registers)\n"
+        "  --dwt on|off        the cores' data watchpoints: on (default, as on the AP30) or off (a chip without them)\n"
+        "  --dwt-delay N       cycles from a buffered store to its watchpoint's exception (default 2, fitted to the AP30)\n"
+        "  --late-bus-faults N cycles from a buffered store to its bus fault (default 5, fitted to the AP30), or off: at\n"
+        "                      once, with the store's own address, which finds the place more easily\n"
         "  --strict            stop (exit 3) at the first hardware warning\n"
         "  --stop-on-reset     stop (exit 4) at the first system reset after boot\n"
         "  -h, --help          this text\n"
@@ -323,7 +328,8 @@ int main(int argc, char **argv)
     emu_time_t until = 10 * PS_PER_S, quantum = 0;   /* 0: keep emu_new's default (250 ns) */
     int log_level = LOG_INFO;
     const char *fw2_image = 0;
-    bool strict = false, rom_fault = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
+    int dwt_delay = -1, bus_delay = -2;          /* --dwt-delay, --late-bus-faults: not given */
+    bool strict = false, rom_fault = false, rom_stop = false, no_dwt = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
     double speed = 0;
@@ -519,8 +525,23 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--log-level") && v) { log_level = atoi(v); i++; }
         else if (!strcmp(a, "--strict")) strict = true;
         else if (!strcmp(a, "--rom-write") && v) {
-            if (strcmp(v, "ignore") && strcmp(v, "fault")) return fail("--rom-write: ignore or fault, not \"%s\"", v);
+            if (strcmp(v, "ignore") && strcmp(v, "fault") && strcmp(v, "stop")) return fail("--rom-write: ignore, fault or stop, not \"%s\"", v);
             rom_fault = !strcmp(v, "fault");
+            rom_stop = !strcmp(v, "stop");
+            i++;
+        }
+        else if (!strcmp(a, "--dwt") && v) {
+            if (strcmp(v, "on") && strcmp(v, "off")) return fail("--dwt: on or off, not \"%s\"", v);
+            no_dwt = !strcmp(v, "off");
+            i++;
+        }
+        else if ((!strcmp(a, "--dwt-delay") || !strcmp(a, "--late-bus-faults")) && v) {
+            bool bus = a[2] == 'l';
+            char *end;
+            long n = strtol(v, &end, 10);
+            if (bus && !strcmp(v, "off")) n = -1;
+            else if (end == v || *end || n < 0 || n > 100000) return fail("%s: 0 to 100000 cycles, not \"%s\"", a, v);
+            if (bus) bus_delay = (int)n; else dwt_delay = (int)n;
             i++;
         }
         else if (!strcmp(a, "--fw2")) fw2 = true;
@@ -602,6 +623,10 @@ bad:
     e->log_level = log_level;
     e->strict = strict;
     e->rom_fault = rom_fault;
+    e->rom_stop = rom_stop;
+    e->no_dwt = no_dwt;
+    if (dwt_delay >= 0) e->dwt_delay = (unsigned)dwt_delay;
+    if (bus_delay > -2) e->bus_fault_delay = bus_delay;
     e->no_jit = no_jit;
     if (jit_hot) e->jit_hot = (unsigned)jit_hot;
     if (quantum) e->quantum = quantum;

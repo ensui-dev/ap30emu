@@ -467,10 +467,16 @@ next:
             self.check_stkerr(m)
 
     def test_fault_on_a_lost_stack_ends(self):
-        # the fault, then its handler's own push at priority -1: lockup, not a fault without end
-        m, st = run(self.BAD_SP + "  udf #1\n  bkpt #0\nhard_h:\n  push {r0}\n  bkpt #9\n", {3: "hard_h"})
+        # the fault, then its handler's own push at priority -1, without the write buffer: lockup, not a fault without end
+        prog = "%s  udf #1\n  bkpt #0\nhard_h:\n  push {r0}\n  dsb\n  bkpt #9\n"
+        nobuf = "  ldr r0, =0xE000E008\n  movs r1, #2\n  str r1, [r0]\n"
+        m, st = run(nobuf + prog % self.BAD_SP, {3: "hard_h"})
         self.assertEqual(st, "lockup")
         self.assertTrue(m.cfsr() & (1 << 12))
+        # with it the push's error comes late, is pended and "does not cause a lockup" (ARMv7-M ARM B1.5)
+        m, st = run(prog % self.BAD_SP, {3: "hard_h"})
+        self.assertEqual((st, bkpt_imm(m)), ("held", 9))
+        self.assertEqual(m.cfsr() & 0x1E00, 1 << 12 | 1 << 10)
 
     def test_unstacking_error_is_a_hardfault(self):
         m, st = run("  svc #0\n  bkpt #0\nsvc_h:\n" + self.BAD_SP + "  bx lr\n", {11: "svc_h"})
@@ -1505,6 +1511,38 @@ class RomWrite(unittest.TestCase):
                 self.assertEqual(len(counts), 1)
             p = subprocess.run([*EMU, img, "--headless", "--rom-write", "no"], capture_output=True, text=True, timeout=60)
             self.assertEqual(p.returncode, 1)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class Watchpoints(unittest.TestCase):
+    def test_watchpoints_and_late_bus_faults_as_on_the_device(self):
+        # as MUNIX T32 found on the device: 3 and 6 instructions behind a buffered store; then every option
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dwt.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            for mode, want, behind in (([], 0x100, 0x00030006), (["--dwt-delay", "0"], 0x100, 0x00010006),
+                                       (["--late-bus-faults", "9"], 0x100, 0x0003000A),
+                                       (["--late-bus-faults", "off"], 0x101, 0x00030000), (["--dwt", "off"], 0x200, None)):
+                counts = set()
+                for engine in (["--no-jit"], ["--jit-hot", "1"], []):
+                    p = subprocess.run([*EMU, img, "--headless", "--until", "100ms", "--watch", "0x03080000,0x03080004"] + mode + engine,
+                                       capture_output=True, text=True, timeout=120)
+                    self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                    last = dict(re.findall(r"watch (0x0308000[04]): 0x\w+ -> (0x\w+)", p.stderr))
+                    self.assertEqual(last.get("0x03080000"), "0x%08x" % want, (mode, engine, p.stderr[-3000:]))
+                    if behind is not None:
+                        self.assertEqual(last.get("0x03080004"), "0x%08x" % behind, (mode, engine))
+                        self.assertIn("coreA: watchpoint 0: store at 0x00000000 by pc 0x", p.stderr)
+                    counts.add(re.search(r"coreA: .* (\d+) instructions", p.stderr).group(1))
+                self.assertEqual(len(counts), 1)
+            p = subprocess.run([*EMU, img, "--headless", "--until", "100ms", "--rom-write", "stop"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 3)
+            self.assertIn("stopped (--rom-write stop)", p.stderr)
+            for bad in (["--dwt", "no"], ["--dwt-delay", "x"], ["--late-bus-faults", "-3"]):
+                p = subprocess.run([*EMU, img, "--headless", *bad], capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 1)
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")

@@ -7,6 +7,22 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+### Added
+
+* The cores' data watchpoints (DWT) and the DebugMonitor exception, as measured on an AP30 (MUNIX T32): four comparators for
+  loads, stores or instructions, on ranges of up to 32 KiB. Firmware can use them to notice stores through a null pointer,
+  which the chip itself ignores. Core B is taken to have the same unit. `--dwt off` gives a chip without it.
+* `--rom-write stop` ends the run (exit 3) with the registers at the first store to the boot ROM, for any firmware.
+* `--dwt-delay` and `--late-bus-faults` set how many cycles behind a buffered store its watchpoint and its bus fault come.
+
+### Changed
+
+* A buffered store to an address that doesn't exist is reported as on the device (MUNIX T31, T32): 5 cycles later, as an
+  imprecise bus fault without the address, also when the next instructions are slow. `--late-bus-faults off` reports it at
+  once with its address, as before. With ACTLR.DISDEFWBUF set, faults are precise, as on the device.
+* BKPT raises DebugMonitor when the firmware has switched that on. Otherwise it still halts the core.
+* Save states from 0.3.0 don't load.
+
 ## [0.3.0] - 2026-12-29
 
 Sound in USB Audio mode, Bluetooth headphones to connect to, the player's two firmware slots, and hardware blocks that can be

@@ -22,6 +22,7 @@
 #define SCR_SEVONPEND   (1u << 4)
 
 static void arb_dirty(core_t *c);
+static void late_deliver(core_t *c, uint64_t by);
 
 /* ---- timing ----------------------------------------------------------------------------- */
 /* fixed-point conversions: multiplications only, no 128-bit division on the hot path */
@@ -96,6 +97,14 @@ typedef enum { BUS_OK, BUS_ERROR, BUS_STALL } bus_result_t;
 /* a store to the boot ROM is lost; it is often one through a null pointer, so say it, once in a row per instruction */
 static void rom_store(core_t *c, uint32_t addr, int size, uint32_t v)
 {
+    if (c->emu->rom_stop) {
+        emu_log(c->emu, LOG_ERR, "%s: store of 0x%0*x to the boot ROM at 0x%08x (a null pointer?): stopped (--rom-write stop)",
+                c->name, size * 2, size == 4 ? v : v & ((1u << (8 * size)) - 1), addr);
+        cpu_dump(c, LOG_ERR);
+        c->emu->stop = true;
+        c->emu->exit_code = 3;
+        return;
+    }
     static uint32_t last_pc = 1;
     static unsigned said;
     if (c->insn_pc == last_pc || said > 20) return;
@@ -130,6 +139,7 @@ static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, boo
             c->stall += r->xstore;               /* across the bridge: the store waits for it */
         if (r->ram->gated_banks || c->nwatch) c->data_size = c->data2_size = 0;  /* bank gating / watchpoints */
         else if (r->xload | r->xstore | ((r->base | r->size) & 3)) {}   /* across the bridge: never on the inline paths */
+        else if ((c->dwt_rd | c->dwt_wr) && dwt_covers(c, r->base, r->size, r->kind == REG_RAM)) {}   /* a watchpoint */
         else {
         if (c->data_base != r->base || !c->data_size) {   /* keep the previous region as the second entry */
             c->data2_ptr = c->data_ptr; c->data2_base = c->data_base; c->data2_size = c->data_size;
@@ -269,6 +279,7 @@ bool mem_read_slow(core_t *c, uint32_t addr, int size)
         if (c->apb_busy > t) c->stall += (uint32_t)(c->apb_busy - t);
         c->stall += c->apb_rd_extra;
     }
+    if (c->dwt_rd) dwt_data(c, addr, size, false);
     return bus_access(c, addr, size, v, false);
 }
 
@@ -288,6 +299,16 @@ bool mem_write_slow(core_t *c, uint32_t addr, int size, uint32_t v)
         uint64_t t = c->cycles + c->stall;
         if (c->apb_busy > t) { c->stall += (uint32_t)(c->apb_busy - t); t = c->apb_busy; }
         c->apb_busy = t + c->apb_occ;
+    }
+    if (c->dwt_wr) dwt_data(c, addr, size, true);
+    if (c->emu->bus_fault_delay >= 0 && !(c->actlr & ACTLR_DISDEFWBUF) && addr < 0xE0000000u &&
+        !(c->emu->rom_fault && addr < 0x4000)) {  /* --rom-write fault names the store itself */
+        /* out of the write buffer: the core is some instructions further when the bus answers with an error (MUNIX T31,
+         * T32). The private peripheral bus is strongly ordered: no buffer */
+        uint32_t bad;
+        bus_result_t res = bus_try(c, addr, size, &v, true, &bad);
+        if (res == BUS_ERROR) cpu_late(c, LATE_BUS, (unsigned)c->emu->bus_fault_delay);
+        return res != BUS_STALL;
     }
     return bus_access(c, addr, size, &v, true);
 }
@@ -314,7 +335,7 @@ int32_t mem_fetch16_slow(core_t *c, uint32_t addr)
         if (c->fetch_wait != r->ram->wait) c->fs = (addr >> 1) & 1;   /* the states are per wait state */
         c->fetch_wait = r->ram->wait;
         c->fetch_ram = r->ram;
-        c->fetch_plain = !(r->xload | r->ram->gated_banks | c->nwatch);
+        c->fetch_plain = !(r->xload | r->ram->gated_banks | c->nwatch) && !(c->dwt_rd && dwt_covers(c, r->base, r->size, false));
         data_vars(c);
         c->fetch_dc = dc_for_region(r->ram, r->ram_off);
         return hwv;
@@ -461,8 +482,10 @@ static void exc_entry(core_t *c, unsigned exc, uint32_t ret)
     uint32_t xp = xpsr(c) | (align ? (1u << 9) : 0), bad;
     uint32_t vals[8] = { c->r[0], c->r[1], c->r[2], c->r[3], c->r[12], c->r[14], ret, xp };
     bus_result_t res = BUS_OK;
-    for (int i = 0; i < 8 && res == BUS_OK; i++)
+    for (int i = 0; i < 8 && res == BUS_OK; i++) {
+        if (c->dwt_wr) dwt_data(c, frame + 4u * (unsigned)i, 4, true);
         res = bus_try(c, frame + 4u * (unsigned)i, 4, &vals[i], true, &bad);
+    }
     if (res == BUS_STALL) return;
     if (using_psp(c)) c->psp = frame; else c->msp = frame;   /* also after an error */
     uint32_t excret = c->ipsr ? 0xFFFFFFF1u : (using_psp(c) ? 0xFFFFFFFDu : 0xFFFFFFF9u);
@@ -471,6 +494,14 @@ static void exc_entry(core_t *c, unsigned exc, uint32_t ret)
         later = derived_fault(c, CFSR_STKERR, exec_priority(c, false), "saving the registers for an exception");
         if (!later) return;
         if (exc_group(c, later) < exc_group(c, exc)) { unsigned e = exc; exc = later; later = e; }
+    }
+    if (c->late) {                               /* late arrival (Cortex-M3 TRM 3.9.1, ARMv7-M ARM B1.5.11): an event that comes
+                                                  * while the registers are saved goes first, with this frame; the exception
+                                                  * under way stays pending. Not modelled for interrupts */
+        int g;
+        late_deliver(c, c->cycles + exc_entry_cycles(c));
+        unsigned e = pending_best(c, &g);
+        if (e && g < exc_group(c, exc)) { c->pending[exc] = true; exc = e; }
     }
     exc_take(c, exc, excret);
     if (later) c->pending[later] = true;
@@ -502,6 +533,7 @@ static void exc_return(core_t *c, uint32_t excret)
     uint32_t v[8], bad;
     unsigned stall0 = c->stall;                  /* the pops' wait states are in exc_exit_cycles (T10) */
     for (int i = 0; i < 8; i++) {
+        if (c->dwt_rd) dwt_data(c, frame + 4u * (unsigned)i, 4, false);
         bus_result_t res = bus_try(c, frame + 4u * (unsigned)i, 4, &v[i], false, &bad);
         if (res == BUS_STALL) return;
         if (res == BUS_ERROR) {                  /* its handler by tail-chaining, the stack pointer as it was */
@@ -589,8 +621,54 @@ void cpu_svc(core_t *c)
     c->it_written = true;
 }
 
+/* ---- events behind their instruction ---------------------------------------------------------------- */
+void cpu_late(core_t *c, unsigned what, unsigned delay)
+{
+    if (c->late >> what & 0x11) return;          /* one on its way: the first counts */
+    c->late |= (uint8_t)(0x10u << what);
+    c->late_delay[what] = delay;
+    arb_dirty(c);                                /* leaves the run loops behind this instruction */
+}
+
+/* between instructions: date what the last one caused, raise what is due by that cycle */
+static void late_deliver(core_t *c, uint64_t by)
+{
+    for (int k = 0; k < 2; k++)
+        if (c->late >> k & 0x10) {
+            c->late ^= (uint8_t)(0x11u << k);
+            c->late_due[k] = c->cycles + c->late_delay[k];
+        }
+    if ((c->late >> LATE_WATCH & 1) && c->late_due[LATE_WATCH] <= by) {
+        c->late &= (uint8_t)~(1u << LATE_WATCH);
+        /* without the monitor, or at a priority it can't interrupt, the event is lost, not kept (ARMv7-M ARM C1.5; T32
+         * with PRIMASK) */
+        if ((c->demcr & DEMCR_MON_EN) && exc_group(c, EXC_DEBUGMON) < exec_priority(c, false)) {
+            c->dfsr |= DFSR_DWTTRAP;
+            cpu_set_pending(c, EXC_DEBUGMON);
+        } else
+            emu_log(c->emu, LOG_DEBUG, "%s: a watchpoint's event is lost: %s", c->name,
+                    c->demcr & DEMCR_MON_EN ? "the priority is too high for DebugMonitor" : "DebugMonitor is off");
+    }
+    if ((c->late >> LATE_BUS & 1) && c->late_due[LATE_BUS] <= by) {
+        c->late &= (uint8_t)~(1u << LATE_BUS);
+        c->cfsr |= CFSR_IMPRECISERR;             /* BFAR keeps its value; pended, so never a lockup (ARMv7-M ARM B1.5) */
+        unsigned exc = EXC_BUSFAULT;
+        if (!(c->shcsr & SHCSR_BUSFAULTENA)) { c->hfsr |= HFSR_FORCED; exc = EXC_HARDFAULT; }
+        c->last_fault_pc = c->r[15];
+        emu_log(c->emu, LOG_DEBUG, "%s: late bus fault -> exception %u before pc 0x%08x (CFSR 0x%08x)", c->name, exc, c->r[15],
+                c->cfsr);
+        cpu_set_pending(c, exc);
+    }
+}
+
 void cpu_bkpt(core_t *c, unsigned imm)
 {
+    if ((c->demcr & DEMCR_MON_EN) && exc_group(c, EXC_DEBUGMON) < exec_priority(c, false)) {
+        c->dfsr |= DFSR_BKPT;                    /* a monitor in the firmware takes it, back to the BKPT itself */
+        c->stall += exc_entry_cycles(c);
+        exc_entry(c, EXC_DEBUGMON, c->insn_pc);
+        return;
+    }
     emu_log(c->emu, LOG_INFO, "%s: BKPT #%u at 0x%08x: core halted", c->name, imm, c->insn_pc);
     c->r[15] = c->insn_pc;
     c->state = CORE_HELD;
@@ -660,12 +738,14 @@ void cpu_sev(core_t *c)
 
 void cpu_wfi(core_t *c)
 {
+    if (c->late) late_deliver(c, UINT64_MAX);          /* it would arrive during the sleep */
     if (!wake_condition(c))
         c->state = CORE_SLEEP;
 }
 
 void cpu_wfe(core_t *c)
 {
+    if (c->late) late_deliver(c, UINT64_MAX);
     if (c->event_reg) { c->event_reg = false; return; }
     if (!wake_condition(c))
         c->state = CORE_SLEEP;
@@ -886,7 +966,7 @@ static uint32_t scs_read32(core_t *c, uint32_t off)
     case 0xD24: return shcsr_read(c);
     case 0xD28: return c->cfsr;
     case 0xD2C: return c->hfsr;
-    case 0xD30: return 0;
+    case 0xD30: return c->dfsr;
     case 0xD34: return c->mmfar;
     case 0xD38: return c->bfar;
     case 0xD3C: return 0;
@@ -902,6 +982,12 @@ static uint32_t scs_read32(core_t *c, uint32_t off)
     case 0xD6C: return 0x01111110u;
     case 0xD70: return 0x01310102u;
     case 0xD90: return 0;                        /* MPU_TYPE: no MPU on either core */
+    case 0xDF0: {                                /* DHCSR: no debugger; right after a start 0x03010000 (T32) */
+        uint32_t v = 1u << 24 | 1u << 16 | (uint32_t)c->dhcsr_reset << 25;
+        c->dhcsr_reset = false;
+        return v;
+    }
+    case 0xDFC: return c->demcr | (uint32_t)c->pending[EXC_DEBUGMON] << 17;
     default: return 0;
     }
 }
@@ -973,6 +1059,16 @@ static void scs_write32(core_t *c, uint32_t off, uint32_t v)
         goto upd;
     case 0xD28: c->cfsr &= ~v; return;
     case 0xD2C: c->hfsr &= ~v; return;
+    case 0xD30: c->dfsr &= ~v; return;
+    case 0xDFC:                                  /* DEMCR; the vector catch bits only matter to a debugger */
+        if (v & 1u << 18)
+            emu_hwwarn(c->emu, "demcr-mon-step", "%s: DEMCR.MON_STEP (single steps by a monitor) is not modelled (pc 0x%08x)",
+                       c->name, c->insn_pc);
+        c->pending[EXC_DEBUGMON] = v >> 17 & 1;
+        v &= c->emu->no_dwt ? 0x000D07F1u : 0x010D07F1u;   /* without a DWT, TRCENA doesn't stick */
+        if ((v ^ c->demcr) >> 24 & 1) { c->demcr = v; dwt_update(c); }
+        c->demcr = v;
+        goto upd;
     case 0xD34: c->mmfar = v; return;
     case 0xD38: c->bfar = v; return;
     case 0xF00: if ((v & 0x1FF) < IRQ_LINES) c->pending[EXC_IRQ0 + (v & 0x1FF)] = true; goto upd;
@@ -1053,6 +1149,7 @@ void cpu_reset(core_t *c, uint32_t vtor)
     c->vtor = vtor;
     c->aircr_prigroup = 0; c->scr = 0; c->ccr = CCR_STKALIGN; c->shcsr = 0;
     c->cfsr = c->hfsr = c->mmfar = c->bfar = c->actlr = 0;
+    dwt_reset(c);
     c->syst_csr = 0; c->syst_rvr = 0; c->syst_cvr = 0; c->syst_base_time = now; c->syst_frac = 0;
     c->ls_end = UINT64_MAX; c->ls_kind = LS_STORE; c->ls_rt = 0xFF; c->apb_busy = 0;
     c->excl_valid = false;
@@ -1080,8 +1177,19 @@ void cpu_reset(core_t *c, uint32_t vtor)
     fetch_reset(c);
 }
 
+/* one instruction, its cycles added */
+static void single(core_t *c)
+{
+    uint32_t pc = c->r[15];
+    c->stall = 0;
+    unsigned n = exec_one(c);
+    c->cycles += (n ? n : 1) + c->stall;
+    if (c->dwt_pc) dwt_insn(c, pc);
+}
+
 unsigned cpu_step(core_t *c)
 {
+    if (c->late) late_deliver(c, c->cycles);
     if (c->arb && take_pending(c)) {
         unsigned k = c->exit_pending ? exc_tailchain_cycles(c) : exc_entry_cycles(c);
         c->exit_pending = 0;
@@ -1127,6 +1235,7 @@ void cpu_run(core_t *c, emu_time_t until)
         }
         if (c->state != CORE_RUN)
             return;                              /* asleep: the clock follows the step end (or a wake-up) */
+        if (c->late) late_deliver(c, c->cycles);
         if (c->arb && take_pending(c)) {
             c->cycles += c->exit_pending ? exc_tailchain_cycles(c) : exc_entry_cycles(c);
             c->exit_pending = 0;
@@ -1134,6 +1243,7 @@ void cpu_run(core_t *c, emu_time_t until)
         }
         c->arb = false;
         if (c->exit_pending) { c->cycles += c->exit_pending; c->exit_pending = 0; }
+        if (c->late | c->dwt_pc) { single(c); continue; }   /* an event on its way, or a watched instruction address */
         if (c->ntrace) {                         /* debugging: one instruction at a time, check the PC */
             uint64_t t2 = c->cycles + 64 < target ? c->cycles + 64 : target;
             while (c->cycles < t2 && c->state == CORE_RUN && !c->arb) {

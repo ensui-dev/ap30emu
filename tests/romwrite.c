@@ -39,6 +39,7 @@ int main(void)
     FAULTS = 0;
     for (unsigned i = 0; i < 64; i++) R(VECTORS + 4 * i) = (uint32_t)hardfault | 1;
     R(0xE000ED08u) = VECTORS;
+    R(0xE000E008u) = 2;                          /* no write buffer, as in T31: a fault belongs to its store */
     uint32_t before = sum();
     CHECK(!FAULTS);
     static const uint32_t at[3] = { 0x0, 0x8C, 0x3FFC };

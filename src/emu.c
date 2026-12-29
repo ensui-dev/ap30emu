@@ -246,6 +246,8 @@ emu_t *emu_new(void)
     /* 250 ns: a core that rings the other one's mailbox doorbell can run at most this far before the other
      * reacts; with 1 us the stock core B overwrote its own unread message in some runs (docs/architecture.md) */
     e->quantum = PS_PER_US / 4;
+    e->dwt_delay = 2;                            /* MUNIX T32: a watchpoint 3 instructions of a cycle behind the store, */
+    e->bus_fault_delay = 5;                      /* a bus fault 6, or 1 slow one: cycles, not instructions */
     e->log_level = LOG_INFO;
     return e;
 }

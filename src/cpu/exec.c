@@ -248,7 +248,7 @@ static void multi_wait_once(core_t *c, uint32_t a0, unsigned cnt)
     unsigned w;
     if (c->data_size && bytes <= c->data_size && o <= c->data_size - bytes) w = c->data_wait;
     else if (c->data2_size && bytes <= c->data2_size && o2 <= c->data2_size - bytes) w = c->data2_wait;
-    else if (c->nwatch) {                        /* --watch keeps every region off the inline paths: same cost */
+    else if (c->nwatch | c->dwt_rd | c->dwt_wr) {   /* --watch and watchpoints keep regions off the inline paths: same cost */
         const region_t *r = bus_lookup(c->map, a0);
         if (!r || (r->kind != REG_RAM && r->kind != REG_ROM) || r->ram->gated_banks || (r->xload | r->xstore) ||
             a0 - r->base > r->size - bytes) return;
@@ -1086,7 +1086,10 @@ static __attribute__((noinline)) unsigned branch_misc(core_t *c, uint32_t h1, ui
         if (op == 0x3B) {                        /* misc control */
             switch (BITS(h2, 7, 4)) {
             case 2: c->excl_valid = false; return 1;     /* CLREX */
-            case 4: case 5: return 1;                    /* DSB DMB */
+            case 4: case 5:                              /* DSB DMB: wait for the write buffer, and so for its bus error */
+                if ((c->late >> LATE_BUS & 1) && c->late_due[LATE_BUS] > c->cycles + 1)
+                    c->stall += (uint32_t)(c->late_due[LATE_BUS] - c->cycles - 1);
+                return 1;
             case 6: c->stall += c->fetch_wait; fetch_reset(c); return 3; /* ISB: the pipeline refilled (T10 H5I 2.99 / 3.98) */
             default: return undef(c);
             }
@@ -1221,6 +1224,17 @@ static unsigned lmul_cycles(uint32_t n, uint32_t m, bool sgn, bool acc)
     return LMUL_BASE(sgn, acc) + wide;
 }
 
+/* a divide of k cycles is abandoned for an exception and starts again behind it (Cortex-M3 TRM); here for the late
+ * events only, whose return address tells it (MUNIX T32). 0: it runs to its end */
+static unsigned div_abandon(core_t *c, unsigned k)
+{
+    if (!c->late || (c->actlr & ACTLR_DISMCYCINT) || in_it(c)) return 0;
+    uint64_t due = late_first(c);
+    if (due <= c->cycles || due >= c->cycles + k) return 0;
+    c->r[15] = c->insn_pc;
+    return (unsigned)(due - c->cycles);
+}
+
 static __attribute__((noinline)) unsigned long_mul_div(core_t *c, uint32_t h1, uint32_t h2)
 {
     unsigned op1 = BITS(h1, 6, 4), op2 = BITS(h2, 7, 4);
@@ -1239,11 +1253,14 @@ static __attribute__((noinline)) unsigned long_mul_div(core_t *c, uint32_t h1, u
             return 2;
         }
         uint32_t nv = c->r[n];
+        unsigned k;
         if (op1 == 1) {                          /* the magnitudes; INT32_MIN / -1 = INT32_MIN */
             uint32_t an = nv >> 31 ? 0u - nv : nv, ad = dv >> 31 ? 0u - dv : dv, q = an / ad;
+            if ((k = div_abandon(c, div_cycles(an, ad)))) return k;
             c->r[hi] = (nv ^ dv) >> 31 ? 0u - q : q;
             return div_cycles(an, ad);
         }
+        if ((k = div_abandon(c, div_cycles(nv, dv)))) return k;
         c->r[hi] = nv / dv;
         return div_cycles(nv, dv);
     }

@@ -38,8 +38,15 @@
 #define CFSR_NOCP        (1u << 19)
 #define CFSR_UNALIGNED   (1u << 24)
 #define CFSR_DIVBYZERO   (1u << 25)
+#define CFSR_IMPRECISERR (1u << 10)
 #define HFSR_VECTTBL     (1u << 1)
 #define HFSR_FORCED      (1u << 30)
+#define ACTLR_DISMCYCINT (1u << 0)               /* a divide is not abandoned for an exception */
+#define ACTLR_DISDEFWBUF (1u << 1)               /* no write buffer: every bus fault is precise */
+#define DFSR_BKPT        (1u << 1)
+#define DFSR_DWTTRAP     (1u << 2)
+#define DEMCR_MON_EN     (1u << 16)
+#define DWT_COMPS        4
 
 typedef enum { CORE_RUN, CORE_SLEEP, CORE_HELD, CORE_LOCKUP, CORE_STALL } core_state_t;
 
@@ -63,6 +70,16 @@ struct core {
     bool pending[EXC_COUNT], active[EXC_COUNT], enabled[EXC_COUNT];
     bool irq_level[IRQ_LINES];
     uint32_t vtor, aircr_prigroup, scr, ccr, shcsr, cfsr, hfsr, mmfar, bfar, actlr;
+    uint32_t dfsr, demcr;
+    bool dhcsr_reset;                            /* DHCSR.S_RESET_ST: a reset since the last read */
+
+    /* data watchpoints (dwt.c); a bit per comparator that watches loads, stores, instructions */
+    struct { uint32_t comp, mask, fn; } dwt[DWT_COMPS];
+    uint8_t dwt_rd, dwt_wr, dwt_pc, dwt_said;
+    /* events behind their instruction (LATE_*): a bit each; << 4: noted by the instruction under way, no date yet */
+    uint8_t late;
+    uint32_t late_delay[2];
+    uint64_t late_due[2];                        /* the cycle it arrives at */
     unsigned prio_bits;                          /* implemented priority bits (5 on the RKNanoD) */
     bool event_reg;                              /* WFE / SEV */
     bool arb;                                    /* exception state changed: re-arbitrate before the next instruction */
@@ -180,6 +197,9 @@ void cpu_check_wake(core_t *c);
 
 /* System Control Space device (0xE000E000-0xE000EFFF), one per core. */
 device_t *scs_device(core_t *c);
+
+/* Data Watchpoint and Trace unit (0xE0001000), one per core. */
+device_t *dwt_device(core_t *c);
 
 /* memory helpers used by devices that act on a core (e.g. loaders, debuggers) */
 bool cpu_read32(core_t *c, uint32_t addr, uint32_t *v);

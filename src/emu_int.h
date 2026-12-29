@@ -36,6 +36,10 @@ struct emu {
     int log_level;
     bool strict;
     bool rom_fault;                              /* --rom-write fault: a store to the boot ROM is a bus error */
+    bool rom_stop;                               /* --rom-write stop: it ends the run */
+    bool no_dwt;                                 /* --dwt off: a core without watchpoints */
+    unsigned dwt_delay;                          /* --dwt-delay: cycles from a buffered store to its watchpoint */
+    int bus_fault_delay;                         /* --late-bus-faults: cycles to a buffered store's bus fault, < 0: at once */
     bool no_jit;                                 /* --no-jit: interpreter only */
     uint8_t jit_hot;                             /* arrivals before compiling (0 = default; tests use 1) */
     bool ram_random;                             /* --ram-init random: RAM holds noise at power-on, as on a device */

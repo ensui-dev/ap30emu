@@ -110,6 +110,7 @@ soc_t *soc_new(emu_t *e)
     cpu_init(&e->core[1], e, 1, "coreB", e->map[1]);
     bus_map_dev(e->map[0], scs_device(&e->core[0]));
     bus_map_dev(e->map[1], scs_device(&e->core[1]));
+    for (int i = 0; i < 2; i++) bus_map_dev(e->map[i], dwt_device(&e->core[i]));
 
     device_t *d;
     d = new_dev(s); cru_init(s, d); map_all(s, d);
@@ -269,7 +270,7 @@ void soc_cross_costs(soc_t *s)
                 bool h0 = r->ram == s->highram0;
                 r->xload = xcost(h0 ? hr0_ld : hr1_ld, a, b, 1 + r->ram->wait);
                 r->xstore = xcost(h0 ? hr0_st : hr1_st, a, b, 1);
-            } else if (k == 1 && ((r->kind == REG_RAM && !hr) || (r->kind == REG_DEV && r->dev->base != 0xE000E000u))) {
+            } else if (k == 1 && ((r->kind == REG_RAM && !hr) || (r->kind == REG_DEV && r->dev->base < 0xE0000000u))) {
                 r->xload = xcost(sys_ld, b, a, 1 + (r->kind == REG_RAM ? r->ram->wait : 0));
                 r->xstore = xcost(sys_st, b, a, 1);
             }

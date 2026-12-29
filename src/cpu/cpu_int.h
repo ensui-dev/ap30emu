@@ -120,6 +120,23 @@ static inline int32_t mem_fetch16(core_t *c, uint32_t addr)
 /* decoded-instruction entries for a RAM region starting at ram_off (exec.c); NULL if unavailable */
 struct dc_entry *dc_for_region(ram_t *r, uint32_t ram_off);
 
+/* events that arrive some cycles behind the instruction that caused them: a watchpoint, a buffered store's bus error */
+enum { LATE_WATCH, LATE_BUS };
+void cpu_late(core_t *c, unsigned what, unsigned delay);
+/* the first cycle one is due at, UINT64_MAX without any */
+static inline uint64_t late_first(const core_t *c)
+{
+    uint64_t t = UINT64_MAX;
+    for (int k = 0; k < 2; k++) if ((c->late >> k & 1) && c->late_due[k] < t) t = c->late_due[k];
+    return t;
+}
+/* dwt.c */
+void dwt_update(core_t *c);
+void dwt_reset(core_t *c);
+bool dwt_covers(const core_t *c, uint32_t base, uint32_t size, bool writable);
+void dwt_data(core_t *c, uint32_t addr, int size, bool write);
+void dwt_insn(core_t *c, uint32_t pc);
+
 /* raise a synchronous fault for the instruction at c->insn_pc */
 void cpu_fault(core_t *c, unsigned exc, uint32_t cfsr_bits);
 /* SVC: take exception 11 with the next instruction as return address */
