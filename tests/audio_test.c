@@ -62,6 +62,15 @@ static void sink(void *ctx, double fs, float l, float r)
     if (l != 0 || r != 0) { got.audible++; got.l = l; got.r = r; }
 }
 
+static struct { double fs; int32_t l, r; unsigned n; } sent;
+static void i2s_sink(void *ctx, double fs, int32_t l, int32_t r)
+{
+    (void)ctx;
+    sent.fs = fs;
+    sent.n++;
+    if (l || r) { sent.l = l; sent.r = r; }
+}
+
 /* INT_STATUS1 (0x0F0000) read over I2C1 (read clears) */
 static unsigned int_status1(uint8_t rp[5])
 {
@@ -87,6 +96,7 @@ int main(void)
     e->stop = false;
     e->exit_code = 0;
     board_set_audio_sink(s->board, sink, 0);
+    board_set_i2s_sink(s->board, i2s_sink, 0);
 
     /* RTC: pointer 0x02, then read 7 bytes */
     uint8_t p[2] = { 0xA2, 0x02 }, a[1] = { 0xA3 };
@@ -151,7 +161,7 @@ int main(void)
     wr(I2S1 + 0x1C, 1);
     for (int t = 0; t < 800; t++) {              /* 60 ms with LRCK: the soft ramp from the reset volume (-60 dB)
                                                   * takes 50 ms; then 20 ms, topping the FIFO up */
-        if (t == 600) { got.n = got.audible = 0; }
+        if (t == 600) { got.n = got.audible = sent.n = 0; }
         run_us(100);
         unsigned lvl = rd(I2S1 + 0x0C) & 0x3F;
         for (; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
@@ -162,6 +172,8 @@ int main(void)
     if (fabs(got.l - g) >= 1e-3 || fabs(got.r + g) >= 1e-3) printf("level l %f r %f want %f\n", got.l, got.r, g);
     CHECK(fabs(got.l - g) < 1e-3 && fabs(got.r + g) < 1e-3, "DAC level: half scale at -6 dB, both channels");
     CHECK(got.audible > 800, "no underrun gaps while topped up");
+    CHECK(sent.n == got.n && sent.fs == got.fs && sent.l == 0x40000000 && sent.r == (int32_t)0xC0000000u,
+          "I2S1 samples before the DAC: as written, whatever the volume");
 
     /* the FIFO runs dry, 2 ms and part of a slot of silence (both parities of silent slots), then a left-only tone:
      * the device keeps frame alignment, the tone stays left (MUNIX T10) */

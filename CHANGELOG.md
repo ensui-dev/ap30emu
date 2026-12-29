@@ -9,6 +9,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Added
 
+* `--i2s-wav FILE` records the samples as the firmware sends them to the DAC, bit for bit and before the DAC's volume, to measure
+  an equaliser or compare a decoder. `--wav` still records what comes out behind the volume.
 * The boot loader's choice between FW1 and FW2, read from the internal flash at every start, as the public AP30 documentation
   describes it: a firmware that updates itself comes up in its new version, FW2 starts when FW1 is damaged or when the
   firmware asks for it (0x18CF in PMU_SYS_REG3 and a soft reset), also after a power cut in the middle of an update. The image

@@ -115,7 +115,8 @@ counter (Linux; deterministic, native speed). See [docs/architecture.md](docs/ar
 
 ## Audio
 `--wav FILE` records the DAC output (32-bit float stereo at the I2S rate; a rate change starts `FILE-2.wav`, ...);
-the window plays it through SDL3 (`--no-audio` to turn it off). The DAC model applies its digital volume, the
+`--i2s-wav FILE` records the samples as the firmware sends them to the DAC, before its volume (32-bit integer);
+the window plays the DAC output through SDL3 (`--no-audio` to turn it off). The DAC model applies its digital volume, the
 full-scale setting and the mute line (GPIO2_1); filters, Class H and the amplifier are not modelled. The RTC
 starts at the host's local time (`--rtc "2026-11-25 12:00:00"` to set it).
 

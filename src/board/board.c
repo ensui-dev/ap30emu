@@ -87,6 +87,8 @@ struct board {
     usbaudio_t usbaudio;
     audio_sink_fn sink;
     void *sink_ctx;
+    i2s_sink_fn i2s_sink;
+    void *i2s_ctx;
     void (*vbus_fn)(void *ctx, bool on);           /* the USB host model follows the cable */
     void *vbus_ctx;
     void (*usb_lines_fn)(void *ctx, uint64_t when);   /* and the switch in the USB data lines */
@@ -339,8 +341,11 @@ void board_set_headphone(board_t *b, unsigned jack, bool plugged)
 /* ---- audio: I2S1 -> CS43198 -> (amplifier) -> sink ---------------------------------------------- */
 void board_set_audio_sink(board_t *b, audio_sink_fn fn, void *ctx) { b->sink = fn; b->sink_ctx = ctx; }
 
+void board_set_i2s_sink(board_t *b, i2s_sink_fn fn, void *ctx) { b->i2s_sink = fn; b->i2s_ctx = ctx; }
+
 void board_audio_frame(board_t *b, emu_time_t t, double fs, int32_t l, int32_t r)
 {
+    if (b->i2s_sink) b->i2s_sink(b->i2s_ctx, fs, l, r);
     float ol = 0, orr = 0;
     bool is_out;
     bool muted = gpio_output_level(b->soc, 2, 1, &is_out) && is_out;   /* GPIO2_1: 1 = muted (AP30 audio.md) */
@@ -454,6 +459,7 @@ void board_state(st_t *st, board_t *b)
     ST_STRUCT(st, "board", b, ST_KEEP(board_t, soc), ST_KEEP(board_t, gpio_trace), ST_KEEP(board_t, panel),
               ST_KEEP(board_t, wheel_ev.fn), ST_KEEP(board_t, wheel_ev.arg), ST_KEEP(board_t, dac), ST_KEEP(board_t, bt), ST_KEEP(board_t, usbaudio),
               ST_KEEP(board_t, rtc), ST_KEEP(board_t, sink), ST_KEEP(board_t, sink_ctx),
+              ST_KEEP(board_t, i2s_sink), ST_KEEP(board_t, i2s_ctx),
               ST_KEEP(board_t, vbus_fn), ST_KEEP(board_t, usb_lines_fn), ST_KEEP(board_t, vbus_ctx));
     ST_STRUCT(st, "dac", &b->dac, ST_KEEP(cs43198_t, soc), ST_KEEP(cs43198_t, slave), ST_KEEP(cs43198_t, hp_ev.fn),
               ST_KEEP(cs43198_t, hp_ev.arg), ST_KEEP(cs43198_t, pdn_ev.fn), ST_KEEP(cs43198_t, pdn_ev.arg));

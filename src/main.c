@@ -60,6 +60,8 @@ static const char USAGE[] =
         "  --sd FILE           microSD card image (read-only; implies --microsd; default card: blank 1 GiB FAT32)\n"
         "  --second-microsd P  another card, an image or a folder: `microsd swap` in an input script puts it in\n"
         "  --wav FILE          write the DAC output to FILE (32-bit float stereo WAV; a rate change starts FILE-2.wav)\n"
+        "  --i2s-wav FILE      write the samples the firmware sends to the DAC to FILE, before the DAC's volume (32-bit\n"
+        "                      integer stereo WAV, each sample left-aligned; a rate change starts FILE-2.wav)\n"
         "  --no-audio          no sound in the window\n"
         "  --rtc \"Y-M-D H:M:S\" RTC time at power-on (default: the host's local time)\n"
         "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (up to 32; debugging)\n"
@@ -333,7 +335,7 @@ int main(int argc, char **argv)
     const char *usb_audio = 0, *second_path = 0;
     bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
     const char *profile_path = 0;
-    const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *export_path[2] = { 0, 0 };
+    const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *i2s_wav_path = 0, *export_path[2] = { 0, 0 };
     bool no_audio = false, no_tearing = false, no_jit = false;
     int jit_hot = 0;
     long long rtc_secs = -1;
@@ -449,6 +451,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--watch") && v) { watch_addrs = v; i++; }
         else if (!strcmp(a, "--profile") && v) { profile_path = v; i++; }
         else if (!strcmp(a, "--wav") && v) { wav_path = v; i++; }
+        else if (!strcmp(a, "--i2s-wav") && v) { i2s_wav_path = v; i++; }
         else if (!strcmp(a, "--no-audio")) no_audio = true;
         else if (!strcmp(a, "--no-tearing")) no_tearing = true;
         else if (!strcmp(a, "--no-jit")) no_jit = true;
@@ -803,6 +806,10 @@ bad:
     if (wav_path && audio_open_wav(audio, wav_path)) { perror(wav_path); return 1; }
     if (!headless && !no_audio && !audio_open_sdl(audio)) emu_log(e, LOG_WARN, "no sound device: running without audio");
     board_set_audio_sink(s->board, audio_sink, audio);
+    if (i2s_wav_path) {
+        if (audio_open_i2s_wav(audio, i2s_wav_path)) { perror(i2s_wav_path); return 1; }
+        board_set_i2s_sink(s->board, audio_i2s_sink, audio);
+    }
     soc_reset(s, true);
     if (load_path) {                             /* a loaded run is like a run that starts at the saved moment */
         if (state_load(e, s, disks, load_path, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
