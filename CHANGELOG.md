@@ -7,8 +7,29 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+Sound in USB Audio mode, Bluetooth headphones to connect to, the player's two firmware slots, and hardware blocks that can be
+reset and have their clocks turned off.
+
+In short, against 0.2.0:
+
+* The official firmware's USB Audio mode plays a WAV file, and its Bluetooth screen finds and connects headphones.
+* The official firmware V1.8.3 no longer crashes when it is switched off with a song loaded: that was the emulator's mistake.
+* `--persist` makes its folder, and says when it can't save.
+* For testing firmware: failing cards, card swaps, slow flash writes, the exact samples sent to the DAC.
+* Save states from 0.2.0 don't load; what `--persist` saved does.
+
 ### Added
 
+* `--usb-audio FILE.wav`: with `--usb pc`, the PC plays a 48 kHz WAV file through the player in USB Audio mode. A real computer can't use the
+  USB audio chip over USB/IP yet.
+* `--bluetooth NAME[=AA:BB:CC:DD:EE:FF]`: headphones in reach of the player's Bluetooth module, up to 6. They can be found,
+  connected and disconnected; `bluetooth next` and the like in an input script press their buttons, `bluetooth on` / `off` switch
+  them. Their sound isn't encoded (`--wav` records what they would play), and the module's times are assumed, not measured.
+* Input scripts: `bluetooth send BYTES` makes the Bluetooth module send any bytes at that moment, such as `CV1` or `C\xFF`. With
+  `--bluetooth none` the module says nothing else, so a script can play its whole part.
+* `--second-microsd PATH` and `microsd swap` in input scripts: another card, an image or a folder, to put in during the run.
 * `--i2s-wav FILE` records the samples as the firmware sends them to the DAC, bit for bit and before the DAC's volume, to measure
   an equaliser or compare a decoder. `--wav` still records what comes out behind the volume.
 * The boot loader's choice between FW1 and FW2, read from the internal flash at every start, as the public AP30 documentation
@@ -16,10 +37,26 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   firmware asks for it (0x18CF in PMU_SYS_REG3 and a soft reset), also after a power cut in the middle of an update. The image
   from the command line used to start every time. `--fw2-image FILE` puts another image into FW2. With `--emmc` the image from
   the command line still starts.
+* `--internal-write-busy US[:LONG:EVERY]` sets how long the internal flash programs after a write command, and a longer time for every
+  EVERY-th one. The default stays at 250 us; `755:94600:18` is about what one AP30 measured (MUNIX M12b).
 * Input scripts: `microsd bad_crc [N]` and `microsd no_start [N]` make the next N data blocks read from the card arrive
   damaged (CRC error) or not at all (start-bit error), to see how a firmware copes with a bad contact or a failing card.
-* Input scripts: `bluetooth send BYTES` makes the Bluetooth module send any bytes at that moment, such as `CV1` or `C\xFF`. With
-  `--bluetooth none` the module says nothing else, so a script can play its whole part.
+* `--rom-write fault`: a store to the boot ROM is a bus fault (see below), to find stores through a null pointer.
+
+### Changed
+
+* The software resets of the blocks (CRU SOFTRST) put a block's registers back to their reset values and stop what it was doing;
+  stores to it are lost while it is held. They acted on I2C, core B and the high RAMs only.
+* The clock gates of the blocks (CRU CLKGATE): without its bus clock a block loses stores, and an access to it is a hardware warning
+  unless it is also held in reset. Timers, watchdog and DMA stand still, the ADC doesn't convert, I2S1 and the card hosts have
+  no output clock. `--strict` can therefore stop where 0.2.0 went on: V1.8.3 uses the ADC without its clock while it switches off.
+* The UART works in both directions, at the real rate, with its FIFOs and interrupts.
+* A DMA memory copy takes 3 bus cycles a word, not 2, when it reads and writes on the same AHB master or within one RAM, as
+  measured on the player (MUNIX M3b, page 5). It is held up while core B runs code from one of its two RAMs (M3b R2).
+* A load from the RAM the code runs from takes 1 cycle more, 2 with the extra response cycle on, unless it follows another
+  such access directly (MUNIX T10, page 6). MUNIX T13's direct drawing now leaves as much CPU as on the player.
+* After a single-block read (CMD17) of an unreadable sector, a card takes the next command at once.
+* `make check` covers MUNIX T14, T15 and T17 to T23, the player on the internal storage, with a failing card and after a power cut.
 
 ### Fixed
 
@@ -43,11 +80,6 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * More than 32 `--dump-frame` options were refused with a message about the time format; there is no limit now.
 * `--watch` changed the timing a little: with the SRAMs' extra response cycle on (system clock from 180 MHz), a load of several
   registers took that cycle for each word, not once. A run with `--watch` now takes the same cycles as one without.
-* A DMA memory copy takes 3 bus cycles a word, not 2, when it reads and writes on the same AHB master or within one RAM, as
-  measured on the player (MUNIX M3b, page 5).
-* A load from the RAM the code runs from takes 1 cycle more, 2 with the extra response cycle on, unless it follows another
-  such access directly (MUNIX T10, page 6). MUNIX T13's direct drawing now leaves as much CPU as on the player. Saved states
-  of earlier versions cannot be loaded (save state format 6).
 * Input scripts: after `microsd hang` and `microsd ok`, the stop command a driver sends when its read times out no longer raises
   `sd-clock-too-fast`: the driver can't know yet that the card has started again. The clock is checked from its next CMD0 on.
 
