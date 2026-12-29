@@ -994,7 +994,7 @@ def check_m10a(munix):
 
 def check_m10b(munix):
     """M10b: apps from the card (MUNIX docs/m10b.md): the list and its refusals, the first five crash tests with the
-    fault addresses and causes the device showed, and the load times (device, at 200 MHz with music: read 672-883 us,
+    causes the device showed, each at an instruction of that kind in the app's listing (it is placed at 0x03020080), and the load times (device, at 200 MHz with music: read 672-883 us,
     placed 3.8-4.0 ms. Most of the placing is clearing the app's memory: a loop in those images, whose
     speed depends on its alignment, 3.3-3.7 ms here; memset in MUNIX after 395c802, 1.8 ms here, not yet timed on a device)."""
     apps = os.path.join(munix, "build/m10b/apps")
@@ -1012,16 +1012,22 @@ def check_m10b(munix):
             f.write("19s tap function\n20s dump %s\n" % p2)
         rc, log = run(os.path.join(munix, "build/m10b/M10B.IMG"), "21s", extra=["--sd-dir", card, "--input", sc])
         t1, t2 = (screentext.screen_text(p, munix) if os.path.exists(p) else "" for p in (p1, p2))
-    bad = ["page 1 lacks '%s'" % w for w in ("PREV 00", "BOOT 1", "NOT AN APP", "WRONG ABI", "FAULT PC 03020280 PRECISERR")
+    bad = ["page 1 lacks '%s'" % w for w in ("PREV 00", "BOOT 1", "NOT AN APP", "WRONG ABI")
            if w not in t1]
-    bad += ["the log lacks '%s'" % w for w in ("FAULT PC 03020298 UNDEFINSTR", "FAULT PC 030202A8 DIVBYZERO",
-                                               "FAULT PC 00000000 INVSTATE", "CRASH TEST: STACK", "RDERR 0") if w not in t2]
+    with open(os.path.join(apps, "crash.lst")) as f:
+        code = {int(a, 16): op for a, op in re.findall(r"^\s*([0-9a-f]+):\t[0-9a-f ]+\t(\w+)", f.read(), re.M)}
+    for page, cause, ops in ((t1, "PRECISERR", r"str"), (t2, "UNDEFINSTR", r"udf"), (t2, "DIVBYZERO", r"[us]div")):
+        at = re.search(r"FAULT PC ([0-9A-F]{8}) %s" % cause, page)
+        op = code.get(int(at.group(1), 16) - 0x03020080, "no instruction") if at else "no such fault"
+        if not re.match(ops, op):
+            bad.append("%s: %s at %s" % (cause, op, at.group(1) if at else "-"))
+    bad += ["the log lacks '%s'" % w for w in ("FAULT PC 00000000 INVSTATE", "CRASH TEST: STACK", "RDERR 0") if w not in t2]
     loads = [(int(a), int(b)) for a, b in re.findall(r"READ (\d+) PLACE (\d+)", t1 + "\n" + t2)]
     if not loads or any(not 200 <= r <= 1100 or not (1600 <= q <= 2200 or 3000 <= q <= 4200) for r, q in loads):
         bad.append("load times %s" % loads)
     if "HARDWARE" in log or "system reset" in log:
         bad.append("hardware warning or a reset")
-    return not bad, "; ".join(bad) or ("list and refusals; five crash tests end with the device's fault addresses; "
+    return not bad, "; ".join(bad) or ("list and refusals; five crash tests end with the device's causes, at the right instructions; "
                                        "loads read in %d-%d us, placed in %.1f-%.1f ms" % (
                                            min(r for r, q in loads), max(r for r, q in loads),
                                            min(q for r, q in loads) / 1000, max(q for r, q in loads) / 1000))
