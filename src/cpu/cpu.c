@@ -93,6 +93,18 @@ static void data_vars(core_t *c)                 /* after a change of a cached r
 
 typedef enum { BUS_OK, BUS_ERROR, BUS_STALL } bus_result_t;
 
+/* a store to the boot ROM is lost; it is often one through a null pointer, so say it, once in a row per instruction */
+static void rom_store(core_t *c, uint32_t addr, int size, uint32_t v)
+{
+    static uint32_t last_pc = 1;
+    static unsigned said;
+    if (c->insn_pc == last_pc || said > 20) return;
+    last_pc = c->insn_pc;
+    if (++said > 20) emu_log(c->emu, LOG_WARN, "%s: more stores to the boot ROM are not logged", c->name);
+    else emu_log(c->emu, LOG_WARN, "%s: store of 0x%0*x to the boot ROM at 0x%08x is ignored (a null pointer? pc 0x%08x)", c->name,
+                 size * 2, size == 4 ? v : v & ((1u << (8 * size)) - 1), addr, c->insn_pc);
+}
+
 /* one access; a bus error raises nothing here, *bad is its address */
 static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, bool write, uint32_t *bad)
 {
@@ -135,7 +147,11 @@ static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, boo
         }
         uint8_t *p = r->ram->data + r->ram_off + (addr - r->base);
         if (write) {
-            if (r->kind == REG_ROM) return BUS_ERROR;
+            if (r->kind == REG_ROM) {            /* nothing happens, as measured (MUNIX T31): no fault, ROM unchanged */
+                if (c->emu->rom_fault) return BUS_ERROR;
+                rom_store(c, addr, size, *v);
+                return BUS_OK;
+            }
             if (c->nwatch) {                     /* matched by RAM word, so a store through an alias counts */
                 uint32_t so = r->ram_off + (addr - r->base);
                 for (int i = cpu_watch_hit(c, r->ram, so, size, 0); i >= 0; i = cpu_watch_hit(c, r->ram, so, size, i + 1)) {

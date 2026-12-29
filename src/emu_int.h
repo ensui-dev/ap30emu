@@ -35,6 +35,7 @@ struct emu {
     /* options */
     int log_level;
     bool strict;
+    bool rom_fault;                              /* --rom-write fault: a store to the boot ROM is a bus error */
     bool no_jit;                                 /* --no-jit: interpreter only */
     uint8_t jit_hot;                             /* arrivals before compiling (0 = default; tests use 1) */
     bool ram_random;                             /* --ram-init random: RAM holds noise at power-on, as on a device */

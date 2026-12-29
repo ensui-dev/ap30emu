@@ -23,6 +23,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Fixed
 
+* A store to the boot ROM (core A, 0 to 0x3FFF) does nothing, as measured on the player (MUNIX T31); the log names it, since it is
+  often a store through a null pointer. It raised a bus fault, so the official firmware V1.8.3 crashed when it was switched off
+  with a song loaded and was reset 21.5 s later. `--rom-write fault` brings the fault back for testing.
 * `--persist DIR` makes the folder if it's missing, and one that can't be used is refused at the start. The run used to go on, lose
   everything the firmware had written and end with status 0; a scripted run whose saves fail at the end now ends with 1.
 * `--sd-dir` and `--internal-dir`: emoji and other characters above U+FFFF in file names are written as a PC writes them (two

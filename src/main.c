@@ -114,6 +114,8 @@ static const char USAGE[] =
         "  --no-tearing        show panel memory directly (default: rows appear as the 59.9 Hz scan reaches them)\n"
         "  --log-level N       0 error, 1 warn, 2 info (default), 3 debug\n"
         "  --log FILE          write the log to FILE instead of stderr\n"
+        "  --rom-write WHAT    what a store to the boot ROM (core A, 0 to 0x3FFF) does: ignore (default, as on the AP30;\n"
+        "                      the log names it) or fault (a bus error: finds stores through a null pointer)\n"
         "  --strict            stop (exit 3) at the first hardware warning\n"
         "  --stop-on-reset     stop (exit 4) at the first system reset after boot\n"
         "  -h, --help          this text\n"
@@ -321,7 +323,7 @@ int main(int argc, char **argv)
     emu_time_t until = 10 * PS_PER_S, quantum = 0;   /* 0: keep emu_new's default (250 ns) */
     int log_level = LOG_INFO;
     const char *fw2_image = 0;
-    bool strict = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
+    bool strict = false, rom_fault = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
     double speed = 0;
@@ -516,6 +518,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(a, "--log-level") && v) { log_level = atoi(v); i++; }
         else if (!strcmp(a, "--strict")) strict = true;
+        else if (!strcmp(a, "--rom-write") && v) {
+            if (strcmp(v, "ignore") && strcmp(v, "fault")) return fail("--rom-write: ignore or fault, not \"%s\"", v);
+            rom_fault = !strcmp(v, "fault");
+            i++;
+        }
         else if (!strcmp(a, "--fw2")) fw2 = true;
         else if (!strcmp(a, "--fw2-image") && v) { fw2_image = v; i++; }
         else if (!strcmp(a, "--battery") && v) { battery = (unsigned)atoi(v); i++; }
@@ -594,6 +601,7 @@ bad:
     e->ram_seed = ram_seed;
     e->log_level = log_level;
     e->strict = strict;
+    e->rom_fault = rom_fault;
     e->no_jit = no_jit;
     if (jit_hot) e->jit_hot = (unsigned)jit_hot;
     if (quantum) e->quantum = quantum;

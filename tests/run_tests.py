@@ -1483,6 +1483,31 @@ class ClockGates(unittest.TestCase):
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class RomWrite(unittest.TestCase):
+    def test_stores_to_the_boot_rom_are_ignored_unless_asked(self):
+        # as MUNIX T31 found on the device; reads past the ROM and accesses to an unmapped address fault either way
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "romwrite.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            for mode, want in (([], 0x100), (["--rom-write", "ignore"], 0x100), (["--rom-write", "fault"], 0x100 + 180)):
+                counts = set()
+                for engine in (["--no-jit"], ["--jit-hot", "1"]):
+                    p = subprocess.run([*EMU, img, "--headless", "--until", "50ms", "--watch", "0x03080000"] + mode + engine,
+                                       capture_output=True, text=True, timeout=120)
+                    self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                    results = re.findall(r"watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)
+                    self.assertEqual(results[-1:], ["0x%08x" % want], p.stderr[-3000:])
+                    self.assertEqual("store of 0x5a5a to the boot ROM at 0x0000008c is ignored" in p.stderr, want == 0x100)
+                    self.assertLess(p.stderr.count("to the boot ROM"), 25)
+                    counts.add(re.search(r"coreA: .* (\d+) instructions", p.stderr).group(1))
+                self.assertEqual(len(counts), 1)
+            p = subprocess.run([*EMU, img, "--headless", "--rom-write", "no"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 1)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class DmaTime(unittest.TestCase):
     def test_a_copy_takes_three_cycles_a_word_on_one_master_or_in_one_ram(self):
         body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dmatime.c"))
