@@ -74,6 +74,11 @@ static const char USAGE[] =
         "                      firmware formats that volume on its first start: start it once with --persist, then add\n"
         "                      this (the settings are taken over, the player saved in --persist is not changed)\n"
         "  --internal-fs FS    its file system: fat32[:CLUSTER] (default, 512-byte clusters) or fat16[:CLUSTER]\n"
+        "  --set NAME=VALUE    change one of the player's timings: storage.microsd.write=2ms, x3 (three times the AP30's), default;\n"
+        "                      a group with a factor: storage=x2. Repeatable; also [timing] in the configuration, and `set` in\n"
+        "                      the input script\n"
+        "  --timing NAME[,..]  a preset: ideal, slow-card, flash-pauses, ap30\n"
+        "  --list-timings      all of them with the AP30's value, this command line's, and how well it is known\n"
         "  --sd-read-latency US  microSD read access time before a command's first block, in microseconds (default:\n"
         "                      fitted to a card MUNIX M6a and T11 measured, ~0.9 / 0.73 ms per single-block read at 24 /\n"
         "                      48 MHz; 'm6a' names the default)\n"
@@ -163,13 +168,28 @@ static int fail(const char *fmt, ...)
     return 1;
 }
 
-typedef struct { unsigned us, per, pause, every, seed; } wbusy_t;
+/* --set and the older options that are short for it, as NAME=VALUE in the order given; after the configuration's */
+static char g_sets[256][72];
+static unsigned g_nsets;
+static int add_set(const char *fmt, ...)
+{
+    if (g_nsets == sizeof g_sets / sizeof g_sets[0]) return -1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(g_sets[g_nsets], sizeof g_sets[0], fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof g_sets[0]) return -1;
+    g_nsets++;
+    return 0;
+}
 
-/* US[+PER][:LONG:EVERY[:SEED]] */
-static bool parse_write_busy(const char *p, wbusy_t *w)
+/* --sd-write-busy, --internal-write-busy: US[+PER][:LONG:EVERY[:SEED]] */
+static bool parse_write_busy(const char *p, const char *card)
 {
     unsigned n[5] = { 0 };
     static const char before[] = " +:::";
+    static const char *const name[] = { "write", "write_sector", "write_pause", "write_pause_every", "write_pause_seed" };
+    bool pause = false;
     for (int k = 0; k < 5; k++) {
         if (k) {
             if (k == 1 && *p != '+') continue;
@@ -183,9 +203,11 @@ static bool parse_write_busy(const char *p, wbusy_t *w)
         n[k] = (unsigned)x;
         p = end;
         if (k == 2 && !*p) return false;         /* LONG without EVERY */
+        pause |= k == 2;
     }
     if (*p) return false;
-    *w = (wbusy_t){ n[0], n[1], n[2], n[3], n[4] };
+    for (int k = 0; k < 5; k++)
+        if ((k != 2 || pause) && add_set("storage.%s.%s=%u%s", card, name[k], n[k], k < 3 ? "us" : "")) return false;
     return true;
 }
 
@@ -360,21 +382,15 @@ int main(int argc, char **argv)
     emu_time_t until = 10 * PS_PER_S, quantum = 0;   /* 0: keep emu_new's default (250 ns) */
     int log_level = LOG_INFO;
     const char *fw2_image = 0, *install = 0;
-    int dwt_delay = -1, bus_delay = -2;          /* --dwt-delay, --late-bus-faults: not given */
     bool strict = false, rom_fault = false, rom_stop = false, no_dwt = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
     double speed = 0;
     fs_opt_t sd_fs = { 32, 0 }, internal_fs = { 32, 0 };
     const char *internal_dir = 0;
-    unsigned sd_access_us = 0;
-    /* --sd-write-busy, --internal-write-busy. microSD: fitted to MUNIX T25 (one card, one run; less the transfer, the
-     * averages for 1 / 8 / 32 / 128 sectors are 1612 / 968 / 544 / 1070 us, so no growth with the size; the longest of about
-     * 5000 writes took 26.2 ms). Internal flash: fitted to M12b (saves of 2
-     * sectors, one AP30: 1.13 ms); how it grows with the size isn't measured. About every 18th of those saves took 95 ms,
-     * but they rewrite the same few sectors: not known to hold for other writes (the official firmware's first start makes
-     * 3400, it would take 23 s instead of 5), so not the default. The even intervals are an assumption */
-    wbusy_t wbusy[2] = { { 950, 0, 26200, 5000, 0 }, { 755, 0, 0, 0, 0 } };
+    const char *presets[16];
+    unsigned npresets = 0;
+    bool list_timings = false;
     const char *usb_end = "charger", *trace_devs = 0, *usbip_addr = 0;
     const char *bt_spec[BT_DEVICES + 1];
     unsigned nbt = 0;
@@ -428,13 +444,17 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--sd-dir") && v) { sd_dir = v; microsd = true; i++; }
         else if (!strcmp(a, "--sd-read-latency") && v) {
             char *end;
-            if (!strcmp(v, "m6a")) sd_access_us = 0;     /* the default since T11; kept for old command lines */
-            else if ((sd_access_us = (unsigned)strtoul(v, &end, 10)) == 0 || *end || sd_access_us > 1000000)
-                return fail("--sd-read-latency: m6a or microseconds (1 to 1000000), not \"%s\"", v);
+            if (strcmp(v, "m6a")) {              /* the default since T11; kept for old command lines */
+                unsigned long us = strtoul(v, &end, 10);
+                if (!us || *end || us > 1000000) return fail("--sd-read-latency: m6a or microseconds (1 to 1000000), not \"%s\"", v);
+                if (add_set("storage.microsd.read=%luus", us) || add_set("storage.microsd.read_hs=%luus", us) ||
+                    add_set("storage.microsd.read_clocks=0") || add_set("storage.microsd.read_same_page=%luus", us < 165 ? us : 165))
+                    return fail("%s: too many settings", a);
+            }
             i++;
         }
         else if ((!strcmp(a, "--internal-write-busy") || !strcmp(a, "--sd-write-busy")) && v) {
-            if (!parse_write_busy(v, &wbusy[a[2] == 'i']))
+            if (!parse_write_busy(v, a[2] == 'i' ? "internal" : "microsd"))
                 return fail("%s: US[+PER][:LONG:EVERY[:SEED]] (microseconds up to 1000000, EVERY and SEED from 1), "
                             "not \"%s\"", a, v);
             i++;
@@ -559,6 +579,16 @@ int main(int argc, char **argv)
             rom_stop = !strcmp(v, "stop");
             i++;
         }
+        else if (!strcmp(a, "--set") && v) {
+            if (add_set("%s", v)) return fail("--set: too long, or more than 256 settings: \"%s\"", v);
+            i++;
+        }
+        else if (!strcmp(a, "--timing") && v) {
+            if (npresets == 16) return fail("--timing: at most 16 times (names can be given as a list)");
+            presets[npresets++] = v;
+            i++;
+        }
+        else if (!strcmp(a, "--list-timings")) list_timings = true;
         else if (!strcmp(a, "--dwt") && v) {
             if (strcmp(v, "on") && strcmp(v, "off")) return fail("--dwt: on or off, not \"%s\"", v);
             no_dwt = !strcmp(v, "off");
@@ -570,7 +600,8 @@ int main(int argc, char **argv)
             long n = strtol(v, &end, 10);
             if (bus && !strcmp(v, "off")) n = -1;
             else if (end == v || *end || n < 0 || n > 100000) return fail("%s: 0 to 100000 cycles, not \"%s\"", a, v);
-            if (bus) bus_delay = (int)n; else dwt_delay = (int)n;
+            if (n < 0 ? add_set("cpu.bus_fault_delay=off") : add_set("cpu.%s=%ld", bus ? "bus_fault_delay" : "watch_delay", n))
+                return fail("%s: too many settings", a);
             i++;
         }
         else if (!strcmp(a, "--fw2")) fw2 = true;
@@ -638,6 +669,16 @@ bad:
     if (microsd) cfg.microsd = true;
     if (dac_hp > -2) cfg.dac_hp = dac_hp;
     if (print_config) { config_write(&cfg, stdout); return 0; }
+    /* timings: the AP30's, the configuration's, the presets, then --set and the options that are short for it */
+    uint64_t tm[TM_COUNT];
+    timing_defaults(tm);
+    if (*cfg.tm_preset) (void)timing_preset(tm, cfg.tm_preset, cerr, sizeof cerr);
+    for (int k = 0; k < cfg.tm_n; k++) (void)timing_set_pair(tm, cfg.tm_set[k], cerr, sizeof cerr);
+    for (unsigned k = 0; k < npresets; k++)
+        if (timing_preset(tm, presets[k], cerr, sizeof cerr)) return fail("--timing: %s", cerr);
+    for (unsigned k = 0; k < g_nsets; k++)
+        if (timing_set_pair(tm, g_sets[k], cerr, sizeof cerr)) return fail("--set: %s", cerr);
+    if (list_timings) { timing_list(tm, stdout); return 0; }
     go.cfg = &cfg;
     go.zoom = cfg.zoom;
     go.speed = cfg.speed;
@@ -655,8 +696,7 @@ bad:
     e->rom_fault = rom_fault;
     e->rom_stop = rom_stop;
     e->no_dwt = no_dwt;
-    if (dwt_delay >= 0) e->dwt_delay = (unsigned)dwt_delay;
-    if (bus_delay > -2) e->bus_fault_delay = bus_delay;
+    memcpy(e->tm, tm, sizeof tm);
     e->no_jit = no_jit;
     if (jit_hot) e->jit_hot = (unsigned)jit_hot;
     if (quantum) e->quantum = quantum;
@@ -765,12 +805,7 @@ bad:
         cards[k].on_write = hook_write;
         if (hooks[k].ncuts) cards[k].cut_at = hooks[k].cuts[0];
         cards[k].torn_mode = (uint8_t)torn_mode;
-        cards[k].busy_us = wbusy[k].us;
-        cards[k].busy_sector_us = wbusy[k].per;
-        cards[k].long_us = wbusy[k].pause;
-        cards[k].long_every = wbusy[k].every;
-        cards[k].long_seed = wbusy[k].seed;
-        /* Read timing. The internal flash: 100 us before a command's first block (MUNIX M6a R1: CMD17 185 / 160 us at
+        /* Where the read times in timing.c come from. The internal flash: 100 us before a command's first block (MUNIX M6a R1: CMD17 185 / 160 us at
          * 24 / 48 MHz, emulated 183 / 175) and 3.15 us between blocks (T11 at 256 sectors per command, spinning:
          * 19696 KiB/s measured, 19697 emulated). The microSD (the 512 GB
          * card M6a, M6b and T11 measured): 805 / 650 us + 198 card clocks before the first block in default / High Speed
@@ -783,22 +818,10 @@ bad:
          * apart) and T11 (8 sectors or more per command, so a new page each time) paid the full time, but a firmware
          * verifying a file with ~2300 consecutive single-sector reads on the same card took 1517 ms, against 2822
          * emulated with the full time for each and 1518 so. [inferred; not measured per command] */
-        if (k) {
-            cards[k].access_ps[0] = cards[k].access_ps[1] = 100 * PS_PER_US;
-            cards[k].block_gap_ps = 3150 * 1000ull;
-        } else if (sd_access_us) {
-            cards[k].access_ps[0] = cards[k].access_ps[1] = (uint64_t)sd_access_us * PS_PER_US;
-            cards[k].buffer_ps = (uint64_t)(sd_access_us < 165 ? sd_access_us : 165) * PS_PER_US;
-            cards[k].block_gap_ps = 550 * 1000ull;
-        } else {
-            cards[k].access_ps[0] = 805 * PS_PER_US;
-            cards[k].access_ps[1] = 650 * PS_PER_US;
-            cards[k].access_clk = 198;
-            cards[k].buffer_ps = 165 * PS_PER_US;
-            cards[k].block_gap_ps = 550 * 1000ull;
-        }
         s->card[k] = &cards[k];
     }
+    timing_apply(e);
+    timing_log(e, 0, "this run");
     s->card_present[1] = true;
     if (profile_path)
         for (int k = 0; k < 2; k++) {

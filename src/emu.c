@@ -246,8 +246,7 @@ emu_t *emu_new(void)
     /* 250 ns: a core that rings the other one's mailbox doorbell can run at most this far before the other
      * reacts; with 1 us the stock core B overwrote its own unread message in some runs (docs/architecture.md) */
     e->quantum = PS_PER_US / 4;
-    e->dwt_delay = 2;                            /* MUNIX T32: a watchpoint 3 instructions of a cycle behind the store, */
-    e->bus_fault_delay = 5;                      /* a bus fault 6, or 1 slow one: cycles, not instructions */
+    timing_defaults(e->tm);
     e->log_level = LOG_INFO;
     return e;
 }
@@ -331,6 +330,7 @@ void emu_report(emu_t *e)
     jit_stats(&jb, &jbytes);
     if (jb) emu_log(e, LOG_DEBUG, "JIT: %llu blocks compiled, %llu KiB of host code", (unsigned long long)jb,
                     (unsigned long long)(jbytes >> 10));
+    if (timing_log(e, 0, "at the end")) emu_log(e, LOG_INFO, "timing: this run was not on the AP30's timing throughout");
     if (e->nhwwarn) {
         emu_log(e, LOG_WARN, "%u kind(s) of hardware warning:", e->nhwwarn);
         for (unsigned i = 0; i < e->nhwwarn; i++)

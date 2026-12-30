@@ -197,9 +197,10 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
         if (now - last_title > 500000000ull) {
             shown_speed = (double)(e->now - last_emu) / ((double)(now - last_title) * 1000.0) * 100.0;
             char title[160];
-            snprintf(title, sizeof title, "ap30emu  %.1f s  %.0f%%%s  backlight %u%%%s", (double)e->now / PS_PER_S,
+            snprintf(title, sizeof title, "ap30emu  %.1f s  %.0f%%%s  backlight %u%%%s%s", (double)e->now / PS_PER_S,
                      shown_speed, paused ? " (paused)" : "", board_backlight(s->board) / 10,
-                     e->core[0].state == CORE_LOCKUP ? "  CORE A LOCKUP" : "");
+                     e->core[0].state == CORE_LOCKUP ? "  CORE A LOCKUP" : "",
+                     timing_changed(e->tm) ? "  not AP30 timing" : "");
             SDL_SetWindowTitle(win, title);
             last_title = now;
             last_emu = e->now;

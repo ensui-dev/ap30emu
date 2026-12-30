@@ -9,6 +9,7 @@
 #define AP30EMU_INPUT_H
 
 #include <stdio.h>
+#include "../util/toml.h"
 #include "../soc/soc.h"
 
 typedef enum {
@@ -27,6 +28,8 @@ typedef struct config {
     double speed;
     unsigned battery_mv;
     bool vbus, hp35, hp44, microsd;
+    char tm_preset[128], tm_set[TOML_MAX_ITEMS][TOML_ITEM];   /* [timing] */
+    int tm_n;
     int dac_hp;                                  /* dac_hp_detect: -1 none, 0 = 3.5 mm, 1 = 4.4 mm */
 } config_t;
 

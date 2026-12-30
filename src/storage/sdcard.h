@@ -48,10 +48,11 @@ typedef struct sdcard {
 #define SDCARD_PAGE 8                            /* sectors */
     uint64_t buffer_page;                        /* page number + 1, 0 = empty */
     bool buffer_hit;                             /* the read command in progress started in the buffer */
-    /* programming after a write command's last block, D0 held low: busy_us + busy_sector_us for each sector, or long_us:
+    /* programming after a write command's last block, D0 held low: busy_ps + busy_sector_ps for each sector, or long_ps:
      * every long_every-th write command (0 = never), or with a seed at random, once in long_every on average */
-    uint32_t busy_us, busy_sector_us, long_us, long_every, long_seed;
-    uint32_t pause_us;                           /* the next write command takes this long, once (script `write_pause`) */
+    uint64_t busy_ps, busy_sector_ps, long_ps;
+    uint32_t long_every, long_seed;
+    uint64_t pause_ps;                           /* the next write command takes this long, once (script `write_pause`) */
     uint64_t write_cmds;                         /* write commands that programmed something */
     /* power cut (--power-cut): after cut_at bytes of write data (0 = none) the card loses power: the sector in
      * progress keeps the bytes it received over its old contents, everything after is lost; then on_cut runs */
@@ -89,7 +90,7 @@ bool sdcard_write_byte(sdcard_t *c, uint8_t b);
 /* the host ended the data phase (block count reached / stop command) */
 void sdcard_data_end(sdcard_t *c);
 /* how long the card programs after the write command that just ended, in microseconds */
-uint32_t sdcard_prog_us(sdcard_t *c);
+uint64_t sdcard_prog_ps(sdcard_t *c);
 /* the card's busy phase after a write / erase ended (DAT0 high again): prg -> tran */
 void sdcard_prog_done(sdcard_t *c);
 

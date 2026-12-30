@@ -182,7 +182,7 @@ static void sy_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
                 emu_hwwarn(e, "synth-off", "synth: slot started with +0x800 = 0 (block off)");
             }
             a->sy_status = 0;
-            event_schedule(e, &a->sy_ev, core_now(c) + 3 * PS_PER_US);
+            event_schedule(e, &a->sy_ev, core_now(c) + TM(e, SYNTH));
         }
         return;
     }

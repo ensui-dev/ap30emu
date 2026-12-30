@@ -11,6 +11,7 @@
  *   4s   microsd hang   the card stops answering though still inserted; `microsd ok`: answers again (after an init)
  *   4s   microsd bad_crc 3     the next 3 data blocks read from the card arrive damaged (CRC error; default 1)
  *   4s   microsd no_start 3    ... do not arrive: no start bit, the transfer ends there
+ *   4s   set storage.microsd.read x5   change a timing from here on (--list-timings; xN = N times the AP30's; `default`)
  *   4s   microsd write_pause 95ms   the next write command to the card keeps it busy for so long (`internal write_pause`:
  *                             the internal flash); at most 10 s
  *   5s   battery 3600     battery voltage in mV, from now on
@@ -142,6 +143,23 @@ int config_load(config_t *c, const char *path, bool optional, char *err, int err
             else if (!strcmp(en->key, "dac_hp_detect") && en->type == 's' && config_dac_hp(en->str) > -2)
                 c->dac_hp = config_dac_hp(en->str);
             else goto unknown;
+        } else if (!strcmp(en->table, "timing")) {   /* preset = "slow-card", set = ["storage.microsd.write=2ms"] */
+            char why[200];
+            uint64_t scratch[TM_COUNT];
+            timing_defaults(scratch);
+            if (!strcmp(en->key, "preset") && en->type == 's') {
+                if (timing_preset(scratch, en->str, why, sizeof why)) goto timing;
+                snprintf(c->tm_preset, sizeof c->tm_preset, "%s", en->str);
+            } else if (!strcmp(en->key, "set") && en->type == 'a') {
+                for (int k = 0; k < en->nitems; k++) {
+                    if (timing_set_pair(scratch, en->items[k], why, sizeof why)) goto timing;
+                    snprintf(c->tm_set[c->tm_n++], sizeof c->tm_set[0], "%s", en->items[k]);
+                }
+            } else goto unknown;
+            continue;
+timing:
+            snprintf(err, (size_t)errlen, "%s: [timing] %s", path, why);
+            return -1;
         } else {
 unknown:
             snprintf(err, (size_t)errlen, "%s: [%s] %s: unknown setting or wrong type", path, en->table, en->key);
@@ -171,7 +189,7 @@ void config_write(const config_t *c, FILE *f)
 }
 
 /* ---- input scripts ------------------------------------------------------------------------- */
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_RESET, S_BT, S_SWAP };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP };
 
 typedef struct sitem {
     emu_time_t t;
@@ -274,12 +292,28 @@ script_t *script_load(const char *path, char *err, int errlen)
             if (nf >= 4 && (!parse_time(a2, &it.dur) || !it.dur)) goto bad;   /* time per detent */
             it.kind = S_WHEEL;
             add(sc, it);
+        } else if (!strcmp(cmd, "set")) {
+            uint64_t scratch[TM_COUNT];
+            timing_defaults(scratch);
+            if (nf < 4 || strlen(a1) + strlen(a2) + 2 > sizeof it.path) goto bad;
+            if (timing_set(scratch, a1, a2, err, errlen)) {
+                char why[200];
+                snprintf(why, sizeof why, "%s", err);
+                snprintf(err, (size_t)errlen, "%s:%d: %s", path, ln, why);
+                fclose(f);
+                script_free(sc);
+                return 0;
+            }
+            it.kind = S_TIMING;
+            strcpy(it.path, a1);
+            strcpy(it.path + strlen(a1) + 1, a2);
+            add(sc, it);
         } else if ((!strcmp(cmd, "microsd") || !strcmp(cmd, "internal")) && !strcmp(a1, "write_pause")) {
             emu_time_t d = 0;
             if (nf < 4 || !parse_time(a2, &d) || d < PS_PER_US || d > 10 * PS_PER_S) goto bad;
             it.kind = S_WPAUSE;
             it.action = cmd[0] == 'i';
-            it.arg = (int)(d / PS_PER_US);
+            it.dur = d;
             add(sc, it);
         } else if (!strcmp(cmd, "vbus") || !strcmp(cmd, "headphone_35") || !strcmp(cmd, "headphone_44") ||
                    !strcmp(cmd, "microsd")) {
@@ -387,8 +421,17 @@ static void run_item(script_t *sc, const sitem_t *it)
         emu_log(s->emu, LOG_INFO, "script: the microSD card %s", it->arg ? "stops answering" : "answers again");
         break;
     case S_WPAUSE:
-        board_pause_write(b, it->action, (uint32_t)it->arg);
+        board_pause_write(b, it->action, it->dur);
         break;
+    case S_TIMING: {
+        uint64_t before[TM_COUNT];
+        char msg[200];
+        memcpy(before, s->emu->tm, sizeof before);
+        (void)timing_set(s->emu->tm, it->path, it->path + strlen(it->path) + 1, msg, sizeof msg);   /* checked when read */
+        timing_apply(s->emu);
+        timing_log(s->emu, before, "script");
+        break;
+    }
     case S_SDFAULT:
         board_fault_sd(b, it->action, (unsigned)it->arg);
         emu_log(s->emu, LOG_INFO, "script: the next %d blocks read from the microSD card %s", it->arg,

@@ -103,6 +103,7 @@ int main(void)
     CHECK(disk_add_file(d, 0, backing, 0, 8192, err, sizeof err) == 0, "backing file");
     static sdcard_t card;
     sdcard_init(&card, "t", d);
+    card.busy_ps = 250 * PS_PER_US;
     s->card[1] = &card;
     s->card_present[1] = true;
     soc_reset(s, true);                          /* no image: core A stays held, devices and events run */
@@ -269,8 +270,8 @@ int main(void)
     CHECK(((rd(0x30) >> 9) & 15) == 4 && sect[127] == 0xCA0000FFu, "CMD25: tran after the busy, both blocks written");
 
     /* --internal-write-busy: every third write command programs longer; neither CMD12 nor a controller reset ends it */
-    card.busy_us = 700;
-    card.long_us = 9000;
+    card.busy_ps = 700 * PS_PER_US;
+    card.long_ps = 9000 * PS_PER_US;
     card.long_every = 3;
     card.write_cmds = 0;
     unsigned took[6];
@@ -305,7 +306,7 @@ int main(void)
         CHECK((e->now - t0) / PS_PER_US >= 9000 && ((rd(0x30) >> 9) & 15) == 4,
               k ? "write busy: a controller reset doesn't end it" : "write busy: CMD12 doesn't shorten it");
     }
-    card.busy_us = 250;
+    card.busy_ps = 250 * PS_PER_US;
     card.long_every = 0;
 
     /* a write command sent without CMD bit 10: no data moves, data read timeout, a warning */

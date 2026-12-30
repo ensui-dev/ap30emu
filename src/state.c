@@ -13,7 +13,7 @@
 #include "util/compat.h"
 
 #define STATE_MAGIC   "AP30EMU-STATE\0\0"
-#define STATE_FORMAT  11u
+#define STATE_FORMAT  12u
 
 void st_fail(st_t *st, const char *fmt, ...)
 {
@@ -149,6 +149,13 @@ static void machine(st_t *st, emu_t *e, soc_t *s, disk_t *disks[2])
     header(st, e, s);
     compat(st, s, disks);
     st->changed = st->load && !st->err;
+    uint64_t tm[TM_COUNT];                       /* the timings it was saved with; this run's stay in force */
+    memcpy(tm, e->tm, sizeof tm);
+    st_bytes(st, "timings", tm, sizeof tm);
+    if (st->load && !st->err && memcmp(tm, e->tm, sizeof tm)) {
+        emu_log(e, LOG_WARN, "state: saved with other timings, it continues with this run's");
+        timing_log(e, tm, "now");
+    }
     emu_state(st, e);
     for (int k = 0; k < 2; k++) cpu_state(st, &e->core[k]);
     ram_t *rams[] = { s->rom, s->sysram0, s->sysram1, s->pmusram, s->highram0, s->highram1 };
@@ -173,6 +180,7 @@ static void machine(st_t *st, emu_t *e, soc_t *s, disk_t *disks[2])
     }
     if (second_disk(s)) disk_state(st, second_disk(s));
     usbhost_state(st);                           /* after the board: a USB/IP export plugs in again if VBUS is on */
+    if (st->load) timing_apply(e);
     emu_events_state(st, e);                     /* last: the modules' events are restored by now */
 }
 

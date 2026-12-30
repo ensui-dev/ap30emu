@@ -23,6 +23,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include "../emu_int.h"
 #include "panel.h"
 #include "../state.h"
 
@@ -49,7 +50,7 @@ struct panel {
     emu_time_t next_row_at;                      /* time the scan reaches scan_row */
 };
 
-#define SCAN_PERIOD ((emu_time_t)16690 * PS_PER_US)
+#define SCAN_PERIOD ((emu_time_t)TM(p->e, SCAN))
 #define SCAN_LINE   (SCAN_PERIOD * 9 / 10 / SCREEN_W)   /* ~50.7 us per physical row */
 
 static void scan_restart(panel_t *p, emu_time_t t)
@@ -132,7 +133,7 @@ void panel_reset_pin(panel_t *p, bool level, emu_time_t t)
 {
     if (!level) {
         defaults(p);
-        p->ready_at = t + 120 * PS_PER_MS;
+        p->ready_at = t + TM(p->e, SLEEP_OUT);
         scan_restart(p, t);
     }
 }
@@ -198,9 +199,9 @@ void panel_bus(panel_t *p, bool rs, uint8_t b, emu_time_t t)
         if (t < p->ready_at && b != 0x00 && b != 0x01 && b != 0x11)
             emu_hwwarn(p->e, "panel-not-ready", "panel: command %02X less than 120 ms after reset / SLPOUT", b);
         switch (b) {
-        case 0x01: defaults(p); p->ready_at = t + 5 * PS_PER_MS; scan_sync(p, t); scan_restart(p, t); break;
+        case 0x01: defaults(p); p->ready_at = t + TM(p->e, PANEL_RESET); scan_sync(p, t); scan_restart(p, t); break;
         case 0x10: p->sleep = true; break;
-        case 0x11: p->sleep = false; p->ready_at = t + 120 * PS_PER_MS; scan_sync(p, t); scan_restart(p, t); break;
+        case 0x11: p->sleep = false; p->ready_at = t + TM(p->e, SLEEP_OUT); scan_sync(p, t); scan_restart(p, t); break;
         case 0x13: p->scroll_on = false; break;
         case 0x20: p->invert = false; break;
         case 0x21: p->invert = true; break;

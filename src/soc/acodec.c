@@ -21,7 +21,6 @@
 #include <string.h>
 #include "soc.h"
 
-#define LOCK_PS (200ull * PS_PER_US)
 
 static uint32_t reg_get(soc_t *s, unsigned i) { return s->acodec.reg[i]; }
 
@@ -42,7 +41,7 @@ static void recompute(soc_t *s, emu_time_t now)
     uint32_t c0 = reg_get(s, 0x200 / 4), c1 = reg_get(s, 0x204 / 4), c2 = reg_get(s, 0x208 / 4),
              c3 = reg_get(s, 0x20C / 4), c4 = reg_get(s, 0x210 / 4), c5 = reg_get(s, 0x214 / 4);
     bool running = !(c5 & 1) && !(c5 & 4);
-    if (running && !a->running) a->lock_at = now + LOCK_PS;
+    if (running && !a->running) a->lock_at = now + TM(s->emu, AUDIO_PLL_LOCK);
     a->running = running;
     unsigned posdiv = ((c2 & 0xFF) << 3) | (c1 & 7), prediv = c3 & 0xFF ? c3 & 0xFF : 1;
     unsigned in_sel = (c0 >> 3) & 3;
@@ -87,7 +86,7 @@ static void ac_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     if (off >= 0x200 && off <= 0x214) {
         if (off == 0x200 && (v & 4) && s->acodec.running && core_now(c) < s->acodec.lock_at)
             emu_hwwarn(s->emu, "acodec-pll-unlocked", "ACODEC PLL output enabled %.0f us after power-up: the TRM "
-                       "asks for 200 us of lock time", (double)(core_now(c) - (s->acodec.lock_at - LOCK_PS)) / 1e6);
+                       "asks for 200 us of lock time", (double)(core_now(c) - (s->acodec.lock_at - TM(s->emu, AUDIO_PLL_LOCK))) / 1e6);
         recompute(s, core_now(c));
         soc_audio_clock_changed(s);
     }

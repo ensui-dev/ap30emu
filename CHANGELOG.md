@@ -13,6 +13,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   loads, stores or instructions, on ranges of up to 32 KiB. Firmware can use them to notice stores through a null pointer,
   which the chip itself ignores. Core B is taken to have the same unit. `--dwt off` gives a chip without it.
 * `--rom-write stop` ends the run (exit 3) with the registers at the first store to the boot ROM, for any firmware.
+* The player's timings are in one table. `--list-timings` prints them with how well each is known; `--set NAME=VALUE` changes one or
+  a group (`--set storage.microsd.write=20ms`, `--set storage=x2`), `--timing` takes a preset (`ideal`, `slow-card`, `flash-pauses`),
+  the configuration has a `[timing]` section, and `set` in an input script changes one during the run. A run that isn't on the
+  AP30's timing says so in the log and in the window's title.
 * `--sd-write-busy US[+PER][:LONG:EVERY[:SEED]]` sets how long the microSD programs after a write command: a time, a part for
   each sector, and a longer pause for every EVERY-th write, or with SEED at random. `--internal-write-busy` takes the same.
 * Input scripts: `microsd write_pause 95ms` and `internal write_pause 95ms` make the next write command take that long, once.

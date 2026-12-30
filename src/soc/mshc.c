@@ -331,7 +331,7 @@ static void data_tick(emu_t *e, void *arg)
         }
         if (m->data_dir == DATA_WRITE) {
             m->data_busy = true;                 /* programming: DAT0 low */
-            event_schedule(e, &m->busy_ev, e->now + dt + sdcard_prog_us(c) * PS_PER_US);
+            event_schedule(e, &m->busy_ev, e->now + dt + sdcard_prog_ps(c));
         } else if (dma_mode(m) && m->fcount) {
             m->dto_wait = true;                  /* DMA mode: data transfer over once the DMAC emptied the FIFO */
         } else {

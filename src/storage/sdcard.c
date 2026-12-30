@@ -23,7 +23,6 @@ void sdcard_init(sdcard_t *c, const char *name, disk_t *d)
     static const uint8_t scr0[8] = { 0x02, 0x35, 0x80, 0, 0, 0, 0, 0 };   /* SD 2.0, bus widths 1 and 4 */
     memcpy(c->cid_reg, cid0, 16);
     memcpy(c->scr_reg, scr0, 8);
-    c->busy_us = 250;                            /* main.c sets the measured ones */
     sdcard_power_cycle(c);
 }
 
@@ -438,9 +437,9 @@ void sdcard_data_end(sdcard_t *c)
     c->ext_len = 0;
 }
 
-uint32_t sdcard_prog_us(sdcard_t *c)
+uint64_t sdcard_prog_ps(sdcard_t *c)
 {
-    uint32_t us = c->busy_us + c->busy_sector_us * (uint32_t)c->blocks_done;
+    uint64_t ps = c->busy_ps + c->busy_sector_ps * c->blocks_done;
     uint64_t n = ++c->write_cmds;
     if (c->long_every) {
         if (c->long_seed) {                      /* splitmix64 of the seed and the command's number: repeats exactly */
@@ -449,11 +448,11 @@ uint32_t sdcard_prog_us(sdcard_t *c)
             n = (n ^ n >> 27) * 0x94D049BB133111EBull;
             n ^= n >> 31;
         }
-        if (n % c->long_every == 0) us = c->long_us;
+        if (n % c->long_every == 0) ps = c->long_ps;
     }
-    if (c->pause_us) us = c->pause_us;
-    c->pause_us = 0;
-    return us;
+    if (c->pause_ps) ps = c->pause_ps;
+    c->pause_ps = 0;
+    return ps;
 }
 
 void sdcard_prog_done(sdcard_t *c)
@@ -465,7 +464,7 @@ void sdcard_state(st_t *st, sdcard_t *c)
 {
     bool was = c->second;
     ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk), ST_KEEP(sdcard_t, other), ST_KEEP(sdcard_t, on_cut), ST_KEEP(sdcard_t, on_write),
-              ST_KEEP(sdcard_t, cb_ctx), ST_KEEP(sdcard_t, busy_us), ST_KEEP(sdcard_t, busy_sector_us),
-              ST_KEEP(sdcard_t, long_us), ST_KEEP(sdcard_t, long_every), ST_KEEP(sdcard_t, long_seed));
+              ST_KEEP(sdcard_t, cb_ctx), ST_KEEP(sdcard_t, busy_ps), ST_KEEP(sdcard_t, busy_sector_ps),
+              ST_KEEP(sdcard_t, long_ps), ST_KEEP(sdcard_t, long_every), ST_KEEP(sdcard_t, long_seed));
     if (c->second != was) swap_disks(c);
 }

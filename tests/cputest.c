@@ -27,7 +27,6 @@ ct_t *ct_new(void)
     cpu_init(&t->e->core[0], t->e, 0, "core", t->e->map[0]);
     bus_map_dev(t->e->map[0], scs_device(&t->e->core[0]));
     core_t *c = &t->e->core[0];
-    t->e->bus_fault_delay = 5;                   /* emu_new()'s */
     fetch_init();                                /* cpu_reset() does it on the way ct_boot() takes */
     c->state = CORE_RUN;
     c->tbit = true;

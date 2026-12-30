@@ -301,13 +301,13 @@ bool mem_write_slow(core_t *c, uint32_t addr, int size, uint32_t v)
         c->apb_busy = t + c->apb_occ;
     }
     if (c->dwt_wr) dwt_data(c, addr, size, true);
-    if (c->emu->bus_fault_delay >= 0 && !(c->actlr & ACTLR_DISDEFWBUF) && addr < 0xE0000000u &&
+    if (TM(c->emu, BUS_FAULT_DELAY) != TM_OFF && !(c->actlr & ACTLR_DISDEFWBUF) && addr < 0xE0000000u &&
         !(c->emu->rom_fault && addr < 0x4000)) {  /* --rom-write fault names the store itself */
         /* out of the write buffer: the core is some instructions further when the bus answers with an error (MUNIX T31,
          * T32). The private peripheral bus is strongly ordered: no buffer */
         uint32_t bad;
         bus_result_t res = bus_try(c, addr, size, &v, true, &bad);
-        if (res == BUS_ERROR) cpu_late(c, LATE_BUS, (unsigned)c->emu->bus_fault_delay);
+        if (res == BUS_ERROR) cpu_late(c, LATE_BUS, (unsigned)TM(c->emu, BUS_FAULT_DELAY));
         return res != BUS_STALL;
     }
     return bus_access(c, addr, size, &v, true);

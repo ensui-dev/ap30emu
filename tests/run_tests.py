@@ -2108,6 +2108,103 @@ class InternalDir(unittest.TestCase):
                 self.assertIn(why, p.stderr)
 
 
+def timings(*args):
+    """--list-timings with these options: {name: (the AP30's value, this command line's)}, or the error"""
+    p = subprocess.run([*EMU, "--list-timings", *args], capture_output=True, text=True, timeout=30)
+    if p.returncode:
+        return p.stderr
+    rows = [line.split() for line in p.stdout.split("\n\n")[0].splitlines()[1:]]
+    return {r[0]: (r[1], r[1] if r[2] == "=" else r[2]) for r in rows}
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class Timings(unittest.TestCase):
+    """the table of timings: --set, --timing, [timing], the script's `set`"""
+    def changed(self, *args):
+        t = timings(*args)
+        self.assertIsInstance(t, dict, t)
+        return {n: v[1] for n, v in t.items() if v[1] != v[0]}
+
+    def test_names_and_values(self):
+        self.assertEqual(self.changed(), {})
+        w = "storage.microsd.write"
+        for v, want in (("2ms", "2ms"), ("40us", "40us"), ("550ns", "550ns"), ("0.5s", "500ms"), ("0", "0"), ("x3", "2.85ms"), ("x0.5", "475us")):
+            self.assertEqual(self.changed("--set", w + "=" + v), {w: want})
+        self.assertEqual(self.changed("--set", w + "=2ms", "--set", w + "=default"), {})
+        self.assertEqual(self.changed("--set", "cpu.bus_fault_delay=off"), {"cpu.bus_fault_delay": "off"})
+        self.assertEqual(self.changed("--set", "screen=x2", "--set", "screen.scan=default"),
+                         {"screen.sleep_out": "240ms", "screen.soft_reset": "10ms", "screen.backlight_min": "10us"})
+        self.assertNotIn(w + "_pause_every", self.changed("--set", "storage=x2"))       # a count, not a time
+        for bad in (w, w + "=", w + "=2", w + "=-1ms", w + "=2min", w + "=x", w + "=x-1", w + "=off", w + "=inf", w + "=0x10", w + "=nan",
+                    w + "=9999s", "=2ms", "storage=2ms", "storage.=x2", "stor=x2", "storage.microsd.writ=2ms", "screen.scan=0",
+                    "cpu.watch_delay=1.5", "cpu.watch_delay=2us"):
+            self.assertIn("--set:", timings("--set", bad), bad)
+
+    def test_presets_config_and_order(self):
+        slow = self.changed("--timing", "slow-card")
+        self.assertEqual(slow["storage.microsd.write"], "2.85ms")
+        self.assertEqual(self.changed("--timing", "slow-card,ap30"), {})
+        both = self.changed("--timing", "slow-card,flash-pauses")
+        self.assertEqual(both, dict(slow, **{"storage.internal.write_pause_every": "18"}))
+        self.assertEqual(set(self.changed("--timing", "ideal", "--set", "storage=default")), set())
+        self.assertIn("--timing:", timings("--timing", "fast"))
+        self.assertIn("--timing:", timings("--timing", "slow-card,"))
+        with tempfile.TemporaryDirectory() as d:
+            c = os.path.join(d, "c.toml")
+            def conf(text):
+                with open(c, "w") as f:
+                    f.write("[timing]\n" + text)
+                return "--config", c
+            args = conf('preset = "flash-pauses"\nset = ["screen.scan=20ms", "storage.microsd.write=x2"]\n')
+            self.assertEqual(self.changed(*args), {"storage.internal.write_pause_every": "18", "screen.scan": "20ms", "storage.microsd.write": "1.9ms"})
+            self.assertEqual(self.changed(*args, "--timing", "ap30", "--set", "screen.scan=x2"), {"screen.scan": "33.38ms"})
+            for bad in ('preset = "fast"', 'set = ["screen.scan=1"]', 'set = "screen.scan=20ms"', "speed = 2"):
+                self.assertIn("[timing]", timings(*conf(bad + "\n")))
+
+    def test_older_options_are_short_for_these(self):
+        self.assertEqual(self.changed("--sd-write-busy", "300+5:20000:3:7"), {
+            "storage.microsd.write": "300us", "storage.microsd.write_sector": "5us", "storage.microsd.write_pause": "20ms",
+            "storage.microsd.write_pause_every": "3", "storage.microsd.write_pause_seed": "7"})
+        self.assertEqual(self.changed("--internal-write-busy", "755:94600:18"), {"storage.internal.write_pause_every": "18"})
+        self.assertEqual(self.changed("--sd-read-latency", "100"), {
+            "storage.microsd.read": "100us", "storage.microsd.read_hs": "100us", "storage.microsd.read_clocks": "0",
+            "storage.microsd.read_same_page": "100us"})
+        self.assertEqual(self.changed("--dwt-delay", "7", "--late-bus-faults", "off"), {"cpu.watch_delay": "7", "cpu.bus_fault_delay": "off"})
+
+    def writes(self, script="", *extra):
+        rc, log = run_script(SD_WRITES, script + "0.9s quit\n", "1s", ["--microsd", *extra])
+        self.assertEqual(rc, 0, log)
+        return [int(x, 16) / 24 for x in re.findall(r"uart1> ([0-9A-F]{8})", log)], log
+
+    def test_a_run_uses_and_names_them(self):
+        base, log = self.writes()
+        self.assertNotIn("timing:", log)
+        slow, log = self.writes("", "--set", "storage.microsd.write=20ms")
+        self.assertEqual([round(y - x, -1) for x, y in zip(base, slow)], [19050] * 6)
+        self.assertIn("timing: this run: storage.microsd.write 20ms (AP30 950us)", log)
+        self.assertIn("not on the AP30's timing", log)
+        # half of the six writes at 50 ms, then a change in the middle of the run
+        some, log = self.writes("0.2s set storage.microsd.write default\n", "--set", "storage.microsd.write=50ms")
+        took = [round(y - x, -1) for x, y in zip(base, some)]
+        self.assertEqual(took, sorted(took, reverse=True))
+        self.assertEqual(set(took), {49050, 0})
+        self.assertIn("timing: script: storage.microsd.write 950us (before 50ms)", log)
+        for bad in ("storage.microsd.write", "nothing 2ms", "storage.microsd.write 2", "storage 2ms"):
+            rc, log = run_script(SD_WRITES, "0s set %s\n" % bad, "0.01s")
+            self.assertNotEqual(rc, 0, bad)
+
+    def test_a_state_goes_on_with_this_runs_timings(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = os.path.join(d, "s")
+            quiet, _ = self.writes("", "--save-state", "0.01s:" + st)
+            again, log = self.writes("", "--load-state", st)
+            self.assertNotIn("other timings", log)
+            other, log = self.writes("", "--load-state", st, "--set", "storage.microsd.write=20ms")
+            self.assertIn("saved with other timings", log)
+            self.assertIn("storage.microsd.write 20ms (before 950us)", log)
+            self.assertEqual(other[-1] - again[-1] > 19000, True)
+
+
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Install(unittest.TestCase):
     """--install: another image over FW1; what else is on the flash stays, and so does the installation with --persist"""

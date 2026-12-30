@@ -10,14 +10,15 @@
 #include <stdbool.h>
 
 #define TOML_MAX_ENTRIES 128
-#define TOML_MAX_ITEMS   8
+#define TOML_MAX_ITEMS   32
+#define TOML_ITEM        72
 
 typedef struct toml_entry {
     char table[32], key[48];
     int type;                                    /* 's' string, 'i' integer, 'b' bool, 'a' array of strings */
     char str[128];
     long num;
-    char items[TOML_MAX_ITEMS][48];
+    char items[TOML_MAX_ITEMS][TOML_ITEM];
     int nitems;
 } toml_entry_t;
 

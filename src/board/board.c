@@ -59,7 +59,6 @@
 #define USB_SWITCH_PIN 14                         /* GPIO0_14 */
 #define LCD_RESET_PIN  15                         /* GPIO2_15 (JTAG0 TCK while force_jtag = 1) */
 #define LCD_QUEUE      1024
-#define BL_MIN_PULSE_PS (5 * PS_PER_US)           /* shorter on-pulses do not light the LEDs (M4 R10) */
 
 struct board {
     soc_t *soc;
@@ -267,7 +266,7 @@ unsigned board_backlight(const board_t *b)
     emu_time_t pulse;
     if (!pwm_output(b->soc, 0, 0, &high, &pulse))
         return high ? 1000 : 0;
-    if (high < 1000 && pulse < BL_MIN_PULSE_PS)
+    if (high < 1000 && pulse < TM(b->soc->emu, BACKLIGHT_MIN))
         return 0;
     return high;
 }
@@ -407,9 +406,9 @@ void board_fault_sd(board_t *b, bool no_start, unsigned n)
     else c->bad_crc = n;
 }
 
-void board_pause_write(board_t *b, bool internal, uint32_t us)
+void board_pause_write(board_t *b, bool internal, emu_time_t ps)
 {
-    if (b->soc->card[internal]) b->soc->card[internal]->pause_us = us;
+    if (b->soc->card[internal]) b->soc->card[internal]->pause_ps = ps;
 }
 
 bool board_swap_sd(board_t *b)

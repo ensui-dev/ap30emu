@@ -5,6 +5,7 @@
 #define AP30EMU_EMU_INT_H
 
 #include <stdio.h>
+#include "timing.h"
 #include "emu.h"
 #include "bus.h"
 #include "cpu/cpu.h"
@@ -32,14 +33,14 @@ struct emu {
     event_t *heap[MAX_EVENTS];
     unsigned nheap;
 
+    uint64_t tm[TM_COUNT];                       /* the player's timings (timing.h), read as TM(e, ID) */
+
     /* options */
     int log_level;
     bool strict;
     bool rom_fault;                              /* --rom-write fault: a store to the boot ROM is a bus error */
     bool rom_stop;                               /* --rom-write stop: it ends the run */
     bool no_dwt;                                 /* --dwt off: a core without watchpoints */
-    unsigned dwt_delay;                          /* --dwt-delay: cycles from a buffered store to its watchpoint */
-    int bus_fault_delay;                         /* --late-bus-faults: cycles to a buffered store's bus fault, < 0: at once */
     bool no_jit;                                 /* --no-jit: interpreter only */
     uint8_t jit_hot;                             /* arrivals before compiling (0 = default; tests use 1) */
     bool ram_random;                             /* --ram-init random: RAM holds noise at power-on, as on a device */
