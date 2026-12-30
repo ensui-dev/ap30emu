@@ -84,6 +84,7 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 2s   tap play 300ms   # press + release (default 100 ms)
 3s   wheel +5         # volume wheel steps, + = the firmware's "volume up" (`wheel +5 200ms`: 200 ms per detent)
 4s   vbus on          # also headphone_35 / headphone_44 / microsd on|off; microsd hang|ok: the card stops answering
+4s   microsd write_pause 95ms   # the next write to the card takes that long; internal write_pause: the internal flash
 4s   microsd bad_crc 3   # the next 3 blocks read from the card arrive damaged; microsd no_start 3: do not arrive
 6s   microsd swap     # with the slot empty: the --second-microsd card is the next one put in
 8s   bluetooth next   # a button on the headphones: play, next, previous; on / off switches them
@@ -116,6 +117,7 @@ counter (Linux; deterministic, native speed). See [docs/architecture.md](docs/ar
 ## Audio
 `--wav FILE` records the DAC output (32-bit float stereo at the I2S rate; a rate change starts `FILE-2.wav`, ...);
 `--i2s-wav FILE` records the samples as the firmware sends them to the DAC, before its volume (32-bit integer);
+`tools/compare_sound.py A.wav B.wav` compares two such recordings sample by sample;
 the window plays the DAC output through SDL3 (`--no-audio` to turn it off). The DAC model applies its digital volume, the
 full-scale setting and the mute line (GPIO2_1); filters, Class H and the amplifier are not modelled. The RTC
 starts at the host's local time (`--rtc "2026-11-25 12:00:00"` to set it).

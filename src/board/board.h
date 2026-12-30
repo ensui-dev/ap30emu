@@ -86,6 +86,8 @@ void board_set_dac_hp_detect(board_t *b, int jack);
 void board_hang_sd(board_t *b, bool hung);
 /* the next n data blocks read from the microSD card arrive damaged (CRC error) or not at all (start bit error) */
 void board_fault_sd(board_t *b, bool no_start, unsigned n);
+/* the next write command to the microSD card, or the internal flash, keeps it busy for so long */
+void board_pause_write(board_t *b, bool internal, uint32_t us);
 void board_set_sd(board_t *b, bool inserted);
 bool board_swap_sd(board_t *b);                 /* the other card (--second-microsd) lies ready; false: none, or one is in */
 bool board_sd(const board_t *b);

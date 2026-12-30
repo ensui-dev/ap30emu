@@ -407,6 +407,11 @@ void board_fault_sd(board_t *b, bool no_start, unsigned n)
     else c->bad_crc = n;
 }
 
+void board_pause_write(board_t *b, bool internal, uint32_t us)
+{
+    if (b->soc->card[internal]) b->soc->card[internal]->pause_us = us;
+}
+
 bool board_swap_sd(board_t *b)
 {
     sdcard_t *c = b->soc->card[0];

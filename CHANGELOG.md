@@ -13,6 +13,12 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   loads, stores or instructions, on ranges of up to 32 KiB. Firmware can use them to notice stores through a null pointer,
   which the chip itself ignores. Core B is taken to have the same unit. `--dwt off` gives a chip without it.
 * `--rom-write stop` ends the run (exit 3) with the registers at the first store to the boot ROM, for any firmware.
+* `--sd-write-busy US[+PER][:LONG:EVERY[:SEED]]` sets how long the microSD programs after a write command: a time, a part for
+  each sector, and a longer pause for every EVERY-th write, or with SEED at random. `--internal-write-busy` takes the same.
+* Input scripts: `microsd write_pause 95ms` and `internal write_pause 95ms` make the next write command take that long, once.
+* `--install FILE` puts another firmware image over FW1 before the start, as an installation does. Settings and files on the
+  internal flash stay, so an update over a used player (`--persist`, `--emmc`) can be tested.
+* `tools/compare_sound.py A.wav B.wav` says whether two recorded runs sound the same, sample by sample, or where they first differ.
 * `--dwt-delay` and `--late-bus-faults` set how many cycles behind a buffered store its watchpoint and its bus fault come.
 
 ### Changed
@@ -21,6 +27,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   imprecise bus fault without the address, also when the next instructions are slow. `--late-bus-faults off` reports it at
   once with its address, as before. With ACTLR.DISDEFWBUF set, faults are precise, as on the device.
 * BKPT raises DebugMonitor when the firmware has switched that on. Otherwise it still halts the core.
+* Writes take as long as measured on an AP30 by default: 950 µs after a write command on the microSD, with one of 26.2 ms
+  in 5000 (MUNIX T25, one card), and 755 µs on the internal flash (MUNIX M12b). Both were 250 µs; `--sd-write-busy 250
+  --internal-write-busy 250` gives that back. The official firmware's first start takes 5 s instead of 3.3 s.
 * Save states from 0.3.0 don't load.
 
 ## [0.3.0] - 2026-12-29

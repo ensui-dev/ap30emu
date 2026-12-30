@@ -41,6 +41,9 @@ static const char USAGE[] =
         "                      no limit in the window)\n"
         "  --fw2               the first start is from FW2 (PMU_SYS_REG3 marker 0x18CF)\n"
         "  --fw2-image FILE    another firmware image in FW2 (default: the same one in both slots)\n"
+        "  --install FILE      put another firmware image over FW1 before the start, as an installation does, and start it:\n"
+        "                      settings and files on the internal flash stay (use with --persist or --emmc; with --persist\n"
+        "                      it stays installed: keep giving the first image, without --install)\n"
         "  --battery MV        battery voltage (default 3950 mV)\n"
         "  --vbus              USB power connected from the start\n"
         "  --trace-dev NAME[,NAME]   log every register access to these devices (usb, mailbox, i2s, ...)\n"
@@ -74,9 +77,12 @@ static const char USAGE[] =
         "  --sd-read-latency US  microSD read access time before a command's first block, in microseconds (default:\n"
         "                      fitted to a card MUNIX M6a and T11 measured, ~0.9 / 0.73 ms per single-block read at 24 /\n"
         "                      48 MHz; 'm6a' names the default)\n"
-        "  --internal-write-busy US[:LONG:EVERY]  how long the internal flash programs after a write command, in\n"
-        "                      microseconds (default 250), and LONG for every EVERY-th write command from the start of\n"
-        "                      the run (one AP30 measured by MUNIX M12b: about 755:94600:18)\n"
+        "  --sd-write-busy US[+PER][:LONG:EVERY[:SEED]]  how long the microSD programs after a write command, in\n"
+        "                      microseconds: US and PER for each sector; LONG instead for every EVERY-th write command\n"
+        "                      from the start of the run, with SEED at random, once in EVERY on average (default\n"
+        "                      950:26200:5000, fitted to a card MUNIX T25 measured; 250 = as up to v0.3.0)\n"
+        "  --internal-write-busy ...  the same for the internal flash (default 755, fitted to one AP30, MUNIX M12b,\n"
+        "                      where saves in the same place also paused: 755:94600:18; 250 = as up to v0.3.0)\n"
         "  --sd-fs FS          file system of the built card (--sd-dir, --microsd): fat32[:CLUSTER] (default) or\n"
         "                      exfat[:CLUSTER] (cluster size such as 32K or 128K; default by card size; exFAT: files\n"
         "                      contiguous, NoFatChain)\n"
@@ -155,6 +161,32 @@ static int fail(const char *fmt, ...)
     fprintf(stderr, "ap30emu: %s\n", msg);
     if (g_window) gui_message("ap30emu", msg);
     return 1;
+}
+
+typedef struct { unsigned us, per, pause, every, seed; } wbusy_t;
+
+/* US[+PER][:LONG:EVERY[:SEED]] */
+static bool parse_write_busy(const char *p, wbusy_t *w)
+{
+    unsigned n[5] = { 0 };
+    static const char before[] = " +:::";
+    for (int k = 0; k < 5; k++) {
+        if (k) {
+            if (k == 1 && *p != '+') continue;
+            if (!*p) break;
+            if (*p++ != before[k]) return false;
+        }
+        if (*p < '0' || *p > '9') return false;
+        char *end;
+        unsigned long x = strtoul(p, &end, 10);
+        if (x > 1000000 || (k >= 3 && !x)) return false;
+        n[k] = (unsigned)x;
+        p = end;
+        if (k == 2 && !*p) return false;         /* LONG without EVERY */
+    }
+    if (*p) return false;
+    *w = (wbusy_t){ n[0], n[1], n[2], n[3], n[4] };
+    return true;
 }
 
 /* the image file: there, a file, an RKnanoFW image, complete; 0 or a message */
@@ -327,7 +359,7 @@ int main(int argc, char **argv)
     const char *image = 0, *gpio_trace = 0, *logpath = 0;
     emu_time_t until = 10 * PS_PER_S, quantum = 0;   /* 0: keep emu_new's default (250 ns) */
     int log_level = LOG_INFO;
-    const char *fw2_image = 0;
+    const char *fw2_image = 0, *install = 0;
     int dwt_delay = -1, bus_delay = -2;          /* --dwt-delay, --late-bus-faults: not given */
     bool strict = false, rom_fault = false, rom_stop = false, no_dwt = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
     unsigned battery = 0, zoom = 0;
@@ -336,7 +368,13 @@ int main(int argc, char **argv)
     fs_opt_t sd_fs = { 32, 0 }, internal_fs = { 32, 0 };
     const char *internal_dir = 0;
     unsigned sd_access_us = 0;
-    unsigned wbusy[3] = { 250, 0, 0 };           /* --internal-write-busy: US, LONG, EVERY */
+    /* --sd-write-busy, --internal-write-busy. microSD: fitted to MUNIX T25 (one card, one run; less the transfer, the
+     * averages for 1 / 8 / 32 / 128 sectors are 1612 / 968 / 544 / 1070 us, so no growth with the size; the longest of about
+     * 5000 writes took 26.2 ms). Internal flash: fitted to M12b (saves of 2
+     * sectors, one AP30: 1.13 ms); how it grows with the size isn't measured. About every 18th of those saves took 95 ms,
+     * but they rewrite the same few sectors: not known to hold for other writes (the official firmware's first start makes
+     * 3400, it would take 23 s instead of 5), so not the default. The even intervals are an assumption */
+    wbusy_t wbusy[2] = { { 950, 0, 26200, 5000, 0 }, { 755, 0, 0, 0, 0 } };
     const char *usb_end = "charger", *trace_devs = 0, *usbip_addr = 0;
     const char *bt_spec[BT_DEVICES + 1];
     unsigned nbt = 0;
@@ -395,19 +433,10 @@ int main(int argc, char **argv)
                 return fail("--sd-read-latency: m6a or microseconds (1 to 1000000), not \"%s\"", v);
             i++;
         }
-        else if (!strcmp(a, "--internal-write-busy") && v) {
-            unsigned long n[3] = { 0, 0, 0 };
-            int got = 0;
-            char *end = (char *)v;
-            for (const char *p = v; got < 3 && *p >= '0' && *p <= '9'; p = end + 1) {
-                n[got++] = strtoul(p, &end, 10);
-                if (*end != ':') break;
-            }
-            if (*end || (got != 1 && got != 3) || n[0] > 1000000 || n[1] > 1000000 || n[2] > 1000000 ||
-                (got == 3 && !n[2]))
-                return fail("--internal-write-busy: US or US:LONG:EVERY (microseconds up to 1000000, EVERY from 1), "
-                            "not \"%s\"", v);
-            for (int k = 0; k < 3; k++) wbusy[k] = (unsigned)n[k];
+        else if ((!strcmp(a, "--internal-write-busy") || !strcmp(a, "--sd-write-busy")) && v) {
+            if (!parse_write_busy(v, &wbusy[a[2] == 'i']))
+                return fail("%s: US[+PER][:LONG:EVERY[:SEED]] (microseconds up to 1000000, EVERY and SEED from 1), "
+                            "not \"%s\"", a, v);
             i++;
         }
         else if (!strcmp(a, "--sd-fs") && v) {
@@ -545,6 +574,7 @@ int main(int argc, char **argv)
             i++;
         }
         else if (!strcmp(a, "--fw2")) fw2 = true;
+        else if (!strcmp(a, "--install") && v) { install = v; i++; }
         else if (!strcmp(a, "--fw2-image") && v) { fw2_image = v; i++; }
         else if (!strcmp(a, "--battery") && v) { battery = (unsigned)atoi(v); i++; }
         else if (!strcmp(a, "--dac-hp-detect") && v) {
@@ -636,12 +666,14 @@ bad:
     if (check_image(image, imsg, sizeof imsg)) return fail("%s", imsg);
     if (fw2_image && emmc_path) return fail("--fw2-image fills the built storage's second slot; it can't go into a dump (--emmc)");
     if (fw2_image && check_image(fw2_image, imsg, sizeof imsg)) return fail("--fw2-image: %s", imsg);
+    if (install && check_image(install, imsg, sizeof imsg)) return fail("--install: %s", imsg);
+    if (install && load_path) return fail("--install writes to the flash before the start; a saved state brings its own (--load-state)");
     if (persist && compat_make_dirs(persist)) return fail("--persist: cannot use the folder '%s': %s", persist, strerror(errno));
     soc_t *s = soc_new(e);
     s->image = read_file(image, &s->image_size);
     if (!s->image) return fail("cannot read the firmware image '%s': %s", image, strerror(errno));
     s->boot_slot = fw2 ? 2 : 1;
-    s->boot_flash = !emmc_path;                  /* a dump's slots need not hold the image given */
+    s->boot_flash = !emmc_path || install;                  /* a dump's slots need not hold the image given */
     s->fw2_first = fw2;
 
     /* storage: internal SD-NAND and the microSD card, copy-on-write over read-only bases */
@@ -710,6 +742,20 @@ bad:
             if (lr > 0) emu_log(e, LOG_INFO, "%s: %llu KiB of earlier writes loaded from %s", disk_name(disks[k]),
                                 (unsigned long long)(disk_overlay_bytes(disks[k]) >> 10), cowpath[k]);
         }
+        if (k && install) {                      /* into the overlay: neither the dump nor the image given changes */
+            size_t n = 0;
+            uint8_t *im = read_file(install, &n);
+            if (!im) return fail("cannot read the firmware image '%s' (--install): %s", install, strerror(errno));
+            if (n > (size_t)(AP30_FW2_LBA - AP30_FW1_LBA) * SECTOR)
+                return fail("--install: '%s' is larger than the firmware slot (30 MiB)", install);
+            for (size_t at = 0; at < n; at += SECTOR) {
+                uint8_t sec[SECTOR] = { 0 };
+                memcpy(sec, im + at, n - at < SECTOR ? n - at : SECTOR);
+                disk_write(disks[1], AP30_FW1_LBA + at / SECTOR, sec, 1);
+            }
+            free(im);
+            emu_log(e, LOG_INFO, "internal flash: %s installed over FW1", install);
+        }
         sdcard_init(&cards[k], k ? "internal" : "microsd", disks[k]);
         if (k) sdcard_set_ap30_internal(&cards[k]);
         else cards[k].other = second;
@@ -719,11 +765,11 @@ bad:
         cards[k].on_write = hook_write;
         if (hooks[k].ncuts) cards[k].cut_at = hooks[k].cuts[0];
         cards[k].torn_mode = (uint8_t)torn_mode;
-        if (k) {
-            cards[k].busy_us = wbusy[0];
-            cards[k].long_us = wbusy[1];
-            cards[k].long_every = wbusy[2];
-        }
+        cards[k].busy_us = wbusy[k].us;
+        cards[k].busy_sector_us = wbusy[k].per;
+        cards[k].long_us = wbusy[k].pause;
+        cards[k].long_every = wbusy[k].every;
+        cards[k].long_seed = wbusy[k].seed;
         /* Read timing. The internal flash: 100 us before a command's first block (MUNIX M6a R1: CMD17 185 / 160 us at
          * 24 / 48 MHz, emulated 183 / 175) and 3.15 us between blocks (T11 at 256 sectors per command, spinning:
          * 19696 KiB/s measured, 19697 emulated). The microSD (the 512 GB
@@ -879,7 +925,7 @@ bad:
             char **nargv = calloc((size_t)argc + 1, sizeof *nargv);
             int n = 0;
             for (int k = 0; k < argc; k++) {
-                if (!strcmp(argv[k], "--load-state") && k + 1 < argc) { k++; continue; }   /* for the old image */
+                if ((!strcmp(argv[k], "--load-state") || !strcmp(argv[k], "--install")) && k + 1 < argc) { k++; continue; }   /* for the old image */
                 nargv[n++] = k == image_arg ? drop_image : argv[k];
             }
             if (!image_arg) nargv[n++] = drop_image;

@@ -1162,6 +1162,124 @@ hex:                           @ r0 as 8 digits and a space
   bx lr
 """
 
+# the same card, then six writes of 2 and 1 sectors in turn: the time from the empty FIFO to the end of the programming,
+# in timer ticks
+SD_WRITES = """
+  ldr r4, =0x60020000          @ SD/MMC host
+  ldr r5, =0x400B0000          @ UART1
+  ldr r0, =0x40180000          @ CRU: its clock from the 24 MHz oscillator
+  ldr r1, =0x009F0080
+  str r1, [r0, #0x30]
+  movs r1, #1
+  str r1, [r4, #0x04]          @ card power
+  movs r1, #30
+  str r1, [r4, #0x08]          @ / 60
+  movs r1, #1
+  str r1, [r4, #0x10]
+  ldr r0, =0x80200000          @ take the clock settings over
+  str r0, [r4, #0x2C]
+1:ldr r1, [r4, #0x2C]
+  cmp r1, #0
+  bmi 1b
+  mvn r1, #0
+  str r1, [r4, #0x14]
+  ldr r0, =0xA0008000          @ CMD0
+  movs r1, #0
+  bl cmd
+  ldr r0, =0xA0002148          @ CMD8
+  ldr r1, =0x1AA
+  bl cmd
+2:ldr r0, =0xA0002177          @ CMD55, ACMD41 until ready
+  movs r1, #0
+  bl cmd
+  ldr r0, =0xA0002069
+  ldr r1, =0x40300000
+  bl cmd
+  cmp r0, #0
+  bpl 2b
+  ldr r0, =0xA00021C2          @ CMD2
+  movs r1, #0
+  bl cmd
+  ldr r0, =0xA0002143          @ CMD3
+  movs r1, #0
+  bl cmd
+  lsrs r1, r0, #16
+  lsls r1, r1, #16
+  ldr r0, =0xA0002147          @ CMD7
+  bl cmd
+  mov r1, #512
+  str r1, [r4, #0x1C]
+  ldr r0, =0x400E0000          @ TIMER channel 0, free running from the 24 MHz oscillator
+  ldr r1, =0xFFFFFFFF
+  str r1, [r0]
+  movs r1, #1
+  str r1, [r0, #0x10]
+  movs r6, #6                  @ six writes of 1, 2, 1, 2 ... sectors
+3:and r8, r6, #1
+  rsb r8, r8, #2
+  lsl r1, r8, #9
+  str r1, [r4, #0x20]
+  movs r7, #0
+  lsl r8, r8, #7               @ words
+  ldr r0, =0xA0002759          @ CMD25
+  movs r1, #0
+  bl cmd
+4:ldr r0, [r4, #0x48]
+  tst r0, #8                   @ FIFO full
+  bne 4b
+  str r7, [r4, #0x200]
+  adds r7, #1
+  cmp r7, r8
+  bne 4b
+5:ldr r0, [r4, #0x48]          @ until the FIFO is empty: the last words are on their way
+  tst r0, #4
+  beq 5b
+  ldr r9, =0x400E0000
+  ldr r9, [r9, #0x08]
+6:ldr r0, [r4, #0x44]
+  tst r0, #8                   @ data transfer over: the card has programmed
+  beq 6b
+  ldr r0, =0x400E0000
+  ldr r0, [r0, #0x08]
+  sub r0, r9, r0
+  bl hex
+  movs r0, #10
+  str r0, [r5]
+  ldr r0, =0xA000414C          @ CMD12
+  movs r1, #0
+  bl cmd
+  subs r6, #1
+  bne 3b
+  b .
+cmd:                           @ r0 = CMD, r1 = argument; r0 = first response word
+  mvn r2, #0
+  str r2, [r4, #0x44]
+  str r1, [r4, #0x28]
+  str r0, [r4, #0x2C]
+7:ldr r2, [r4, #0x44]
+  tst r2, #4
+  beq 7b
+  ldr r0, [r4, #0x30]
+  bx lr
+hex:                           @ r0 as 8 digits and a space
+  movs r3, #8
+8:lsrs r1, r0, #28
+  cmp r1, #10
+  ite lo
+  addlo r1, #'0'
+  addhs r1, #'A' - 10
+  str r1, [r5]
+  lsls r0, r0, #4
+  subs r3, #1
+  bne 8b
+  movs r1, #' '
+  str r1, [r5]
+9:ldr r1, [r5, #0x7C]          @ USR: until sent
+  tst r1, #1
+  bne 9b
+  bx lr
+"""
+
 
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class SdFaults(unittest.TestCase):
@@ -1220,6 +1338,39 @@ class SdFaults(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn("--persist: cannot use the folder", log)
                 self.assertNotIn("coreA", log)
+
+    def writes(self, *extra, script=""):
+        """how long the card programs after each of SD_WRITES' writes, in us beyond the first run's shortest"""
+        rc, log = run_script(SD_WRITES, script + "1.4s quit\n", "1.5s", ["--microsd", *extra])
+        self.assertNotIn("HARDWARE", log)
+        t = [int(x, 16) / 24 for x in re.findall(r"uart1> ([0-9A-F]{8})", log)]
+        self.assertEqual(len(t), 6, log)
+        return t
+
+    def test_write_times(self):
+        base = self.writes("--sd-write-busy", "0")
+        def busy(*extra, script=""):
+            return [round((x - y) / 10) * 10 for x, y in zip(self.writes(*extra, script=script), base)]
+        self.assertEqual(busy(), [950] * 6)                   # the default, MUNIX T25
+        self.assertEqual(busy("--sd-write-busy", "300+50"), [400, 350] * 3)
+        self.assertEqual(busy("--sd-write-busy", "300:20000:3"), [300, 300, 20000] * 2)
+        some = busy("--sd-write-busy", "300:20000:2:7")       # at random: repeats exactly, and not every second one
+        self.assertEqual(some, busy("--sd-write-busy", "300:20000:2:7"))
+        self.assertEqual(set(some), {300, 20000})
+        self.assertNotIn(some, ([300, 20000] * 3, [20000, 300] * 3))
+        self.assertEqual(busy(script="0s microsd write_pause 95ms\n"), [95000] + [950] * 5)
+        self.assertEqual(busy(script="0s internal write_pause 95ms\n"), [950] * 6)
+
+    def test_bad_write_times_are_refused(self):
+        for opt in ("--sd-write-busy", "--internal-write-busy"):
+            for v in ("", "x", "-1", "300+", "300:", "300:5", "300:5:0", "300:5:2:0", "300:5:2:1:1", "1000001", "300x"):
+                rc, log = run_script(SD_WRITES, "", "0.01s", [opt, v])
+                self.assertEqual(rc, 1, v)
+                self.assertIn(opt, log)
+        for word in ("", "0ms", "x", "11s"):
+            rc, log = run_script(SD_WRITES, "0s microsd write_pause %s\n" % word, "0.01s", ["--microsd"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("not understood", log)
 
     def test_bad_counts_are_refused(self):
         for word in ("x", "-1", "3x"):
@@ -1955,6 +2106,79 @@ class InternalDir(unittest.TestCase):
                 p = run("--internal-dir", src, *bad)
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn(why, p.stderr)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class Install(unittest.TestCase):
+    """--install: another image over FW1; what else is on the flash stays, and so does the installation with --persist"""
+    def test_install(self):
+        say = "  ldr r5, =0x400B0000\n  movs r0, #'%s'\n  str r0, [r5]\n  movs r0, #10\n  str r0, [r5]\n  b .\n"
+        with tempfile.TemporaryDirectory() as d:
+            old, new, dump, out, keep, src = (os.path.join(d, n) for n in ("old", "new", "dump", "out", "keep", "src"))
+            for path, c in ((old, "O"), (new, "N")):
+                with open(path, "wb") as f:
+                    f.write(mkfw.image(say % c))
+            os.mkdir(src)
+            with open(os.path.join(src, "song.txt"), "w") as f:
+                f.write("mine")
+            def go(*a):
+                p = subprocess.run([*EMU, old, "--headless", "--until", "0.01s", *a], capture_output=True, text=True, timeout=120)
+                return p.returncode, re.findall(r"uart1> (\w)", p.stderr), p.stderr
+            self.assertEqual(go("--internal-dir", src, "--export-emmc", dump)[1], ["O"])
+            self.assertEqual(go("--emmc", dump, "--install", new, "--export-emmc", out)[1], ["N"])
+            self.assertEqual(fat_tree(out, 0x84040), host_tree(src))
+            with open(dump, "rb") as a, open(out, "rb") as b, open(new, "rb") as n:
+                x, y, im = a.read(0x84040 * 512), b.read(0x84040 * 512), n.read()
+            im += bytes(-len(im) % 512)
+            fw1 = 0x2000 * 512
+            self.assertEqual(y, x[:fw1] + im + x[fw1 + len(im):])      # nothing but the slot changed
+            self.assertEqual(go("--persist", keep)[1], ["O"])
+            self.assertEqual(go("--persist", keep, "--install", new)[1], ["N"])
+            self.assertEqual(go("--persist", keep)[1], ["N"])
+            self.assertEqual(go("--persist", keep, "--install", old)[1], ["O"])
+            self.assertEqual(go()[1], ["O"])
+            for bad, why in ((("--install", os.path.join(d, "none")), "--install"), (("--install", os.path.join(src, "song.txt")), "--install"),
+                             (("--install", new, "--load-state", "x"), "--load-state")):
+                rc, _, log = go(*bad)
+                self.assertEqual(rc, 1)
+                self.assertIn(why, log)
+
+
+class CompareSound(unittest.TestCase):
+    """tools/compare_sound.py"""
+    def test_compare(self):
+        tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "compare_sound.py")
+        with tempfile.TemporaryDirectory() as d:
+            def wav(name, frames, rate=48000, length=None):
+                data = b"".join(struct.pack("<ii", *f) for f in frames)
+                n = len(data) if length is None else length
+                with open(os.path.join(d, name), "wb") as f:
+                    f.write(b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, rate, rate * 8, 8, 32) +
+                            b"data" + struct.pack("<I", n) + data)
+                return os.path.join(d, name)
+            def go(*a):
+                p = subprocess.run([sys.executable, "-I", tool, *a], capture_output=True, text=True, timeout=60)
+                return p.returncode, p.stdout + p.stderr
+            tone = [(k * 7919 % 100003 + 1, -k) for k in range(70000)]       # more than one block of the tool
+            quiet = [(0, 0)]
+            a = wav("a", quiet * 66000 + tone)
+            self.assertEqual(go(a, a)[0], 0)
+            later = wav("b", quiet * 5 + tone[:69000], length=0)              # starts and ends elsewhere, header never finished
+            rc, out = go(a, later)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("same: 69000 samples", out)
+            self.assertEqual(go(a, later, "--min", "2")[0], 2)
+            self.assertEqual(go(a, later, "--from-start")[0], 1)
+            for bad in (tone[:69000] + [(0, 0)] + tone[69000:], tone[:69000] + tone[69001:], tone[:69000] + [(1, 1)] + tone[69001:]):
+                rc, out = go(a, wav("c", bad))                               # a gap, a lost sample, a wrong one
+                self.assertEqual(rc, 1)
+                self.assertIn("after 69000 equal samples", out)
+            self.assertEqual(go(a, wav("e", tone, 44100))[0], 1)
+            self.assertEqual(go(a, wav("f", quiet * 10))[0], 2)
+            with open(os.path.join(d, "g"), "wb") as f:
+                f.write(b"no sound")
+            self.assertEqual(go(a, os.path.join(d, "g"))[0], 2)
+            self.assertEqual(go(a, os.path.join(d, "none"))[0], 2)
 
 
 @unittest.skipUnless(HAVE_EMU, "build/ap30emu missing")

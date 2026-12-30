@@ -48,9 +48,10 @@ typedef struct sdcard {
 #define SDCARD_PAGE 8                            /* sectors */
     uint64_t buffer_page;                        /* page number + 1, 0 = empty */
     bool buffer_hit;                             /* the read command in progress started in the buffer */
-    /* programming after a write command's last block, D0 held low: busy_us, and long_us for every long_every-th write
-     * command (0 = never) */
-    uint32_t busy_us, long_us, long_every;
+    /* programming after a write command's last block, D0 held low: busy_us + busy_sector_us for each sector, or long_us:
+     * every long_every-th write command (0 = never), or with a seed at random, once in long_every on average */
+    uint32_t busy_us, busy_sector_us, long_us, long_every, long_seed;
+    uint32_t pause_us;                           /* the next write command takes this long, once (script `write_pause`) */
     uint64_t write_cmds;                         /* write commands that programmed something */
     /* power cut (--power-cut): after cut_at bytes of write data (0 = none) the card loses power: the sector in
      * progress keeps the bytes it received over its old contents, everything after is lost; then on_cut runs */
