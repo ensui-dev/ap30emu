@@ -39,7 +39,7 @@ LDLIBS  += $(shell $(PKG_CONFIG) $(if $(SDL_STATIC),--static) --libs sdl3)
 endif
 LDLIBS  += -lm
 
-SRCS := src/main.c src/front/compose.c src/front/sdl.c src/front/input.c src/util/toml.c src/timing.c src/emu.c src/bus.c src/cpu/cpu.c src/cpu/dwt.c src/cpu/exec.c src/cpu/fetch.c src/cpu/jit_x64.c src/cpu/jit_arm64.c \
+SRCS := src/main.c src/front/compose.c src/front/hostmon.c src/front/sdl.c src/front/input.c src/util/toml.c src/timing.c src/emu.c src/bus.c src/cpu/cpu.c src/cpu/dwt.c src/cpu/exec.c src/cpu/fetch.c src/cpu/jit_x64.c src/cpu/jit_arm64.c \
         src/soc/soc.c src/soc/cru.c src/soc/sysctl.c src/soc/timer.c src/soc/gpio.c \
         src/soc/uart.c src/soc/saradc.c src/soc/pwm.c src/soc/vop.c src/soc/dmac.c src/soc/accel.c src/soc/synth_window.c src/soc/mailbox.c src/soc/usbotg.c src/usb/host.c src/usb/usbip.c src/soc/mshc.c src/soc/i2c.c src/soc/i2s.c src/soc/i2s0.c src/soc/acodec.c src/storage/disk.c src/storage/sdcard.c src/storage/layout.c src/storage/exfat.c src/board/board.c \
         src/board/panel.c src/board/cs43198.c src/board/btmodule.c src/board/usbaudio.c src/board/rtc.c src/front/audio.c src/loader/rkfw.c src/util/png.c src/util/gif.c src/util/compat.c src/state.c
@@ -100,19 +100,23 @@ $(BUILD)/audio_test$(EXE): tests/audio_test.c $(filter-out $(BUILD)/src/main.o,$
 $(BUILD)/usb_test$(EXE): tests/usb_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+$(BUILD)/hostmon_test$(EXE): tests/hostmon_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
 $(BUILD)/panel_test$(EXE): tests/panel_test.c $(filter-out $(BUILD)/src/main.o,$(OBJS))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 # the C unit tests alone (no Python or binutils needed; the macOS and Windows release builds run them, and
 # tests/jit_smoke.py and tests/jit_loops.py)
 test-c: $(BUILD)/ap30emu$(EXE) $(BUILD)/storage_test$(EXE) $(BUILD)/audio_test$(EXE) $(BUILD)/panel_test$(EXE) \
-        $(BUILD)/usb_test$(EXE) $(BUILD)/link_test$(EXE) $(BUILD)/slot_test$(EXE)
+        $(BUILD)/usb_test$(EXE) $(BUILD)/link_test$(EXE) $(BUILD)/slot_test$(EXE) $(BUILD)/hostmon_test$(EXE)
 	$(BUILD)/storage_test$(EXE)
 	$(BUILD)/audio_test$(EXE)
 	$(BUILD)/panel_test$(EXE)
 	$(BUILD)/usb_test$(EXE)
 	$(BUILD)/link_test$(EXE)
 	$(BUILD)/slot_test$(EXE)
+	$(BUILD)/hostmon_test$(EXE)
 
 # the tests use this build's emulator and library, unless $AP30EMU names another emulator command
 TESTENV := AP30EMU="$${AP30EMU:-$(BUILD)/ap30emu$(EXE)}" AP30EMU_CPUTEST="$(BUILD)/libcputest.so"

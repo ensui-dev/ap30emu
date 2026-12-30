@@ -37,6 +37,8 @@ int timing_set(uint64_t *tm, const char *name, const char *value, char *err, int
 int timing_set_pair(uint64_t *tm, const char *pair, char *err, int errlen);          /* "NAME=VALUE" */
 int timing_preset(uint64_t *tm, const char *names, char *err, int errlen);           /* "slow-card,flash-pauses" */
 void timing_list(const uint64_t *tm, FILE *f);
+uint64_t timing_default(unsigned i);            /* the AP30's value of entry i */
+void timing_describe(const uint64_t *tm, unsigned i, char *out, size_t n);   /* "screen.scan 20ms" */
 bool timing_changed(const uint64_t *tm);         /* anything not the AP30's? */
 /* the values that differ from `than` (0 = the AP30's), a log line each; how many */
 unsigned timing_log(struct emu *e, const uint64_t *than, const char *what);

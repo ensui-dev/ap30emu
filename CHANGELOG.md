@@ -17,6 +17,11 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   a group (`--set storage.microsd.write=20ms`, `--set storage=x2`), `--timing` takes a preset (`ideal`, `slow-card`, `flash-pauses`),
   the configuration has a `[timing]` section, and `set` in an input script changes one during the run. A run that isn't on the
   AP30's timing says so in the log and in the window's title.
+* Is the computer fast enough? `C` in the window opens a panel: speed now and at its lowest, how fast it could go, how often it fell
+  behind, gaps in the sound that come from the computer and not from the firmware, and changed timings. The status line turns red
+  while it is too slow. `--host-report` logs the figures at the end, also without a window. The player's own times never depend on it.
+* The window keeps up better on a slow computer, and has fewer gaps in the sound: it keeps 40 ms of sound in hand and follows the
+  clock of the sound device (by at most 2 %; only what you hear, not the recordings).
 * `--sd-write-busy US[+PER][:LONG:EVERY[:SEED]]` sets how long the microSD programs after a write command: a time, a part for
   each sector, and a longer pause for every EVERY-th write, or with SEED at random. `--internal-write-busy` takes the same.
 * Input scripts: `microsd write_pause 95ms` and `internal write_pause 95ms` make the next write command take that long, once.

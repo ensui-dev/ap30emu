@@ -73,7 +73,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
     SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, SCREEN_W, SCREEN_H);
     SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
     static uint32_t frame[SCREEN_W * SCREEN_H];
-    bool quit = false, paused = false, show_help = true, show_status = false;
+    bool quit = false, paused = false, show_help = true, show_status = false, show_computer = o->show_computer;
     static bind_t binds[A_COUNT * BIND_MAX];
     unsigned nbinds = build_binds(o->cfg, binds, sizeof binds / sizeof binds[0], e);
     static char help[A_COUNT][64];
@@ -88,6 +88,8 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
     emu_time_t emu0 = e->now;
     double speed = o->speed > 0 ? o->speed : 1.0, shown_speed = 0;
     uint64_t last_title = 0;
+    hostmon_t *mon = o->mon;
+    hostmon_init(mon, speed, wall0, e->now);
     emu_time_t last_emu = e->now;
     unsigned shots = 0, clips = 0;
     gif_t *rec = 0;                              /* R: recording the composed screen */
@@ -95,6 +97,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
     int rc = 0;
 
     while (!quit) {
+        bool late = false;                       /* more to emulate than there was time for */
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_EVENT_QUIT) quit = true;
@@ -108,6 +111,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                                  (double)e->now / PS_PER_S);
                     wall0 = SDL_GetTicksNS();
                     emu0 = e->now;
+                    hostmon_skip(mon, wall0, emu0);
                 } else if (o->drop_image && n < o->drop_cap) {
                     SDL_strlcpy(o->drop_image, path, o->drop_cap);
                     emu_log(e, LOG_INFO, "restarting with %s", path);
@@ -132,12 +136,14 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                     case A_QUIT: quit = true; break;
                     case A_HELP: show_help = !show_help; break;
                     case A_STATUS: show_status = !show_status; break;
+                    case A_COMPUTER: show_computer = !show_computer; break;
                     case A_MASK: overlays ^= OVL_MASK; break;
                     case A_LINES: overlays ^= OVL_LINES; break;
                     case A_PAUSE:
                         paused = !paused;
                         wall0 = SDL_GetTicksNS();
                         emu0 = e->now;
+                        hostmon_skip(mon, wall0, emu0);
                         break;
                     case A_SAVE_STATE: case A_LOAD_STATE: {
                         char err[512];
@@ -149,6 +155,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                                      o->state_path, (double)e->now / PS_PER_S);
                         wall0 = SDL_GetTicksNS();        /* pace on from the (loaded) moment */
                         emu0 = e->now;
+                        hostmon_skip(mon, wall0, emu0);
                         break;
                     }
                     case A_RECORD:
@@ -182,13 +189,20 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
             uint64_t wall = SDL_GetTicksNS();
             emu_time_t target = emu0 + (emu_time_t)((double)(wall - wall0) * 1000.0 * speed);
             if (o->until && target > o->until) target = o->until;
-            uint64_t budget_end = wall + 30000000ull;          /* at most 30 ms of emulation per frame */
+            /* at most so much emulation per picture. A computer only a little faster than the player needs the 80 ms: with
+             * less, drawing takes the time it lacks */
+            uint64_t budget_end = wall + 80000000ull;
             while (e->now < target && !e->stop && SDL_GetTicksNS() < budget_end) {
                 emu_time_t step = e->now + PS_PER_MS;
                 emu_run(e, step < target ? step : target);
             }
-            if (e->now < target) {                               /* behind: do not try to catch up */
-                wall0 = SDL_GetTicksNS();
+            uint64_t after = SDL_GetTicksNS();
+            hostmon_tick(mon, after, e->now, after - wall);
+            if (e->now < target && !e->stop) {                   /* behind: do not try to catch up */
+                uint64_t due = wall0 + (uint64_t)((double)(e->now - emu0) / 1000.0 / speed);   /* when e->now should have been */
+                hostmon_lost(mon, after, after > due ? after - due : 0);
+                late = true;
+                wall0 = after;
                 emu0 = e->now;
             }
             if (board_powered_off(s->board)) { emu_log(e, LOG_INFO, "powered off"); rc = 6; quit = true; }
@@ -227,6 +241,18 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
             for (unsigned i = 0; i < nhelp; i++)
                 SDL_RenderDebugText(ren, 12, 12 + 10.0f * (float)i, help[i]);
         }
+        if (show_computer) {
+            static char text[HOSTMON_LINES][HOSTMON_WIDTH];
+            unsigned n = hostmon_lines(mon, e, SDL_GetTicksNS(), text);
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+            if (hostmon_behind(mon, SDL_GetTicksNS())) SDL_SetRenderDrawColor(ren, 140, 0, 0, 200);
+            else SDL_SetRenderDrawColor(ren, 0, 0, 0, 180);
+            float y = show_help ? 20.0f + 10.0f * (float)nhelp : 8.0f;
+            SDL_FRect bg = { 8, y, 8 * (HOSTMON_WIDTH - 1) + 8, 10.0f * (float)n + 8 };
+            SDL_RenderFillRect(ren, &bg);
+            SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
+            for (unsigned i = 0; i < n; i++) SDL_RenderDebugText(ren, 12, y + 4 + 10.0f * (float)i, text[i]);
+        }
         if (show_status) {                       /* one line at the bottom: what the title bar does not show */
             char line[160];
             double fs = i2s_out_rate(s);
@@ -239,15 +265,20 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
             int w = 0, h = 0;
             SDL_GetRenderOutputSize(ren, &w, &h);
             SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-            SDL_SetRenderDrawColor(ren, 0, 0, 0, 180);
+            if (hostmon_behind(mon, SDL_GetTicksNS())) SDL_SetRenderDrawColor(ren, 140, 0, 0, 200);   /* the computer is too slow */
+            else SDL_SetRenderDrawColor(ren, 0, 0, 0, 180);
             SDL_FRect bar = { 0, (float)h - 14, (float)w, 14 };
             SDL_RenderFillRect(ren, &bar);
             SDL_SetRenderDrawColor(ren, 255, 255, 255, 255);
             SDL_RenderDebugText(ren, 4, (float)h - 11, line);
         }
         SDL_RenderPresent(ren);
-        if (o->audio) audio_flush(o->audio);
-        SDL_Delay(5);
+        if (o->audio) {
+            if (paused) audio_pause(o->audio);
+            audio_flush(o->audio);
+            mon->gaps = audio_gaps(o->audio);
+        }
+        if (!late) SDL_Delay(5);
     }
     if (rec) {
         unsigned n = gif_frames(rec);

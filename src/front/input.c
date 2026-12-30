@@ -41,7 +41,7 @@ static const struct { const char *name, *help; } actions[A_COUNT] = {
     { "power", "Power / wheel push" }, { "wheel_up", "wheel: volume up" }, { "wheel_down", "wheel: volume down" },
     { "vbus", "USB power on/off" }, { "headphone_35", "3.5 mm plug in/out" }, { "headphone_44", "4.4 mm plug in/out" },
     { "microsd", "microSD in/out" }, { "help", "this help" }, { "mask", "glass mask" }, { "lines", "outline lines" },
-    { "status", "status line" },
+    { "status", "status line" }, { "computer", "is the computer fast enough?" },
     { "pause", "pause" }, { "screenshot", "screenshot (PNG)" },
     { "record", "record the screen (animated GIF) on / off" }, { "save_state", "save state (quick slot)" },
     { "load_state", "load state (quick slot)" }, { "quit", "quit" },
@@ -83,7 +83,7 @@ void config_defaults(config_t *c)
         { A_POWER, { "P", "W" } }, { A_WHEEL_UP, { "PageUp", "MouseWheelUp" } },
         { A_WHEEL_DOWN, { "PageDown", "MouseWheelDown" } }, { A_VBUS, { "F5" } }, { A_HP35, { "F6" } },
         { A_HP44, { "F7" } }, { A_MICROSD, { "F8" } }, { A_HELP, { "F1" } }, { A_MASK, { "F2" } },
-        { A_LINES, { "F3" } }, { A_STATUS, { "F4" } }, { A_PAUSE, { "F9" } }, { A_SCREENSHOT, { "F12" } },
+        { A_LINES, { "F3" } }, { A_STATUS, { "F4" } }, { A_COMPUTER, { "C" } }, { A_PAUSE, { "F9" } }, { A_SCREENSHOT, { "F12" } },
         { A_RECORD, { "R" } }, { A_SAVE_STATE, { "F11" } },
         { A_LOAD_STATE, { "F10" } }, { A_QUIT, { "Escape" } },
     };

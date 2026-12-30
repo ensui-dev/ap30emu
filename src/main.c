@@ -74,6 +74,8 @@ static const char USAGE[] =
         "                      firmware formats that volume on its first start: start it once with --persist, then add\n"
         "                      this (the settings are taken over, the player saved in --persist is not changed)\n"
         "  --internal-fs FS    its file system: fat32[:CLUSTER] (default, 512-byte clusters) or fat16[:CLUSTER]\n"
+        "  --host-report       say at the end how fast the computer was; in the window also open the panel (C) that shows\n"
+        "                      whether it keeps up with real time. The player's own times never depend on it\n"
         "  --set NAME=VALUE    change one of the player's timings: storage.microsd.write=2ms, x3 (three times the AP30's), default;\n"
         "                      a group with a factor: storage=x2. Repeatable; also [timing] in the configuration, and `set` in\n"
         "                      the input script\n"
@@ -390,7 +392,8 @@ int main(int argc, char **argv)
     const char *internal_dir = 0;
     const char *presets[16];
     unsigned npresets = 0;
-    bool list_timings = false;
+    bool list_timings = false, host_report = false;
+    static hostmon_t mon;
     const char *usb_end = "charger", *trace_devs = 0, *usbip_addr = 0;
     const char *bt_spec[BT_DEVICES + 1];
     unsigned nbt = 0;
@@ -588,6 +591,7 @@ int main(int argc, char **argv)
             presets[npresets++] = v;
             i++;
         }
+        else if (!strcmp(a, "--host-report")) host_report = true;
         else if (!strcmp(a, "--list-timings")) list_timings = true;
         else if (!strcmp(a, "--dwt") && v) {
             if (strcmp(v, "on") && strcmp(v, "off")) return fail("--dwt: on or off, not \"%s\"", v);
@@ -930,8 +934,11 @@ bad:
         go.drop_image = drop_image;
         go.drop_cap = sizeof drop_image;
         go.audio = audio;
+        go.mon = &mon;
+        go.show_computer = host_report;
         int grc = gui_run(e, s, &go);
         emu_report(e);
+        hostmon_report(&mon, e, true, host_report);
         i2s_report(s);
         i2s0_report(s);
         usbotg_report(s);
@@ -967,11 +974,15 @@ bad:
     uint64_t wall0 = compat_monotonic_ns();
     emu_time_t emu0 = e->now;
     bool was_lit = false, off = false;
+    uint64_t worst_lag = 0;
+    hostmon_init(&mon, 1, wall0, e->now);
     while (!e->stop && e->now < until) {
         emu_time_t step = e->now + PS_PER_MS;
         if (usbip) {                             /* a real computer on the other end: keep to wall time */
             uint64_t wall = compat_monotonic_ns() - wall0;
             emu_time_t ahead = e->now - emu0 > wall * 1000ull ? e->now - emu0 - wall * 1000ull : 0;
+            uint64_t lag = wall * 1000ull > e->now - emu0 ? wall - (e->now - emu0) / 1000 : 0;
+            if (lag > worst_lag) worst_lag = lag;
             if (ahead > PS_PER_MS) compat_sleep_us((unsigned)(ahead / PS_PER_US));
         }
         for (unsigned k = 0; k < ndumps; k++)
@@ -1031,6 +1042,7 @@ bad:
     }
     if (e->exit_code == 0 && e->stop && !e->strict && e->now < until && !script_quit_requested(script))
         e->exit_code = 2;
+    hostmon_tick(&mon, compat_monotonic_ns(), e->now, 0);
     if (gif) {
         unsigned n = gif_frames(gif);
         if (gif_close(gif)) fprintf(stderr, "ap30emu: %s: write failed\n", gif_path);
@@ -1041,6 +1053,10 @@ bad:
         if (png_write(dump_exit, frame, SCREEN_W, SCREEN_H)) perror(dump_exit);
     }
     emu_report(e);
+    hostmon_report(&mon, e, false, host_report);
+    if (usbip && (host_report || worst_lag > 100000000ull))
+        emu_log(e, worst_lag > 100000000ull ? LOG_WARN : LOG_INFO, "computer: at most %.0f ms behind real time; over USB/IP the other "
+                "computer waited that long, so its times include this one's speed", (double)worst_lag / 1e6);
     if (profile_path) {
         FILE *pf = fopen(profile_path, "w");
         if (!pf) perror(profile_path);

@@ -70,7 +70,7 @@ python3 -I tools/blinktrace.py FILE    # decode a MUNIX blink code from a GPIO t
 Default keys: arrows = D-pad, X = A, Z = B, Tab = Function (left pill), Space = Play (right pill), P or W = Power
 (wheel push), PageUp / PageDown or the mouse wheel = volume wheel; F5 USB power, F6 / F7 3.5 mm / 4.4 mm plug,
 F8 microSD; F1 help, F2 glass mask (rounded corners, radius 60 px), F3 outline lines (measured edge and the 62 px
-layout circle), F4 status line, F9 pause, F12 screenshot, R record a GIF, F11 / F10 save / load state, Esc quit.
+layout circle), F4 status line, C is the computer fast enough, F9 pause, F12 screenshot, R record a GIF, F11 / F10 save / load state, Esc quit.
 Drop an image on the window to restart with it (same options), or a `.state` file to load it.
 
 Bindings and start-up settings come from one file: `--config FILE`, else `ap30emu.toml` in the current directory, else

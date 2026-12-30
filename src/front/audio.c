@@ -10,6 +10,7 @@
 #endif
 
 #define BUF_FRAMES 4096
+#define RESERVE    0.04                         /* s of sound kept in hand for the sound device */
 
 /* a stereo WAV of 32-bit samples (float or integer); a sample-rate change starts FILE-2.wav, ... */
 typedef struct {
@@ -27,6 +28,13 @@ struct audio {
     float buf[BUF_FRAMES * 2];
     unsigned nbuf;
     uint64_t frames;
+#ifdef HAVE_SDL
+    SDL_AtomicInt starved;                       /* the device asked for more than there was (its thread counts) */
+#endif
+    bool fed;                                    /* the last flush had sound */
+    unsigned gaps;
+    double drift;                                /* the difference of the clocks, as learned so far */
+    double level, ratio;                         /* sound in hand, s (smoothed); how fast the device takes it */
 };
 
 audio_t *audio_new(void) { return calloc(1, sizeof(audio_t)); }
@@ -91,11 +99,17 @@ int audio_open_wav(audio_t *a, const char *path) { return wav_open(&a->dac, path
 int audio_open_i2s_wav(audio_t *a, const char *path) { return wav_open(&a->i2s, path, 1); }
 
 #ifdef HAVE_SDL
+static void SDLCALL sdl_wants(void *ctx, SDL_AudioStream *st, int more, int total)
+{
+    (void)st; (void)total;
+    if (more > 0) SDL_AddAtomicInt(&((audio_t *)ctx)->starved, 1);
+}
+
 bool audio_open_sdl(audio_t *a)
 {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
     SDL_AudioSpec spec = { SDL_AUDIO_F32, 2, 48000 };
-    SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, 0, 0);
+    SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, sdl_wants, a);
     if (!st) return false;
     a->stream = st;
     a->sdl_rate = 48000;
@@ -105,6 +119,34 @@ bool audio_open_sdl(audio_t *a)
 
 void audio_flush(audio_t *a)
 {
+    /* empty between two portions of sound: a gap the computer made. Before the first one, or when the player has
+     * stopped sending, the device runs empty as it should */
+    if (a->stream) {
+        bool starved = SDL_SetAtomicInt(&a->starved, 0) > 0;
+        if (starved && a->fed && a->nbuf) {
+            a->gaps++;
+            a->drift = fmax(-0.02, fmin(a->drift, 0) - 0.003);   /* it ran empty: a sign that the device is the faster one */
+        }
+        if (a->nbuf && (starved || !a->fed)) {   /* begin with 40 ms in hand: the emulator hands sound over in portions */
+            static const float quiet[2 * 480];
+            unsigned want = (unsigned)(RESERVE * a->sdl_rate);
+            for (unsigned left = want > a->nbuf ? want - a->nbuf : 0; left; ) {
+                unsigned n = left < 480 ? left : 480;
+                SDL_PutAudioStreamData(a->stream, quiet, (int)(n * 2 * sizeof(float)));
+                left -= n;
+            }
+            a->level = RESERVE;
+        }
+        /* The device's clock isn't this computer's: without a correction the reserve would run out, or grow, over the
+         * minutes. Up to 2 %, slowly; a real device needs far less than 0.1 % */
+        double in_hand = (double)SDL_GetAudioStreamQueued(a->stream) / (8.0 * a->sdl_rate);
+        a->level += 0.01 * (in_hand - a->level);
+        double off = a->level - RESERVE;
+        double want = 1 + 0.5 * off + a->drift, ratio = fmax(0.98, fmin(1.02, want));
+        if (a->fed && want == ratio) a->drift += 0.001 * off;    /* not at the limit: it would learn from its own delay */
+        if (fabs(ratio - a->ratio) > 0.0002) SDL_SetAudioStreamFrequencyRatio(a->stream, (float)(a->ratio = ratio));
+        a->fed = a->nbuf != 0;
+    }
     if (a->stream && a->nbuf) SDL_PutAudioStreamData(a->stream, a->buf, (int)(a->nbuf * 2 * sizeof(float)));
     a->nbuf = 0;
 }
@@ -163,4 +205,6 @@ void audio_close(audio_t *a)
     free(a);
 }
 
+void audio_pause(audio_t *a) { a->fed = false; }
+unsigned audio_gaps(audio_t *a) { return a->gaps; }
 uint64_t audio_frames(const audio_t *a) { return a->frames; }

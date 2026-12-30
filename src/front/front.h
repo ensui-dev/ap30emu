@@ -6,6 +6,7 @@
 
 #include "../emu_int.h"
 #include "../soc/soc.h"
+#include "hostmon.h"
 
 /* glass cut-off of the AP30 panel (MUNIX M4 R9-R11 measurements): rounded corners of radius 60 px; the
  * outer edges lie half a pixel outside pixels 0 and 295 / 239. LAYOUT_SAFE_R: the 62 px layout circle. */
@@ -29,6 +30,8 @@ typedef struct gui_opts {
     const char *state_path;                      /* quick save / load file */
     char *drop_image;                            /* set to an image dropped on the window (main restarts with it) */
     size_t drop_cap;
+    hostmon_t *mon;                              /* counts whether the computer keeps up */
+    bool show_computer;                          /* its panel is open from the start (--host-report) */
 } gui_opts_t;
 
 /* run with a window until it is closed; returns the exit code */

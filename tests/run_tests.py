@@ -2205,6 +2205,38 @@ class Timings(unittest.TestCase):
             self.assertEqual(other[-1] - again[-1] > 19000, True)
 
 
+@unittest.skipUnless(HAVE_EMU, "build/ap30emu missing")
+class ComputerCheck(unittest.TestCase):
+    """--host-report and the window's count of falling behind (src/front/hostmon.c; its arithmetic: tests/hostmon_test.c)"""
+    def image(self, d):
+        img = os.path.join(d, "t.img")
+        with open(img, "wb") as f:
+            f.write(mkfw.image_of_code(jit_smoke.CODE))
+        return img
+
+    def test_without_a_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run([*EMU, self.image(d), "--headless", "--until", "0.05s", *a],  # noqa: E731
+                                            capture_output=True, text=True, timeout=60).stderr
+            self.assertNotIn("computer:", run())
+            log = run("--host-report")
+            self.assertRegex(log, r"computer: 0\.\d s of the player's time in \d+\.\d s \(\d+ % of real time\)")
+            self.assertNotIn("too slow", log)             # nobody asked for real time
+
+    @unittest.skipIf(os.name == "nt", "ends the window with a signal")
+    def test_window_too_slow(self):
+        env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SDL_RENDER_DRIVER="software")
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.Popen([*EMU, self.image(d), "--speed", "1000000", "--until", "1000000s"], stderr=subprocess.PIPE, text=True, env=env)
+            time.sleep(2)
+            p.terminate()
+            log = p.communicate(timeout=30)[1]
+        if "computer:" not in log and ("SDL_Init" in log or "window:" in log or p.returncode < 0):
+            self.skipTest("no window in this build or on this machine")
+        self.assertIn("computer: too slow for the speed asked for: fell behind 1 time,", log)
+        self.assertIn("own times are right all the same", log)
+
+
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Install(unittest.TestCase):
     """--install: another image over FW1; what else is on the flash stays, and so does the installation with --persist"""

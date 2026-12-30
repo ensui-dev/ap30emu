@@ -233,6 +233,14 @@ void timing_list(const uint64_t *tm, FILE *f)
     fprintf(f, "\nNot in the table yet: memory and instruction costs, DMA, the display bus, USB packets, the boot loader's own time (0).\n");
 }
 
+uint64_t timing_default(unsigned i) { return D[i].def; }
+
+void timing_describe(const uint64_t *tm, unsigned i, char *out, size_t n)
+{
+    char v[32];
+    snprintf(out, n, "%s %s", D[i].name, show(i, tm[i], v, sizeof v));
+}
+
 bool timing_changed(const uint64_t *tm)
 {
     for (unsigned i = 0; i < TM_COUNT; i++) if (tm[i] != D[i].def) return true;
