@@ -8,11 +8,13 @@
  * (channel 1: key ladder). TRM ch17; AP30 platform.md § SAR-ADC.
  */
 #include "soc.h"
+#include "../board/board.h"
 
 static void conv_done(emu_t *e, void *arg)
 {
     saradc_t *a = arg;
-    a->data = a->level[a->ctrl & 7] & 0x3FF;
+    unsigned ch = a->ctrl & 7;
+    a->data = ch == 1 ? board_key_adc(a->soc->board, a->ev.when) : a->level[ch] & 0x3FF;
     a->ctrl |= 1u << 6;
     irq_set(e, 20, (a->ctrl & (1u << 5)) != 0);
 }

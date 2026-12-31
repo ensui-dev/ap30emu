@@ -1737,6 +1737,60 @@ class DmaStuck(unittest.TestCase):
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class KeySignal(unittest.TestCase):
+    """what the firmware sees of keys and wheel: (time in s, ADC code, Power, wheel A, wheel B) at every change"""
+
+    def seen(self, d, script, *args):
+        img, sc = os.path.join(d, "t.img"), os.path.join(d, "in.txt")
+        with open(img, "wb") as f:
+            f.write(mkfw.image(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "keys.c"))))
+        with open(sc, "w") as f:
+            f.write(script)
+        p = subprocess.run([*EMU, img, "--headless", "--input", sc, "--watch", "0x03080000", *args], capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        return [(float(t), int(v, 16) & 0x3FF, int(v, 16) >> 16 & 1, int(v, 16) >> 17 & 1, int(v, 16) >> 18 & 1)
+                for t, v in re.findall(r"\[ *([\d.]+)\].*watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)]
+
+    def test_the_voltage_settles(self):
+        # MUNIX M5: ms from below 950 to the key's own range (half way to the next key's code); M5B: codes 20 ms after the press
+        with tempfile.TemporaryDirectory() as d:
+            for key, code, above, ms in ("up", 120, 180, 5), ("left", 241, 303, 8), ("down", 365, 426, 11), ("function", 488, 549, 13), ("play", 610, 671, 13):
+                s = self.seen(d, "5ms press %s\n150ms release %s\n250ms quit\n" % (key, key))
+                start, there = (next(t for t, c, *_ in s if t > 0.005 and c < n) for n in (950, above))
+                self.assertAlmostEqual((there - start) * 1e3, ms, delta=2, msg=key)
+                self.assertEqual(min(c for t, c, *_ in s if t > 0.005), code)
+                back = next(t for t, c, *_ in s if t > 0.15 and c >= 950)
+                self.assertTrue(0.015 < back - 0.15 < 0.04, back)
+                self.assertGreater(s[-1][1], 1010)
+            s = self.seen(d, "5ms press up\n40ms quit\n", "--set", "input.key_settle=0")
+            self.assertEqual({c for _, c, *_ in s if c}, {1023, 120})
+
+    def test_bounce_and_noise(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = "5ms press power\n15ms wheel +2\n70ms release power\n90ms quit\n"
+            clean = self.seen(d, script)
+            self.assertEqual([sum(a[i] != b[i] for a, b in zip(clean, clean[1:])) for i in (2, 3, 4)], [2, 2, 2])
+            worn = "--set", "input.key_bounce=4ms", "--set", "input.wheel_bounce=1ms"
+            s = self.seen(d, script, *worn)
+            self.assertEqual(s, self.seen(d, script, *worn, "--no-jit"))
+            for i, least in (2, 6), (3, 6), (4, 6):
+                changes = [b[0] for a, b in zip(s, s[1:]) if a[i] != b[i]]
+                self.assertGreater(len(changes), least)
+                self.assertEqual(s[-1][i], clean[-1][i])
+            power = [b[0] for a, b in zip(s, s[1:]) if a[2] != b[2]]
+            self.assertTrue(all(0.005 <= t < 0.0091 or 0.07 <= t < 0.0741 for t in power), power)
+            s = [c for t, c, *_ in self.seen(d, "5ms press down\n200ms quit\n", "--set", "input.key_noise=6") if t > 0.15]
+            self.assertEqual((min(s), max(s)), (359, 371))
+
+    def test_a_state_saved_while_a_key_bounces(self):
+        with tempfile.TemporaryDirectory() as d:
+            st, worn = os.path.join(d, "s.state"), ("--set", "input.key_bounce=8ms", "--set", "input.key_noise=3")
+            whole = self.seen(d, "5ms press left\n60ms quit\n", *worn, "--save-state", "8ms:" + st)
+            rest = self.seen(d, "52ms quit\n", *worn, "--load-state", st)
+            self.assertEqual([v[1:] for v in whole if v[0] > 0.0081][-200:], [v[1:] for v in rest][-200:])
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class ClockGates(unittest.TestCase):
     def test_a_block_without_its_clock(self):
         # CRU CLKGATE: stores to a block without its bus clock are lost, with a hardware warning; timer, watchdog and

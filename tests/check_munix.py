@@ -474,11 +474,12 @@ def check_m5(munix):
             f.write("3s press b\n6.5s release b\n")
         rc2, log2 = run(img, "10s", extra=["--input", sc])
     bad = []
-    keys = [("RIGHT", 0), ("UP", 120), ("LEFT", 241), ("DOWN", 365), ("SELECT", 488), ("START", 610), ("B", 733),
-            ("A", 855)]
-    for name, code in keys:
-        if not re.search(r"\d{4}\.\d %s T\d+ B0 %03d-%03d H" % (name, code, code), text):
-            bad.append("no clean press of %s (%d)" % (name, code))
+    keys = [("RIGHT", 0, 0), ("UP", 120, 5), ("LEFT", 241, 8), ("DOWN", 365, 11), ("SELECT", 488, 13), ("START", 610, 13), ("B", 733, 6),
+            ("A", 855, 0)]                       # and the ms until the key is known on the AP30 (M5, R2)
+    for name, code, ms in keys:
+        m = re.search(r"\d{4}\.\d %s T(\d+) B\d+ (\d+)-\d+ H" % name, text)
+        if not m or not 0 <= int(m[2]) - code <= 1 or abs(int(m[1]) - ms) > 2:
+            bad.append("%s (%d, known after %d ms): %s" % (name, code, ms, m[0] if m else "not seen"))
     for want in ("WHL -006 A003 B003 1ST B", "WHL +004 A002 B002 1ST A", "INVALID 0", "ADC TO 0 FLAG 0",
                  "PWR 0, HIGH FOR 100 MS", "USB 0>3", "POWER OFF, USB 1", "STILL ON 1S LATER, USB 1"):
         if want not in text:
@@ -487,7 +488,7 @@ def check_m5(munix):
         bad.append("hardware warning")
     if rc2 != 6 or "POWERHOLD driven low" not in log2:
         bad.append("without USB, hold B did not power off (exit %d)" % rc2)
-    return not bad, "; ".join(bad) or ("8 keys at their ladder codes, wheel 2 counts per detent both ways, Power, USB, "
+    return not bad, "; ".join(bad) or ("8 keys at their ladder codes, known as fast as on the AP30, wheel 2 counts per detent both ways, Power, USB, "
                                        "power-off held by USB, powers off without it; no warning")
 
 
@@ -499,12 +500,13 @@ def check_m5b(munix):
     img = os.path.join(munix, "build/m5b/M5B.IMG")
     with tempfile.TemporaryDirectory() as d:
         sc = os.path.join(d, "in.txt")
-        p1, c1, c2 = (os.path.join(d, n) for n in ("s1.png", "c1.png", "c2.png"))
+        p0, p1, c1, c2 = (os.path.join(d, n) for n in ("s0.png", "s1.png", "c1.png", "c2.png"))
         with open(sc, "w") as f:
-            f.write("3s tap right\n3.5s tap a\n4s tap b\n4.5s press up\n6s release up\n7s wheel +3\n8s wheel -2\n"
-                    "9s tap power\n11.9s dump %s\n12s press power\n15.5s release power\n" % p1)
+            f.write("3s tap right\n3.5s tap a\n4s tap b\n4.4s dump %s\n4.5s press up\n6s release up\n7s wheel +3\n8s wheel -2\n"
+                    "9s tap power\n11.9s dump %s\n12s press power\n15.5s release power\n" % (p0, p1))
         rc1, log1 = run(img, "17s", extra=["--input", sc])
-        t1 = screentext.screen_text(p1, munix) if os.path.exists(p1) else ""
+        # the first keys' lines have left the screen by the end
+        t1 = "\n".join(screentext.screen_text(p, munix) for p in (p0, p1) if os.path.exists(p))
         with open(sc, "w") as f:
             f.write("2.9s dump %s\n3s tap power\n4s dump %s\n5s press power\n7.5s release power\n9s vbus off\n"
                     % (c1, c2))
@@ -512,10 +514,13 @@ def check_m5b(munix):
         tc1, tc2 = ("\n".join(t for _, _, _, t in screentext.read_text(p, munix, (1, 2, 3))) if os.path.exists(p)
                     else "" for p in (c1, c2))           # the charge screen's title is drawn large
     bad = []
-    for want in ("B SHORT REL", "UP PRESS 120", "UP LONG", "UP LONG REL", "WHEEL +03 TOTAL +003 VOL 53",
+    for want in ("RIGHT SHORT REL", "A SHORT REL", "B SHORT REL", "UP LONG", "UP LONG REL", "WHEEL +03 TOTAL +003 VOL 53",
                  "WHEEL -02 TOTAL +001 VOL 51", "POWER SHORT REL 100 MS", "INVALID 0", "DROP 0 GLITCH 0 ADC ERR 0"):
         if want not in t1:
             bad.append("monitor lacks '%s'" % want)
+    m = re.search(r"UP PRESS (\d+)", t1)
+    if not m or not 130 <= int(m[1]) <= 144:     # 136-138 on the AP30: the voltage is still falling
+        bad.append("Up pressed at code %s" % (m[1] if m else "-"))
     if t1.count("UP REPEAT") < 5:
         bad.append("%d Up repeats" % t1.count("UP REPEAT"))
     if rc1 != 6 or "POWERHOLD driven low" not in log1:

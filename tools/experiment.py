@@ -328,6 +328,8 @@ def keys(bench, a):
     (start, k1), (length, k2) = number(when.lstrip("+")), number(a.time)
     if k1 != "s" or k2 != "s" or not length:
         raise Trouble("the KEYS line and --time need times, such as 60s")
+    if number(a.react)[1] != "s":
+        raise Trouble("--react needs a time, such as 3s")
     names = a.keys.split(",")
     others = [PLUGS] * a.plugs + [FAULTS] * a.faults
     calm = 3.0 if a.plugs else 0.0                   # at the end: cable out, card in, and time to settle
@@ -337,7 +339,7 @@ def keys(bench, a):
             back = ["%s%dms %s" % (plus, round((start + end + 0.5) * 1e3), s) for s in ("vbus off", "microsd on") if a.plugs]
             end += calm
             tail = ["%s%dms wheel -2" % (plus, round((start + end + 1) * 1e3)), "%s%dms wheel +2" % (plus, round((start + end + 1.5) * 1e3)),
-                    "wait change 3s"] if a.alive else ["%s%dms quit" % (plus, round((start + end + 1) * 1e3))]
+                    "wait change %s" % a.react] if a.alive else ["%s%dms quit" % (plus, round((start + end + 1) * 1e3))]
             return "\n".join(script[:mark] + lines + back + tail) + "\n"
 
         def one(name, lines, end):
@@ -430,6 +432,7 @@ def main():
     s.add_argument("--time", default="60s", help="how long keys are pressed, in emulated time (default 60s)")
     s.add_argument("--keys", default="right,up,left,down,function,play,b,a", help="which (default: all but power)")
     s.add_argument("--no-alive", dest="alive", action="store_false", help="don't turn the wheel at the end to see whether the picture still changes")
+    s.add_argument("--react", default="3s", metavar="TIME", help="how long the picture may take to change then (default 3s)")
     s.add_argument("--plugs", action="store_true", help="also headphones, USB power and the microSD card in and out")
     s.add_argument("--faults", action="store_true", help="also the hardware faults of `faults`")
     s.add_argument("--off-ok", action="store_true", help="the player may switch itself off, as from a menu")

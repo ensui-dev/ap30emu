@@ -64,9 +64,12 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   is shortened to the lines it needs.
 * `tools/testlibrary.py DIR` makes a music library that is hard on a player: 300 healthy songs and over 700 other files with odd names, damaged tags, songs that end
   too early, wrong contents and deep folders. All generated, the same every time.
+* Worn keys: `--set input.key_bounce=5ms`, `input.key_noise=6` and `input.wheel_bounce=1ms` make contacts bounce and the key voltage unsteady. Off by default.
 
 ### Changed
 
+* A key's voltage settles as on the AP30 (MUNIX M5, M5B) and no longer jumps: up to 13 ms after a press it passes other keys' levels, and it needs up to 40 ms
+  to come back. A session recorded before plays back as it was with `--set input.key_settle=0`.
 * A script that says `quit` runs until then when there is no `--until`; it ended after 10 s. Script lines with the same time run in the order
   of the file. Events of the same moment inside the player have a fixed order, whatever a script has planned.
 * A buffered store to an address that doesn't exist is reported as on the device (MUNIX T31, T32): 5 cycles later, as an

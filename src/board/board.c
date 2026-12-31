@@ -6,7 +6,10 @@
  *  - Backlight GPIO2_4: GPIO output (high = on) or PWM0 ch0 (duty = off time).
  *  - Key ladder on SAR-ADC channel 1 (one key at a time; codes as measured on a
  *    device by a third party: Right ~0, Up 120, Left 241, Down 365, Function 488,
- *    Play 610, B 733, A 855; released >= 950).
+ *    Play 610, B 733, A 855; released >= 950). The voltage doesn't jump: M5 saw it pass the higher keys' levels for
+ *    0-13 ms on the way down. That fits a capacitor on the line, charged through the pull-up: time constant R * C with no
+ *    key down, and R * C * code / 1023 with one (its resistor in parallel). With R * C = 13.6 ms M5's image shows within
+ *    1 ms the times it showed on the AP30, and M5B's the codes at its decision within 7 of 1023.
  *  - Power (= wheel push, PLAYON) GPIO2_5: input, high = pressed.
  *  - Battery on SAR-ADC channel 0 through a 2:1 divider (mV = code * 5000 / 1024);
  *    the stock firmware powers off at boot at <= 3299 mV without USB power.
@@ -16,8 +19,8 @@
  *    The firmware counts every A edge; after it, A == B means "volume up" (0x400).
  *    One emulated step = one detent: each phase changes once, half a detent apart (up: B then A; down: A then
  *    B; detents rest at A == B); 20 ms per detent by default, a quick flick (about 4 turns/s at 12 detents per turn
- *    [measured, MUNIX T12]); a script can turn slower (`wheel N TIME`). No contact bounce is modelled (on the
- *    device a slow turn can bounce and space the two phases more than 50 ms apart). Firmware may debounce A over a
+ *    [measured, MUNIX T12]); a script can turn slower (`wheel N TIME`). Contact bounce: input.wheel_bounce, off by default (the
+ *    device bounces, up to 39 edges a detent [measured, M5]; how long isn't known). Firmware may debounce A over a
  *    few ms (Aerogel: 2 ms), so faster steps would be lost, as they would on the device.
  *  - Headphone detect: GPIO0_13 = 3.5 mm, 1 = plugged; GPIO2_8 stays 1 and the
  *    4.4 mm plug reaches neither it nor the CS43198's HP_DETECT pin [measured,
@@ -59,6 +62,7 @@
 #define USB_SWITCH_PIN 14                         /* GPIO0_14 */
 #define LCD_RESET_PIN  15                         /* GPIO2_15 (JTAG0 TCK while force_jtag = 1) */
 #define LCD_QUEUE      1024
+enum { WHEEL_A = KEY_COUNT, WHEEL_B, CONTACTS };
 
 struct board {
     soc_t *soc;
@@ -72,7 +76,13 @@ struct board {
     bool pins_warned;
     unsigned battery_mv;
     bool vbus;
-    bool wheel_a, wheel_b;
+    bool wheel_a, wheel_b;                       /* where the wheel stands; what the pins see is in pin[] */
+    /* contacts: the eight keys, Power, the wheel's phases. A bouncing one changes at `next` until `until` */
+    struct { bool want, pin; emu_time_t next, until; } contact[CONTACTS];
+    event_t bounce_ev;
+    uint32_t rnd;
+    uint16_t key_from, key_to;                   /* the key line's voltage: from the one at key_t0 towards the other */
+    emu_time_t key_t0, key_tau;
     int wheel_pending;                           /* queued steps, sign = direction */
     emu_time_t wheel_half;                       /* half a detent's time (0: WHEEL_HALF_DETENT) */
     bool wheel_phase;                            /* true: a detent is half turned (one phase changed) */
@@ -103,12 +113,110 @@ static const char *key_names[KEY_COUNT] = { "right", "up", "left", "down", "func
 
 const char *board_key_name(ap30_key_t k) { return k < KEY_COUNT ? key_names[k] : "?"; }
 
+static uint32_t rnd(board_t *b)                 /* xorshift32: the same in every run */
+{
+    b->rnd ^= b->rnd << 13;
+    b->rnd ^= b->rnd >> 17;
+    return b->rnd ^= b->rnd << 5;
+}
+
+/* the key line at time t; only basic operations, so that every host gets the same */
+static double key_level(const board_t *b, emu_time_t t)
+{
+    double to = b->key_to, x;
+    if (!b->key_tau || t < b->key_t0 || (x = (double)(t - b->key_t0) / (double)b->key_tau) > 12) return to;
+    double f = 1 - x / 65536;                    /* e^-x = (1 - x / 65536)^65536 */
+    for (int i = 0; i < 16; i++) f *= f;
+    return to + (b->key_from - to) * f;
+}
+
+uint16_t board_key_adc(board_t *b, emu_time_t t)
+{
+    int v = (int)(key_level(b, t) + 0.5), n = (int)TM(b->soc->emu, KEY_NOISE);
+    if (n) {
+        (void)TM_USE(b->soc->emu, KEY_NOISE);
+        v += (int)(rnd(b) % (2u * (unsigned)n + 1)) - n;
+    }
+    return (uint16_t)(v < 0 ? 0 : v > 1023 ? 1023 : v);
+}
+
 static void update_ladder(board_t *b)
 {
     uint16_t code = 1023;
     for (int k = KEY_RIGHT; k <= KEY_A; k++)     /* lowest voltage wins */
-        if (b->keys[k]) { code = ladder_code[k]; break; }
-    b->soc->saradc.level[1] = code;
+        if (b->contact[k].pin) { code = ladder_code[k]; break; }
+    if (code == b->key_to) return;
+    emu_time_t now = emu_now(b->soc->emu);
+    b->key_from = (uint16_t)(key_level(b, now) + 0.5);
+    b->key_to = code;
+    b->key_t0 = now;
+    b->key_tau = TM_USE(b->soc->emu, KEY_SETTLE) / 1023 * code;
+}
+
+static void contact_out(board_t *b, int i)
+{
+    if (i < KEY_POWER) update_ladder(b);
+    else if (i == KEY_POWER) gpio_set_input(b->soc, POWERHOLD_BANK, POWER_KEY_PIN, b->contact[i].pin);
+    else gpio_set_input(b->soc, 2, i == WHEEL_A ? 0 : 9, b->contact[i].pin);
+}
+
+static void bounce_plan(board_t *b)
+{
+    emu_time_t first = 0;
+    for (int i = 0; i < CONTACTS; i++)
+        if (b->contact[i].next && (!first || b->contact[i].next < first)) first = b->contact[i].next;
+    if (first) event_schedule(b->soc->emu, &b->bounce_ev, first);
+}
+
+static void bounce_next(board_t *b, int i, emu_time_t now, emu_time_t length)
+{
+    /* gaps from the 2 us M5 saw up to a quarter of the time: about eight changes */
+    emu_time_t next = now + 2 * PS_PER_US + (emu_time_t)((double)length / 4 * (rnd(b) / 4294967296.0));
+    b->contact[i].next = next < b->contact[i].until ? next : b->contact[i].until;
+}
+
+static void bounce_tick(emu_t *e, void *arg)
+{
+    board_t *b = arg;
+    emu_time_t now = b->bounce_ev.when;
+    for (int i = 0; i < CONTACTS; i++) {
+        if (!b->contact[i].next || b->contact[i].next > now) continue;
+        if (now >= b->contact[i].until) {
+            b->contact[i].next = 0;
+            b->contact[i].pin = b->contact[i].want;
+        } else {
+            b->contact[i].pin = !b->contact[i].pin;
+            bounce_next(b, i, now, i < WHEEL_A ? TM(e, KEY_BOUNCE) : TM(e, WHEEL_BOUNCE));
+        }
+        contact_out(b, i);
+    }
+    bounce_plan(b);
+}
+
+static void contact_set(board_t *b, int i, bool on)
+{
+    if (b->contact[i].want == on) return;
+    emu_t *e = b->soc->emu;
+    emu_time_t length = i < WHEEL_A ? TM(e, KEY_BOUNCE) : TM(e, WHEEL_BOUNCE);
+    b->contact[i].want = b->contact[i].pin = on;
+    b->contact[i].next = 0;
+    contact_out(b, i);
+    if (!length) return;
+    (void)(i < WHEEL_A ? TM_USE(e, KEY_BOUNCE) : TM_USE(e, WHEEL_BOUNCE));
+    b->contact[i].until = emu_now(e) + length;
+    bounce_next(b, i, emu_now(e), length);
+    bounce_plan(b);
+}
+
+static void contacts_settle(board_t *b)          /* a reset of the player: every contact as it is held */
+{
+    for (int i = 0; i < CONTACTS; i++) {
+        b->contact[i].want = b->contact[i].pin = i < KEY_COUNT ? b->keys[i] : i == WHEEL_A ? b->wheel_a : b->wheel_b;
+        b->contact[i].next = 0;
+        contact_out(b, i);
+    }
+    event_cancel(b->soc->emu, &b->bounce_ev);
+    b->key_tau = 0;
 }
 
 board_t *board_new(soc_t *s)
@@ -123,6 +231,9 @@ board_t *board_new(soc_t *s)
     rtc_init(&b->rtc, s, -1);
     bt_init(&b->bt, s);
     usbaudio_init(&b->usbaudio, s);
+    event_init(&b->bounce_ev, bounce_tick, b);
+    b->rnd = 0x2545F491u;
+    b->key_from = b->key_to = 1023;
     i2c_attach(s, 1, &b->dac.slave);             /* I2C1 route C: CS43198 at 0x66 */
     i2c_attach(s, 0, &b->rtc.slave);             /* I2C0 route A: RTC at 0xA2 */
     return b;
@@ -195,7 +306,6 @@ void board_reset(board_t *b)
     b->qcount = 0;
     b->pins_warned = false;
     for (int i = 0; i < 8; i++) b->soc->saradc.level[i] = 0;
-    b->soc->saradc.level[1] = 1023;
     board_set_battery_mv(b, b->battery_mv);
     board_set_vbus(b, b->vbus);
     gpio_set_input(b->soc, 2, 3, false);          /* charger not reporting "full" */
@@ -205,8 +315,7 @@ void board_reset(board_t *b)
     b->wheel_phase = false;
     event_cancel(b->soc->emu, &b->wheel_ev);
     apply_inputs(b);
-    update_ladder(b);
-    gpio_set_input(b->soc, POWERHOLD_BANK, POWER_KEY_PIN, b->keys[KEY_POWER]);
+    contacts_settle(b);
     /* the loader drives POWERHOLD high (platform.md § Boot handoff) */
     gpio_t *g = &b->soc->gpio[POWERHOLD_BANK];
     g->dr |= 1u << POWERHOLD_PIN;
@@ -251,10 +360,7 @@ void board_key(board_t *b, ap30_key_t k, bool pressed)
     if (k >= KEY_COUNT) return;
     if (k == KEY_POWER && pressed && board_powered_off(b)) emu_request_power_cycle(b->soc->emu, "Power pressed");
     b->keys[k] = pressed;
-    if (k == KEY_POWER)
-        gpio_set_input(b->soc, POWERHOLD_BANK, POWER_KEY_PIN, pressed);
-    else
-        update_ladder(b);
+    contact_set(b, k, pressed);
 }
 
 unsigned board_backlight(const board_t *b)
@@ -279,8 +385,6 @@ bool board_sd(const board_t *b) { return b->sd; }
 
 static void apply_inputs(board_t *b)
 {
-    gpio_set_input(b->soc, 2, 0, b->wheel_a);
-    gpio_set_input(b->soc, 2, 9, b->wheel_b);
     gpio_set_input(b->soc, 0, 13, b->hp[0]);
     gpio_set_input(b->soc, 2, 8, true);
     cs43198_hp_pin(&b->dac, b->dac_hp < 0 || !b->hp[b->dac_hp]);   /* plug in = tip pulls the pin low (DS 4.4.1) */
@@ -307,7 +411,8 @@ static void wheel_tick(emu_t *e, void *arg)
         if (b->wheel_up) b->wheel_a = !b->wheel_a; else b->wheel_b = !b->wheel_b;
         b->wheel_phase = false;
     }
-    apply_inputs(b);
+    contact_set(b, WHEEL_A, b->wheel_a);
+    contact_set(b, WHEEL_B, b->wheel_b);
     if (b->wheel_pending || b->wheel_phase)
         event_schedule(e, &b->wheel_ev, b->wheel_ev.when + (b->wheel_half ? b->wheel_half : WHEEL_HALF_DETENT));
 }
@@ -469,7 +574,7 @@ void board_set_gpio_trace(board_t *b, FILE *f) { b->gpio_trace = f; }
 void board_state(st_t *st, board_t *b)
 {
     ST_STRUCT(st, "board", b, ST_KEEP(board_t, soc), ST_KEEP(board_t, gpio_trace), ST_KEEP(board_t, panel),
-              ST_KEEP(board_t, wheel_ev.fn), ST_KEEP(board_t, wheel_ev.arg), ST_KEEP(board_t, dac), ST_KEEP(board_t, bt), ST_KEEP(board_t, usbaudio),
+              ST_KEEP(board_t, wheel_ev.fn), ST_KEEP(board_t, wheel_ev.arg), ST_KEEP(board_t, bounce_ev.fn), ST_KEEP(board_t, bounce_ev.arg), ST_KEEP(board_t, dac), ST_KEEP(board_t, bt), ST_KEEP(board_t, usbaudio),
               ST_KEEP(board_t, rtc), ST_KEEP(board_t, sink), ST_KEEP(board_t, sink_ctx),
               ST_KEEP(board_t, i2s_sink), ST_KEEP(board_t, i2s_ctx),
               ST_KEEP(board_t, vbus_fn), ST_KEEP(board_t, usb_lines_fn), ST_KEEP(board_t, vbus_ctx));

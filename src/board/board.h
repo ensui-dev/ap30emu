@@ -43,6 +43,7 @@ void board_reset(board_t *b);
 /* GPIO output change notification from the GPIO model */
 void board_gpio_changed(board_t *b, unsigned bank, uint32_t changed, uint32_t levels, uint32_t ddr, emu_time_t t);
 void board_key(board_t *b, ap30_key_t k, bool pressed);
+uint16_t board_key_adc(board_t *b, emu_time_t t);   /* what the ADC reads on the key line (channel 1) at time t */
 /* backlight brightness, 0..1000 per mille (GPIO on / off or PWM on-time) */
 unsigned board_backlight(const board_t *b);
 /* LCD bus from the VOP: one cycle reaching the panel at time t (queued until then) */
