@@ -41,7 +41,7 @@ static void sar_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         emu_hwwarn(a->soc->emu, "clock-off-conversion", "saradc: conversion started with its clock off (CRU CLKGATE0 bit 10): "
                    "it never ends (pc 0x%08x)", c->insn_pc);
     else if ((v & (1u << 4)) && (v & (1u << 3)))
-        event_schedule(a->soc->emu, &a->ev, core_now(c) + TM(a->soc->emu, ADC));
+        event_schedule(a->soc->emu, &a->ev, core_now(c) + TM_USE(a->soc->emu, ADC));
 }
 
 void saradc_init(soc_t *s, device_t *d)

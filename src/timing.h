@@ -28,6 +28,11 @@ typedef enum {
 } timing_id_t;
 
 #define TM(e, id) ((e)->tm[TM_##id])
+/* the same where the value is applied: counted for --timing-report, with the time it takes (a time's own by default) */
+#define TM_USE(e, id) timing_use(e, TM_##id, (e)->tm[TM_##id])
+uint64_t timing_use(struct emu *e, timing_id_t id, uint64_t ps);      /* returns the entry's value */
+const char *timing_name(unsigned i);
+const char *timing_known(unsigned i);
 #define TM_OFF UINT64_MAX                        /* "off", where an entry allows it */
 
 void timing_defaults(uint64_t *tm);

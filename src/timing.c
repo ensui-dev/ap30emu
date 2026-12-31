@@ -234,6 +234,16 @@ void timing_list(const uint64_t *tm, FILE *f)
 }
 
 uint64_t timing_default(unsigned i) { return D[i].def; }
+const char *timing_name(unsigned i) { return D[i].name; }
+const char *timing_known(unsigned i) { return D[i].known; }
+
+uint64_t timing_use(emu_t *e, timing_id_t id, uint64_t ps)
+{
+    e->fig.used[id].count++;
+    e->fig.used[id].ps += ps;
+    if (e->now + ps > e->fig.used[id].end) e->fig.used[id].end = e->now + ps;
+    return e->tm[id];
+}
 
 void timing_describe(const uint64_t *tm, unsigned i, char *out, size_t n)
 {

@@ -133,7 +133,7 @@ void panel_reset_pin(panel_t *p, bool level, emu_time_t t)
 {
     if (!level) {
         defaults(p);
-        p->ready_at = t + TM(p->e, SLEEP_OUT);
+        p->ready_at = t + TM_USE(p->e, SLEEP_OUT);
         scan_restart(p, t);
     }
 }
@@ -199,9 +199,9 @@ void panel_bus(panel_t *p, bool rs, uint8_t b, emu_time_t t)
         if (t < p->ready_at && b != 0x00 && b != 0x01 && b != 0x11)
             emu_hwwarn(p->e, "panel-not-ready", "panel: command %02X less than 120 ms after reset / SLPOUT", b);
         switch (b) {
-        case 0x01: defaults(p); p->ready_at = t + TM(p->e, PANEL_RESET); scan_sync(p, t); scan_restart(p, t); break;
+        case 0x01: defaults(p); p->ready_at = t + TM_USE(p->e, PANEL_RESET); scan_sync(p, t); scan_restart(p, t); break;
         case 0x10: p->sleep = true; break;
-        case 0x11: p->sleep = false; p->ready_at = t + TM(p->e, SLEEP_OUT); scan_sync(p, t); scan_restart(p, t); break;
+        case 0x11: p->sleep = false; p->ready_at = t + TM_USE(p->e, SLEEP_OUT); scan_sync(p, t); scan_restart(p, t); break;
         case 0x13: p->scroll_on = false; break;
         case 0x20: p->invert = false; break;
         case 0x21: p->invert = true; break;

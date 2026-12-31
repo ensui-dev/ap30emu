@@ -89,8 +89,8 @@ bool sdcard_read_byte(sdcard_t *c, uint8_t *b);
 bool sdcard_write_byte(sdcard_t *c, uint8_t b);
 /* the host ended the data phase (block count reached / stop command) */
 void sdcard_data_end(sdcard_t *c);
-/* how long the card programs after the write command that just ended, in microseconds */
-uint64_t sdcard_prog_ps(sdcard_t *c);
+/* how long the card programs after the write command that just ended; how: 0 the usual time, 1 one of its own pauses, 2 a script's */
+uint64_t sdcard_prog_ps(sdcard_t *c, int *how);
 /* the card's busy phase after a write / erase ended (DAT0 high again): prg -> tran */
 void sdcard_prog_done(sdcard_t *c);
 

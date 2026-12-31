@@ -3018,6 +3018,26 @@ class Report(unittest.TestCase):
             self.assertIn("NOT met", log)
             self.assertIn("1 of 2 figures", log)
 
+    def test_timings_used(self):
+        rc, log, rep = self.run_emu("b .", "--timing-report")
+        self.assertEqual((rc, rep["timings"]), (0, {}))
+        self.assertIn("timing report: shares are of the whole run", log)
+        self.assertNotIn("guessed:", log)
+
+    @unittest.skipUnless(HAVE_GCC, "arm-none-eabi-gcc missing")
+    def test_timings_used_by_an_adc(self):
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "adcuse.c"))
+        rc, log, rep = self.run_emu(body, "--timing-report", "--set", "input.adc_conversion=20us")
+        used = rep["timings"]["input.adc_conversion"]
+        self.assertEqual((used["known"], used["changed"], used["uses"]), ("documented", True, 3))
+        self.assertAlmostEqual(used["time"], 60e-6, 7)
+        self.assertRegex(log, r"timing report:   input.adc_conversion 20us +3 x +0.060 ms +0.06 %  .changed")
+        # the third begins and the run ends during it: only what lay inside counts
+        rc, log, rep = self.run_emu(body, "--timing-report", "--set", "input.adc_conversion=40ms")
+        used = rep["timings"]["input.adc_conversion"]
+        self.assertEqual(used["uses"], 3)
+        self.assertAlmostEqual(used["time"], 0.1, 3)
+
     @unittest.skipUnless(HAVE_GCC, "arm-none-eabi-gcc missing")
     def test_sound_gaps(self):
         rc, log, rep = self.run_emu(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "soundgap.c")), "--log-level", "3")

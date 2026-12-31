@@ -131,7 +131,7 @@ static void pmu_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
                 down ? "down" : "up", old, v, c->name, c->insn_pc);
         if (down && s->emu->core[1].state != CORE_HELD)
             emu_hwwarn(s->emu, "pdhigh-off-running", "PD_HIGH powered down while core B is not held in reset");
-        emu_time_t dt = down ? TM(s->emu, PD_HIGH_DOWN) : TM(s->emu, PD_HIGH_UP);
+        emu_time_t dt = down ? TM_USE(s->emu, PD_HIGH_DOWN) : TM_USE(s->emu, PD_HIGH_UP);
         event_schedule(s->emu, &s->pmu.pd_event, core_now(c) + dt);
     }
 }

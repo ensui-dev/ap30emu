@@ -437,10 +437,11 @@ void sdcard_data_end(sdcard_t *c)
     c->ext_len = 0;
 }
 
-uint64_t sdcard_prog_ps(sdcard_t *c)
+uint64_t sdcard_prog_ps(sdcard_t *c, int *how)
 {
     uint64_t ps = c->busy_ps + c->busy_sector_ps * c->blocks_done;
     uint64_t n = ++c->write_cmds;
+    *how = 0;
     if (c->long_every) {
         if (c->long_seed) {                      /* splitmix64 of the seed and the command's number: repeats exactly */
             n += (uint64_t)c->long_seed * 0x9E3779B97F4A7C15ull;
@@ -448,9 +449,9 @@ uint64_t sdcard_prog_ps(sdcard_t *c)
             n = (n ^ n >> 27) * 0x94D049BB133111EBull;
             n ^= n >> 31;
         }
-        if (n % c->long_every == 0) ps = c->long_ps;
+        if (n % c->long_every == 0) { ps = c->long_ps; *how = 1; }
     }
-    if (c->pause_ps) ps = c->pause_ps;
+    if (c->pause_ps) { ps = c->pause_ps; *how = 2; }
     c->pause_ps = 0;
     return ps;
 }

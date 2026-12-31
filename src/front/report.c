@@ -229,6 +229,37 @@ void report_judge(report_t *r, unsigned *all, unsigned *failed)
     }
 }
 
+/* the time of entry i that lay inside the run; waits still going at the end count up to it */
+static double used_ps(report_t *r, unsigned i)
+{
+    uint64_t ps = r->soc->emu->fig.used[i].ps, end = r->soc->emu->fig.used[i].end, now = r->soc->emu->now;
+    uint64_t over = end > now ? end - now : 0;
+    return (double)(ps > over ? ps - over : 0);
+}
+
+void report_timings(report_t *r)
+{
+    static const struct { const char *known, *say; } G[] = {
+        { "guessed", "guessed: nobody has measured these" }, { "fitted", "fitted: chosen so that measured results come out" },
+        { "documented", "from data sheets and standards" }, { "measured", "measured on an AP30" } };
+    emu_t *e = r->soc->emu;
+    double run = (double)(e->now - r->t0);
+    emu_log(e, LOG_INFO, "timing report: the timings this run used, how often, and how long they took together");
+    for (unsigned g = 0; g < 4; g++) {
+        bool head = false;
+        for (unsigned i = 0; i < TM_COUNT; i++) {
+            if (!e->fig.used[i].count || strcmp(timing_known(i), G[g].known)) continue;
+            if (!head) emu_log(e, LOG_INFO, "timing report: %s", G[g].say);
+            head = true;
+            char v[80];
+            timing_describe(e->tm, i, v, sizeof v);
+            emu_log(e, LOG_INFO, "timing report:   %-44s %8llu x %12.3f ms %6.2f %%%s", v, (unsigned long long)e->fig.used[i].count,
+                    used_ps(r, i) / PS_PER_MS, run > 0 ? 100 * used_ps(r, i) / run : 0, e->tm[i] != timing_default(i) ? "  (changed)" : "");
+        }
+    }
+    emu_log(e, LOG_INFO, "timing report: shares are of the whole run; the firmware may do something else meanwhile. Not counted: instructions, memory, DMA, the display bus");
+}
+
 static void json_text(FILE *f, const char *s)
 {
     fputc('"', f);
@@ -257,6 +288,13 @@ const char *report_write(report_t *r, const char *path, const char *version, con
         fprintf(f, "%s\n    \"%s\": ", i ? "," : "", fig[i].name);
         if (isnan(r->v[i])) fprintf(f, "null");
         else fprintf(f, fig[i].kind == 'n' ? "%.0f" : fig[i].kind == '%' ? "%.4f" : "%.9f", r->v[i]);
+    }
+    fprintf(f, "\n  },\n  \"timings\": {");
+    for (unsigned i = 0, n = 0; i < TM_COUNT; i++) {
+        if (!r->soc->emu->fig.used[i].count) continue;
+        fprintf(f, "%s\n    \"%s\": { \"known\": \"%s\", \"changed\": %s, \"uses\": %llu, \"time\": %.9f }", n++ ? "," : "", timing_name(i),
+                timing_known(i), r->soc->emu->tm[i] != timing_default(i) ? "true" : "false", (unsigned long long)r->soc->emu->fig.used[i].count,
+                used_ps(r, i) / (double)PS_PER_S);
     }
     fprintf(f, "\n  },\n  \"expectations\": [");
     for (unsigned i = 0; i < r->nex; i++) { fprintf(f, "%s", i ? ", " : ""); json_text(f, r->ex[i].text); }

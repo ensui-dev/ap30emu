@@ -69,7 +69,7 @@ void dwt_data(core_t *c, uint32_t addr, int size, bool write)
     uint32_t last = addr + (uint32_t)size - 1;
     for (int i = 0; on >> i; i++)
         if ((on >> i & 1) && addr <= c->dwt[i].comp + span(c, i) && last >= c->dwt[i].comp)
-            matched(c, i, write ? "store at" : "load at", addr, write && !(c->actlr & ACTLR_DISDEFWBUF) ? (unsigned)TM(c->emu, WATCH_DELAY) : 0);
+            matched(c, i, write ? "store at" : "load at", addr, write && !(c->actlr & ACTLR_DISDEFWBUF) ? (unsigned)timing_use(c->emu, TM_WATCH_DELAY, TM(c->emu, WATCH_DELAY) * PS_PER_S / c->hz) : 0);
 }
 
 /* an instruction that was executed */

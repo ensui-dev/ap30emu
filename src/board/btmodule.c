@@ -33,7 +33,7 @@ static void queue(btmodule_t *m, const void *p, unsigned n, bool raw, emu_time_t
     memcpy(m->q[i].b, p, n);
     m->q[i].n = n & 0x7F;
     m->q[i].raw = raw;
-    if (!event_queued(&m->tx_ev)) event_schedule(m->soc->emu, &m->tx_ev, t + (raw ? 0 : TM(m->soc->emu, BT_ANSWER)) + char_ps());
+    if (!event_queued(&m->tx_ev)) event_schedule(m->soc->emu, &m->tx_ev, t + (raw ? 0 : TM_USE(m->soc->emu, BT_ANSWER)) + char_ps());
 }
 static void send(btmodule_t *m, const void *p, unsigned n, emu_time_t t) { queue(m, p, n, false, t); }
 static void say(btmodule_t *m, const char *s, emu_time_t t) { send(m, s, (unsigned)strlen(s), t); }
@@ -60,7 +60,7 @@ static void tx_byte(emu_t *e, void *arg)
     }
     bool last = m->qpos == m->q[m->qhead].n;
     if (last) { m->qpos = 0; m->qhead = (m->qhead + 1) % BT_QUEUE; m->qn--; }
-    if (m->qn) event_schedule(e, &m->tx_ev, t + char_ps() + (last && !m->q[m->qhead].raw ? TM(m->soc->emu, BT_ANSWER) : 0));
+    if (m->qn) event_schedule(e, &m->tx_ev, t + char_ps() + (last && !m->q[m->qhead].raw ? TM_USE(m->soc->emu, BT_ANSWER) : 0));
 }
 
 static void later(btmodule_t *m, emu_time_t t) { event_schedule(m->soc->emu, &m->ev, t); }
@@ -80,7 +80,7 @@ static void step(emu_t *e, void *arg)
         unsigned n = m->away ? 0 : m->ndev;
         if (m->found < n) {
             say_device(m, "CS", &m->dev[m->found++], t);
-            later(m, t + (m->found < n ? TM(m->soc->emu, BT_FOUND) : TM(m->soc->emu, BT_SCAN)));
+            later(m, t + (m->found < n ? TM_USE(m->soc->emu, BT_FOUND) : TM_USE(m->soc->emu, BT_SCAN)));
             return;
         }
         m->state = IDLE;
@@ -118,7 +118,7 @@ static void frame(btmodule_t *m, emu_time_t t)
         m->state = SCANNING;
         m->found = 0;
         event_cancel(m->soc->emu, &m->ev);
-        later(m, t + (m->ndev && !m->away ? TM(m->soc->emu, BT_FOUND) : TM(m->soc->emu, BT_SCAN)));
+        later(m, t + (m->ndev && !m->away ? TM_USE(m->soc->emu, BT_FOUND) : TM_USE(m->soc->emu, BT_SCAN)));
         break;
     case 'P':
         if (m->state == SCANNING) { m->state = IDLE; event_cancel(m->soc->emu, &m->ev); }
@@ -135,7 +135,7 @@ static void frame(btmodule_t *m, emu_time_t t)
         m->again = f[1] == 'H';
         m->state = LINKING;
         LOGI(m, "connecting to %02X:%02X:%02X:%02X:%02X:%02X", f[4], f[5], f[6], f[7], f[8], f[9]);
-        later(m, t + (m->target < m->ndev && !m->away ? TM(m->soc->emu, BT_LINK) : TM(m->soc->emu, BT_NOLINK)));
+        later(m, t + (m->target < m->ndev && !m->away ? TM_USE(m->soc->emu, BT_LINK) : TM_USE(m->soc->emu, BT_NOLINK)));
         break;
     case 'T':
         link_down(m, "by the player");
@@ -192,7 +192,7 @@ void bt_power(btmodule_t *m, bool on, emu_time_t t)
     m->nin = m->qn = m->qpos = 0;
     if (m->absent) return;
     LOGI(m, "module powered %s (GPIO2_7)", on ? "on" : "off");
-    if (on) later(m, t + TM(m->soc->emu, BT_START));
+    if (on) later(m, t + TM_USE(m->soc->emu, BT_START));
 }
 
 void bt_remote(btmodule_t *m, bt_remote_t key)

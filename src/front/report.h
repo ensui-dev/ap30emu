@@ -16,6 +16,7 @@ bool report_expect(report_t *r, const char *what, char *err, size_t n);
 void report_start(report_t *r, soc_t *s, const sdcard_t *cards);   /* the two: microSD, internal */
 /* at the end: log each expectation; how many there are, and how many weren't met */
 void report_judge(report_t *r, unsigned *all, unsigned *failed);
+void report_timings(report_t *r);                /* --timing-report, to the log */
 /* path "-": standard output. 0, or what is wrong */
 const char *report_write(report_t *r, const char *path, const char *version, const char *image, int status);
 void report_free(report_t *r);

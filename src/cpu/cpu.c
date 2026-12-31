@@ -311,7 +311,7 @@ bool mem_write_slow(core_t *c, uint32_t addr, int size, uint32_t v)
          * T32). The private peripheral bus is strongly ordered: no buffer */
         uint32_t bad;
         bus_result_t res = bus_try(c, addr, size, &v, true, &bad);
-        if (res == BUS_ERROR) cpu_late(c, LATE_BUS, (unsigned)TM(c->emu, BUS_FAULT_DELAY));
+        if (res == BUS_ERROR) cpu_late(c, LATE_BUS, (unsigned)timing_use(c->emu, TM_BUS_FAULT_DELAY, TM(c->emu, BUS_FAULT_DELAY) * PS_PER_S / c->hz));
         return res != BUS_STALL;
     }
     return bus_access(c, addr, size, &v, true);

@@ -98,6 +98,7 @@ static const char USAGE[] =
         "                      a group with a factor: storage=x2. Repeatable; also [timing] in the configuration, and `set` in\n"
         "                      the input script\n"
         "  --timing NAME[,..]  a preset: ideal, slow-card, flash-pauses, ap30\n"
+        "  --timing-report     log at the end which timings the run used, how much time they took, and which of them are guesses\n"
         "  --list-timings      all of them with the AP30's value, this command line's, and how well it is known\n"
         "  --sd-read-latency US  microSD read access time before a command's first block, in microseconds (default:\n"
         "                      fitted to a card MUNIX M6a and T11 measured, ~0.9 / 0.73 ms per single-block read at 24 /\n"
@@ -474,6 +475,7 @@ int main(int argc, char **argv)
     bool gdb_hold = false;
     symbols_t *symbols = 0;
     const char *record_path = 0, *report_path = 0;
+    bool timing_report = false;
     report_t *report = 0;
     struct { const char *text; bool never; } expect[32];
     unsigned nexpect = 0;
@@ -692,6 +694,7 @@ int main(int argc, char **argv)
             i++;
         }
         else if (!strcmp(a, "--host-report")) host_report = true;
+        else if (!strcmp(a, "--timing-report")) timing_report = true;
         else if (!strcmp(a, "--list-timings")) list_timings = true;
         else if (!strcmp(a, "--dwt") && v) {
             if (strcmp(v, "on") && strcmp(v, "off")) return fail("--dwt: on or off, not \"%s\"", v);
@@ -1040,7 +1043,7 @@ bad:
         if (save_at.path) save_at.t += t0;
         seq_next += t0;
     }
-    if (report_path && !report && !(report = report_new())) return fail("no memory");
+    if ((report_path || timing_report) && !report && !(report = report_new())) return fail("no memory");
     if (report) report_start(report, s, cards);
     if (script) script_start(script, s);
     gdb_t *gdb = 0;
@@ -1069,6 +1072,7 @@ bad:
         gdb_free(gdb);
         emu_report(e);
         unsigned nfig, nbad;
+        if (timing_report) report_timings(report);
         report_judge(report, &nfig, &nbad);
         if (!script_verdict(script, e, nfig, nbad) && !grc) grc = 7;
         const char *rbad = report_path ? report_write(report, report_path, AP30EMU_VERSION, image, grc) : 0;
@@ -1182,6 +1186,7 @@ bad:
     if (e->exit_code == 0 && e->stop && !e->strict && e->now < until && !script_quit_requested(script) && !gdb_wants_quit(gdb))
         e->exit_code = 2;
     unsigned nfig, nbad;
+    if (timing_report) report_timings(report);
     report_judge(report, &nfig, &nbad);
     if (!script_verdict(script, e, nfig, nbad) && !e->exit_code) e->exit_code = 7;
     const char *rbad = report_path ? report_write(report, report_path, AP30EMU_VERSION, image, e->exit_code) : 0;

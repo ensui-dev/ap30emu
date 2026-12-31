@@ -633,7 +633,7 @@ static void tick(emu_t *e, void *arg)
     case H_AWAY:
         if (!h->step++) {                        /* no traffic for 3 ms: the RKNanoD's controller sees a suspend */
             if (usbotg_pullup(h->s)) usbotg_bus_idle(h->s);
-            after(h, TM(h->e, PC_DEBOUNCE) + TM(h->e, PC_RESET) + TM(h->e, PC_RECOVERY));    /* the PC's debounce, reset and recovery; the chip's own time [?] */
+            after(h, TM_USE(h->e, PC_DEBOUNCE) + TM_USE(h->e, PC_RESET) + TM_USE(h->e, PC_RECOVERY));    /* the PC's debounce, reset and recovery; the chip's own time [?] */
         } else {
             LOGI(h, "device 0bda:4a35 at high speed, \"Realtek\" \"AP30\": the USB audio chip (USB audio and HID)");
             usbaudio_connect(board_usbaudio(h->s->board), h->ev.when);
@@ -642,19 +642,19 @@ static void tick(emu_t *e, void *arg)
     case H_BUS_IDLE:                             /* no traffic during the debounce: the device suspends after 3 ms */
         usbotg_bus_idle(h->s);
         h->state = H_DEBOUNCE;
-        after(h, TM(h->e, PC_DEBOUNCE));
+        after(h, TM_USE(h->e, PC_DEBOUNCE));
         break;
     case H_DEBOUNCE:
         lost(h);
         LOGD(h, "bus reset");
         usbotg_bus_reset(h->s, true);
         h->state = H_RESET;
-        after(h, TM(h->e, PC_RESET));
+        after(h, TM_USE(h->e, PC_RESET));
         break;
     case H_RESET:
         usbotg_bus_reset(h->s, false);
         h->state = H_RECOVERY;
-        after(h, TM(h->e, PC_RECOVERY));
+        after(h, TM_USE(h->e, PC_RECOVERY));
         break;
     case H_RECOVERY:
         g_speed = usbotg_speed(h->s);

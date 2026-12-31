@@ -41,7 +41,7 @@ static void recompute(soc_t *s, emu_time_t now)
     uint32_t c0 = reg_get(s, 0x200 / 4), c1 = reg_get(s, 0x204 / 4), c2 = reg_get(s, 0x208 / 4),
              c3 = reg_get(s, 0x20C / 4), c4 = reg_get(s, 0x210 / 4), c5 = reg_get(s, 0x214 / 4);
     bool running = !(c5 & 1) && !(c5 & 4);
-    if (running && !a->running) a->lock_at = now + TM(s->emu, AUDIO_PLL_LOCK);
+    if (running && !a->running) a->lock_at = now + TM_USE(s->emu, AUDIO_PLL_LOCK);
     a->running = running;
     unsigned posdiv = ((c2 & 0xFF) << 3) | (c1 & 7), prediv = c3 & 0xFF ? c3 & 0xFF : 1;
     unsigned in_sel = (c0 >> 3) & 3;

@@ -311,7 +311,7 @@ static void data_tick(emu_t *e, void *arg)
                     m->rintsts |= R_DCRC;
                     emu_log(e, LOG_INFO, "%s: script: a block with a CRC error", m->name);
                 }
-                if (m->data_left) gap += (emu_time_t)c->block_gap_ps;   /* the card's pause before the next block */
+                if (m->data_left) gap += (emu_time_t)timing_use(e, m->which ? TM_INT_GAP : TM_SD_GAP, c->block_gap_ps);   /* the card's pause before the next block */
             }
         }
     } else {
@@ -344,7 +344,18 @@ static void data_tick(emu_t *e, void *arg)
         }
         if (m->data_dir == DATA_WRITE) {
             m->data_busy = true;                 /* programming: DAT0 low */
-            event_schedule(e, &m->busy_ev, e->now + dt + sdcard_prog_ps(c));
+            int how;
+            emu_time_t prog = sdcard_prog_ps(c, &how);
+            event_schedule(e, &m->busy_ev, e->now + dt + prog);
+            if (how != 2) {                      /* 2: a pause a script asked for */
+                bool in = m->which;
+                timing_use(e, in ? TM_INT_PAUSE_EVERY : TM_SD_PAUSE_EVERY, 0);   /* decided whether this one pauses */
+                if (how) timing_use(e, in ? TM_INT_PAUSE : TM_SD_PAUSE, prog);
+                else {
+                    timing_use(e, in ? TM_INT_WRITE : TM_SD_WRITE, c->busy_ps);
+                    timing_use(e, in ? TM_INT_WRITE_SECTOR : TM_SD_WRITE_SECTOR, prog - c->busy_ps);
+                }
+            }
             e->fig.store[m->which].prog = true;
             e->fig.store[m->which].prog_since = e->now + dt;
         } else if (dma_mode(m) && m->fcount) {
@@ -374,6 +385,11 @@ static void start_data(mshc_t *m, int dir, emu_time_t now)
         sdcard_t *c = card(m);                   /* read access time of the first block (set in main.c) */
         emu_time_t acc = !c ? 100 * PS_PER_US : c->buffer_hit ? (emu_time_t)c->buffer_ps
                                               : (emu_time_t)c->access_ps[c->hs] + cycles_ps(m, c->access_clk);
+        if (c && c->buffer_hit) timing_use(m->soc->emu, TM_SD_READ_PAGE, c->buffer_ps);
+        else if (c) {
+            timing_use(m->soc->emu, m->which ? TM_INT_READ : c->hs ? TM_SD_READ_HS : TM_SD_READ, c->access_ps[c->hs]);
+            if (!m->which) timing_use(m->soc->emu, TM_SD_READ_CLOCKS, cycles_ps(m, c->access_clk));
+        }
         data_schedule(m, now + acc);
     } else {
         m->tbbcnt = m->fcount * 4;               /* the host may fill the FIFO before the command */

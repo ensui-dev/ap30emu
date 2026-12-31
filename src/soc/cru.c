@@ -68,7 +68,9 @@ static void cru_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         uint32_t refdiv = r->apll_con[1] & 0x3F;
         if (!refdiv) refdiv = 1;
         /* (re)lock after power-down release or a factor change */
-        r->lock_at = core_now(c) + (emu_time_t)TM(s->emu, PLL_LOCK) * PS_PER_S / (24000000u / refdiv);
+        emu_time_t lock = (emu_time_t)TM(s->emu, PLL_LOCK) * PS_PER_S / (24000000u / refdiv);
+        timing_use(s->emu, TM_PLL_LOCK, lock);
+        r->lock_at = core_now(c) + lock;
     }
     if (off == 0xC0 + 4 * 3 && ((old ^ nv) & (1u << 2)))
         soc_coreb_reset(s, nv & (1u << 2));
