@@ -3056,6 +3056,78 @@ class Report(unittest.TestCase):
         self.assertIn("key.slowest", subprocess.run([*EMU, "--expect", "list"], capture_output=True, text=True).stdout)
 
 
+class Experiment(unittest.TestCase):
+    """tools/experiment.py, on a firmware that makes three ADC conversions and then starts I2S1"""
+    BODY = """
+      ldr r4, =0x400D0000
+      movs r5, #3
+    1:
+      movs r1, #0
+      str r1, [r4, #8]
+      movs r1, #0x18
+      str r1, [r4, #8]
+    2:
+      ldr r1, [r4, #4]
+      lsls r1, r1, #31
+      bne 2b
+      subs r5, #1
+      bne 1b
+      ldr r0, =0x40180020
+      ldr r1, =0xFFFF0200
+      str r1, [r0]
+      ldr r0, =0x40030000
+      ldr r1, =0x0003003F
+      str r1, [r0, #8]
+      movs r1, #1
+      str r1, [r0, #0x1C]
+      b .
+      .ltorg
+    """
+    DONE = ("--expect", "sound.underruns == 1")      # I2S1 runs, with nothing to play
+
+    def tool(self, *args, extra=DONE):
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(self.BODY))
+            tool = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "experiment.py")
+            return subprocess.run([sys.executable, tool, *args, "--", *EMU, img, "--headless", "--until", "10ms", *extra],
+                                  capture_output=True, text=True, timeout=120)
+
+    def test_sweep_and_guesses(self):
+        p = self.tool("sweep", "input.adc_conversion", "13us", "1ms", "4ms", "--show", "run.time", "--jobs", "2")
+        self.assertEqual((p.returncode, p.stdout.count(" ok "), p.stdout.count(" FAILS ")), (0, 3, 1), p.stdout + p.stderr)
+        self.assertIn("the verdict changes between 1ms and 4ms", p.stdout)
+        p = self.tool("guesses")
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "the run uses no guessed timing"), p.stderr)
+
+    def test_limit(self):
+        # I2S1 must start 1 ms before the end for its first look at the empty FIFO: 9 ms for three conversions
+        p = self.tool("limit", "input.adc_conversion", "1ms", "9ms", "--within", "2")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        m = re.search(r"passes at ([\d.]+)ms, fails at ([\d.]+)ms", p.stdout)
+        self.assertTrue(2.93 < float(m[1]) < 3.0 <= float(m[2]) < 3.07, p.stdout)
+        self.assertIn("the AP30's: 13us, so it passes at 2", p.stdout)
+        p = self.tool("limit", "input.adc_conversion", "x1", "x2")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("nothing to search between", p.stdout)
+
+    def test_suspects(self):
+        p = self.tool("suspects")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("none of these changes the verdict", p.stdout)
+        p = self.tool("suspects", "--factor", "500")
+        self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
+        self.assertIn("input.adc_conversion=x500 changes the verdict", p.stdout)
+
+    def test_refused(self):
+        for args, extra in ((("sweep", "no.such", "1ms"), ()), (("limit", "input.adc_conversion", "x1", "5ms"), ()),
+                            (("sweep", "input.adc_conversion", "1ms", "--show", "speed"), ()), (("guesses",), ("--no-such-option",))):
+            p = self.tool(*args, extra=extra)
+            self.assertEqual(p.returncode, 1, p.stdout)
+            self.assertIn("experiment.py: ", p.stderr)
+
+
 class Recorded(unittest.TestCase):
     """--record and S in the window (src/front/session.c): the script repeats the run exactly"""
     # sends every change of the keys' ADC value and of the wheel's and plugs' pins, so that both differ if a key comes at another moment

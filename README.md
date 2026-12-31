@@ -105,6 +105,7 @@ wait screen menu.png 5s   # it is this one (transparent pixels don't count)
 ```
 `--expect-text TEXT` and `--fail-text TEXT` judge a run by what the UARTs send, `--expect "sound.gaps == 0"` by its
 figures (also exit status 7; `--expect list`), and `--report FILE` writes all figures as JSON.
+`tools/experiment.py` runs a firmware many times with other timings and finds where it breaks.
 A run ends (exit status 6) when the firmware powers the player off, unless the script presses Power or connects USB power
 later: that starts the player again, as on the device.
 

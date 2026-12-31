@@ -1034,6 +1034,8 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   a millisecond after it was noticed: the script's line has that time. Events of the same picosecond had no fixed order (it followed from the heap's
   shape, which a script's own events change); now it is the order of their creation, the host's last. The reference run stayed the same.
   Checked with random keys in real windows on the MUNIX player, with sound, on a computer too slow for it. Test: Recorded (tests/window_keys.c).
+* 2026-12-31, experiments (tools/experiment.py). A tool over the command line (--set, --report, exit status 7), so the emulator knows nothing of it. One run at a
+  time unless told otherwise. Test: Experiment.
 * 2026-12-31, the timings a run used (timing_use, src/timing.c). Counted where a value is applied, so a timing that only decides something (does this write
   pause?) counts with no time, and a wait still going at the end counts up to it. Test: Report.
 * 2026-12-31, a DMA channel that doesn't stop (dmac_stick, src/soc/dmac.c): a fault for tests, not measured on a device. The state is part of the
