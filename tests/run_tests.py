@@ -2755,6 +2755,285 @@ class JitSmoke(unittest.TestCase):
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+def png(path, w, h, rows, ctype, depth=8, extra=b"", interlace=0, level=9, filters=False):
+    """rows: packed bytes per line; filters: a different filter type on every line"""
+    def chunk(k, b):
+        return struct.pack(">I", len(b)) + k + b + struct.pack(">I", zlib.crc32(k + b))
+    bpp = max(1, {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype] * depth // 8)
+    raw, up = b"", bytes(len(rows[0]))
+    for y, r in enumerate(rows):
+        f, out = y % 5 if filters else 0, bytearray()
+        for i, v in enumerate(r):
+            a, b, c = (r[i - bpp] if i >= bpp else 0), up[i], (up[i - bpp] if i >= bpp else 0)
+            q = a + b - c
+            pa, pb, pc = abs(q - a), abs(q - b), abs(q - c)
+            pre = (0, a, b, (a + b) // 2, a if pa <= pb and pa <= pc else b if pb <= pc else c)[f]
+            out.append((v - pre) & 255)
+        raw += bytes([f]) + out
+        up = r
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, ctype, 0, 0, interlace)) + extra +
+                chunk(b"IDAT", zlib.compress(raw, level)) + chunk(b"IEND", b""))
+
+
+class PngReader(unittest.TestCase):
+    """src/util/png_read.c: every kind of picture an editor may write"""
+    W, H = 37, 23
+
+    def read(self, path):
+        import ctypes
+        import cpulib
+        f = ctypes.CDLL(cpulib._LIB).png_read
+        f.restype, f.argtypes = ctypes.c_char_p, [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+        out = (ctypes.c_uint32 * (self.W * self.H))()
+        return f(path.encode(), out, self.W, self.H), list(out)
+
+    def test_kinds(self):
+        import random
+        rnd = random.Random(5)
+        W, H = self.W, self.H
+        chunk = lambda k, b: struct.pack(">I", len(b)) + k + b + struct.pack(">I", zlib.crc32(k + b))  # noqa: E731
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.png")
+            for filters in False, True:
+                for level in 0, 1, 9:
+                    for ctype, n in (0, 1), (2, 3), (4, 2), (6, 4):
+                        # few colours in runs, so that there is something to repeat
+                        px = [[tuple(rnd.choice((0, 7, 200, 255)) for _ in range(n)) if x % 3 == 0 or not x else None for x in range(W)] for _ in range(H)]
+                        for r in px:
+                            for x in range(W):
+                                r[x] = r[x] or r[x - 1]
+                        png(p, W, H, [bytes(v for q in r for v in q) for r in px], ctype, level=level, filters=filters)
+                        want = [(q[-1] if n in (2, 4) else 255) << 24 | ((q[0] << 16 | q[1] << 8 | q[2]) if n > 2 else q[0] * 0x10101)
+                                for r in px for q in r]
+                        self.assertEqual(self.read(p), (None, want), (ctype, filters, level))
+            for depth in 1, 2, 4, 8:             # palette with transparency, and grey
+                top = (1 << depth) - 1
+                px = [[rnd.randint(0, top) for _ in range(W)] for _ in range(H)]
+                rows = []
+                for r in px:
+                    v = 0
+                    for x in r:
+                        v = v << depth | x
+                    pad = -W * depth % 8
+                    rows.append((v << pad).to_bytes((W * depth + pad) // 8, "big"))
+                pal = [(i * 5 & 255, 255 - i, i) for i in range(top + 1)]
+                png(p, W, H, rows, 3, depth, chunk(b"PLTE", bytes(v for c in pal for v in c)) + chunk(b"tRNS", b"\0"))
+                want = [(0 if i == 0 else 255) << 24 | pal[i][0] << 16 | pal[i][1] << 8 | pal[i][2] for r in px for i in r]
+                self.assertEqual(self.read(p), (None, want), depth)
+                png(p, W, H, rows, 0, depth)
+                self.assertEqual(self.read(p), (None, [255 << 24 | i * 255 // top * 0x10101 for r in px for i in r]), depth)
+
+    def test_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.png")
+            rows = [bytes(3 * self.W)] * self.H
+            png(p, self.W + 1, self.H, [r + b"abc" for r in rows], 2)
+            self.assertIn(b"not 296x240", self.read(p)[0])
+            png(p, self.W, self.H, rows, 2, interlace=1)
+            self.assertIn(b"isn't supported", self.read(p)[0])
+            png(p, self.W, self.H, rows[1:], 2)
+            self.assertEqual(self.read(p)[0], b"damaged")
+            with open(p, "wb") as f:
+                f.write(b"GIF89a" + bytes(50))
+            self.assertEqual(self.read(p)[0], b"not a PNG picture")
+            self.assertEqual(self.read(p + "x")[0], b"cannot open")
+
+
+# sends "up", then "go" and an unfinished "pro#mpt" when Right is pressed
+TALKER = """
+  ldr r5, =0x400B0000          @ UART1
+  movs r0, #'u'
+  str r0, [r5]
+  movs r0, #'p'
+  str r0, [r5]
+  movs r0, #10
+  str r0, [r5]
+  ldr r4, =0x400D0000          @ SAR-ADC
+1:movs r1, #0x19
+  str r1, [r4, #8]             @ channel 1 (the keys), power, start
+5:ldr r1, [r4, #4]
+  lsls r1, r1, #31
+  bne 5b                       @ busy
+  ldr r0, [r4]
+  cmp r0, #100                 @ Right is code 0, no key is 1023
+  bhs 1b
+  adr r1, 3f
+2:
+  ldrb r0, [r1], #1
+  cbz r0, 4f
+  str r0, [r5]
+  b 2b
+4:
+  b 4b
+  .align 2
+3:
+  .asciz "go\\npro#mpt"
+  .align 2
+"""
+
+
+class Waits(unittest.TestCase):
+    """input scripts that wait, --expect-text and --fail-text"""
+    def test_text(self):
+        rc, log = run_script(TALKER, 'wait uart "up" 1s\n+100ms tap right\nwait uart1 "o" 1s\nwait uart "pro#mpt" 1s   # not a comment\n'
+                             '+50ms quit\n')
+        self.assertEqual(rc, 0, log)
+        self.assertIn("verdict: passed (3 of 3 waits, 0 expected texts)", log)
+        self.assertLess(float(re.search(r"line 3: uart \"o\", ([0-9.]+) s after the last key", log)[1]), 0.02)
+        # another port; text from before the last wait; nothing
+        for wait in 'wait uart2 "up" 50ms', 'wait uart "up" 50ms\nwait uart "up" 50ms', 'wait uart "x" 50ms':
+            rc, log = run_script(TALKER, wait + "\n")
+            self.assertEqual(rc, 7, log)
+            self.assertIn("in vain", log)
+            self.assertIn("verdict: FAILED", log)
+
+    def test_expectations(self):
+        for extra, want in ((["--expect-text", "up"], 0), (["--expect-text", "up", "--expect-text", "go"], 7), (["--fail-text", "up"], 7),
+                            (["--fail-text", "go", "--expect-text", "up"], 0)):
+            rc, log = run_script(TALKER, "0.1s quit\n", extra=extra)
+            self.assertEqual(rc, want, log)
+        self.assertIn("1 expected texts", log)
+
+    def test_picture_and_light(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, q = os.path.join(d, "p.png"), os.path.join(d, "q.png")
+            script = "0.1s dump %s\nwait screen %s 1s\nwait still 200ms 1s\nwait dark 0s\nwait silence 100ms 1s\n" % (p, p)
+            rc, log = run_script(TALKER, script)
+            self.assertEqual(rc, 0, log)
+            self.assertIn("the screen is dark: this is the panel's memory", log)
+            a = run_script(TALKER, "wait change 100ms\n")
+            self.assertEqual(a[0], 7)
+            self.assertIn("the screen is dark", a[1])
+            self.assertEqual(run_script(TALKER, "wait lit 100ms\n")[0], 7)
+            self.assertEqual(run_script(TALKER, "wait sound 100ms\n")[0], 7)
+            # one pixel of another colour, then the same one transparent
+            with open(p, "rb") as f:
+                raw = zlib.decompress(b"".join(re.findall(rb"IDAT(.*)....\0\0\0\0IEND", f.read(), re.S)))
+            rows = [bytearray(v for x in range(296) for v in (*raw[y * 889 + 1 + 3 * x:y * 889 + 4 + 3 * x], 255)) for y in range(240)]
+            rows[7][4 * 5] ^= 0x55
+            png(q, 296, 240, [bytes(r) for r in rows], 6)
+            rc, log = run_script(TALKER, "wait screen %s 100ms\n" % q)
+            self.assertEqual(rc, 7)
+            self.assertIn("1 pixels differ, in x 5 to 5, y 7 to 7", log)
+            rows[7][4 * 5 + 3] = 0
+            png(q, 296, 240, [bytes(r) for r in rows], 6)
+            self.assertEqual(run_script(TALKER, "wait screen %s 100ms\n" % q)[0], 0)
+
+    def test_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            img, sc = os.path.join(d, "t.img"), os.path.join(d, "in.txt")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(TALKER))
+            with open(sc, "w") as f:
+                f.write('wait uart "up" 1s\n+30s tap a\n')
+            p = subprocess.run([*EMU, img, "--headless", "--input", sc], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)      # without --until: up to the last line
+        self.assertIn("[  30.1", p.stderr)
+        rc, log = run_script(TALKER, 'wait uart "x" 50s\n', until="100ms")
+        self.assertEqual(rc, 7)
+        self.assertIn("the run ended before the wait in line 1", log)
+
+    def test_refused(self):
+        for script, say in (('wait uart "up"\n', "needs a limit"), ('1s wait lit 5s\n', "no time of its own"), ("wait lit 5s\n6s tap a\n", "write +200ms"),
+                            ("wait still 5s 1s\n", "limit is shorter"), ("wait screen none.png 1s\n", "none.png: cannot open"), ("wait for it 1s\n", "not understood"),
+                            ('wait uart up 1s\n', "not understood"), ("wait lit soon\n", "not understood")):
+            rc, log = run_script(TALKER, script)
+            self.assertEqual(rc, 1, script)
+            self.assertIn(say, log)
+
+    def test_same_moment_in_file_order(self):
+        rc, log = run_script(WHEEL_DECODER, "0.5s wheel +1\n0.6s battery 3000\n0.6s battery 3500\n0.6s battery 3700\n0.7s quit\n")
+        self.assertEqual(re.findall(r"battery (\d+) mV", log), ["3000", "3500", "3700"])
+
+
+class Recorded(unittest.TestCase):
+    """--record and S in the window (src/front/session.c): the script repeats the run exactly"""
+    # sends every change of the keys' ADC value and of the wheel's and plugs' pins, so that both differ if a key comes at another moment
+    CODE = """
+  ldr r4, =0x400D0000          @ SAR-ADC
+  ldr r5, =0x400B0000          @ UART1
+  mov r7, #-1
+  movs r3, #0                  @ turns of the loop: a time stamp
+1:movs r1, #0x19
+  str r1, [r4, #8]
+2:ldr r1, [r4, #4]
+  lsls r1, r1, #31
+  bne 2b
+  adds r3, #1
+  ldr r6, [r4]
+  cmp r6, r7
+  beq 1b
+  mov r7, r6
+  eor r1, r3, r6
+  and r1, r1, #15
+  add r1, r1, #'A'
+  str r1, [r5]
+  movs r1, #10
+  str r1, [r5]
+  b 1b
+"""
+
+    @unittest.skipIf(os.name == "nt" or not shutil.which("cc"), "needs LD_PRELOAD and a compiler")
+    def test_same_run(self):
+        env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", SDL_RENDER_DRIVER="software")
+        with tempfile.TemporaryDirectory() as d:
+            here = os.path.dirname(os.path.abspath(__file__))
+            so, img, rec = (os.path.join(d, n) for n in ("keys.so", "a b's.img", "rec.txt"))
+            if subprocess.run(["cc", "-shared", "-fPIC", "-o", so, os.path.join(here, "window_keys.c"), "-ldl"], capture_output=True).returncode:
+                self.skipTest("no SDL3 headers")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(self.CODE))
+            emu = [os.path.abspath(EMU[0]), *EMU[1:]]
+            p = subprocess.Popen([*emu, img, "--record", rec, "--set", "storage=x2"], stderr=subprocess.PIPE, text=True, cwd=d,
+                                 env=dict(env, LD_PRELOAD=so), stdin=subprocess.DEVNULL)
+            try:
+                log = p.communicate(timeout=20)[1]
+            except subprocess.TimeoutExpired:
+                p.kill()
+                log = p.communicate()[1]
+                self.skipTest("the keys don't reach the window (SDL linked statically?)")
+            if "SDL_Init" in log or "window:" in log or "no window" in log or not os.path.exists(rec):
+                self.skipTest("no window in this build or on this machine")
+            with open(rec) as f:
+                text = f.read()
+            self.assertGreater(len(text.splitlines()), 15, text)
+            cmd = re.search(r"^#   ap30emu(.*)$", text, re.M)[1]
+            self.assertIn("--set storage=x2", cmd)
+            # as written, through a shell; and what S saved
+            q = subprocess.run([" ".join(map(shlex.quote, emu)) + cmd], shell=True, capture_output=True, text=True, cwd=d, timeout=60)
+            self.assertEqual(q.returncode, 0, q.stderr)
+            what = lambda s: re.findall(r"\] info  (?:uart1>|coreA:) .*", s)  # noqa: E731
+            self.assertGreater(len(what(log)), 10)
+            self.assertEqual(what(log), what(q.stderr))
+            with open(os.path.join(d, "ap30emu-000.txt")) as f:
+                saved = f.read()
+            lines = lambda s: [x for x in s.splitlines() if not x.startswith("#")]  # noqa: E731
+            self.assertEqual(lines(saved)[:-1], lines(text)[:len(lines(saved)) - 1])
+            self.assertTrue(lines(saved)[-1].endswith("s quit"))
+
+    def test_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(self.CODE))
+            p = subprocess.run([*EMU, img, "--headless", "--record", os.path.join(d, "r")], capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("there is none here", p.stderr)
+
+    def test_quit_beyond_the_default_end(self):
+        """without --until a script that says quit runs until then, not only 10 s"""
+        with tempfile.TemporaryDirectory() as d:
+            img, sc = os.path.join(d, "t.img"), os.path.join(d, "s")
+            with open(img, "wb") as f:
+                f.write(mkfw.image("wfi\nb ."))
+            with open(sc, "w") as f:
+                f.write("12s quit\n")
+            p = subprocess.run([*EMU, img, "--headless", "--input", sc], capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0)
+            self.assertIn("[  12.000000] info  coreA", p.stderr)
+
+
 class Inputs(unittest.TestCase):
     def test_wheel_steps(self):
         rc, log = run_script(WHEEL_DECODER, "0.5s wheel +3\n1s wheel -2\n1.5s quit\n")

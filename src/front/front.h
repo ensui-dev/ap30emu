@@ -32,6 +32,7 @@ typedef struct gui_opts {
     char *drop_image;                            /* set to an image dropped on the window (main restarts with it) */
     size_t drop_cap;
     gdb_t *gdb;                                  /* a debugger may connect (0 = no) */
+    struct session *session;                     /* takes the keys to the player, and keeps them */
     hostmon_t *mon;                              /* counts whether the computer keeps up */
     bool show_computer;                          /* its panel is open from the start (--host-report) */
 } gui_opts_t;

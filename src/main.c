@@ -22,6 +22,7 @@
 #include "debug/symbols.h"
 #include "front/front.h"
 #include "front/input.h"
+#include "front/session.h"
 #include "front/audio.h"
 #include "storage/disk.h"
 #include "storage/layout.h"
@@ -59,6 +60,11 @@ static const char USAGE[] =
         "                      sets the address; none: the module does not answer\n"
         "  --dac-hp-detect J   jack wired to the CS43198's HP_DETECT pin: none (default), 3.5 or 4.4\n"
         "  --input FILE        timed input script (see docs: '1.5s press a', '3s wheel +5', ...)\n"
+        "                      `wait uart \"ready\" 5s`, `wait screen menu.png 5s`, `wait still 500ms 10s` ... wait instead of a time;\n"
+        "                      one that doesn't come true ends the run with exit status 7\n"
+        "  --expect-text TEXT  exit status 7 unless a UART sends TEXT during the run; --fail-text TEXT: as soon as one does; repeatable\n"
+        "  --record FILE       write what is pressed in the window to FILE, as an input script that repeats the run exactly (S in the\n"
+        "                      window saves it at any time, also without this option)\n"
         "  --config FILE       configuration (default ./ap30emu.toml, then ~/.config/ap30emu/config.toml)\n"
         "  --print-config      print the configuration in effect (TOML) and exit\n"
         "  --emmc FILE         internal flash from a raw dump (read-only; default: built from the image)\n"
@@ -386,6 +392,59 @@ static disk_t *card_disk(emu_t *e, const char *sd_path, const char *sd_dir, fs_o
     return d;
 }
 
+/* an argument as a shell takes it back */
+static size_t quoted(char *o, size_t n, const char *a)
+{
+    size_t k = 0;
+    bool plain = *a && !a[strspn(a, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_@%+=:,./-")];
+    if (n < 8) return 0;
+    o[k++] = ' ';
+    if (!plain) o[k++] = '\'';
+    for (; *a && k + 8 < n; a++) {
+        if (*a == '\'') { memcpy(o + k, "'\\''", 4); k += 4; }
+        else o[k++] = *a == '\n' || *a == '\r' ? ' ' : *a;
+    }
+    if (!plain) o[k++] = '\'';
+    o[k] = 0;
+    return k;
+}
+
+/* the top of a recorded script: the command that plays it back, with what came from the configuration and the clock */
+static void session_head(char *o, size_t n, int argc, char **argv, const config_t *c, long long rtc, const char *path)
+{
+    size_t k = (size_t)snprintf(o, n, "# Recorded by ap30emu %s. Play it back with the same firmware, cards and folders:\n#   ap30emu --headless", AP30EMU_VERSION);
+    char t[80];
+    time_t when = (time_t)rtc;
+    struct tm tm;
+    compat_gmtime(when, &tm);
+    snprintf(t, sizeof t, "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    k += (size_t)snprintf(o + k, n - k, " --rtc");
+    k += quoted(o + k, n - k, t);
+    k += (size_t)snprintf(o + k, n - k, " --battery %u%s%s%s%s", c->battery_mv, c->vbus ? " --vbus" : "", c->hp35 ? " --headphone-35" : "",
+                          c->hp44 ? " --headphone-44" : "", c->microsd ? " --microsd" : "");
+    if (c->dac_hp >= 0) k += (size_t)snprintf(o + k, n - k, " --dac-hp-detect %s", c->dac_hp ? "4.4" : "3.5");
+    if (*c->tm_preset) { k += (size_t)snprintf(o + k, n - k, " --timing"); k += quoted(o + k, n - k, c->tm_preset); }
+    for (int i = 0; i < c->tm_n && k + 300 < n; i++) { k += (size_t)snprintf(o + k, n - k, " --set"); k += quoted(o + k, n - k, c->tm_set[i]); }
+    bool persist = false, usbip = false;
+    for (int i = 1; i < argc && k + 300 < n; i++) {
+        static const char *const with[] = { "--record", "--rtc", "--battery", "--zoom", "--speed", "--config", "--gdb", "--log", "--state" };
+        static const char *const alone[] = { "--gdb-wait", "-S", "-s", "--mask", "--lines", "--no-audio", "--vbus", "--headphone-35", "--headphone-44",
+                                             "--microsd" };
+        bool skip = false;
+        for (unsigned j = 0; j < sizeof with / sizeof with[0]; j++) if (!strcmp(argv[i], with[j]) && i + 1 < argc) { skip = true; i++; break; }
+        for (unsigned j = 0; !skip && j < sizeof alone / sizeof alone[0]; j++) skip = !strcmp(argv[i], alone[j]);
+        if (skip) continue;
+        persist |= !strcmp(argv[i], "--persist");
+        usbip |= !strcmp(argv[i], "--usbip");
+        k += quoted(o + k, n - k, argv[i]);
+    }
+    k += (size_t)snprintf(o + k, n - k, " --input");
+    k += quoted(o + k, n - k, path ? path : "THIS_FILE");
+    k += (size_t)snprintf(o + k, n - k, "\n");
+    if (persist) k += (size_t)snprintf(o + k, n - k, "# The run started from the --persist folder as it was then. It has changed since: play back from a copy made before.\n");
+    if (usbip) (void)snprintf(o + k, n - k, "# --usbip: what the other computer did isn't recorded, so the playback differs.\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *image = 0, *gpio_trace = 0, *logpath = 0;
@@ -410,6 +469,9 @@ int main(int argc, char **argv)
     const char *profile_path = 0, *gdb_addr = 0;
     bool gdb_hold = false;
     symbols_t *symbols = 0;
+    const char *record_path = 0;
+    struct { const char *text; bool never; } expect[32];
+    unsigned nexpect = 0;
     const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *i2s_wav_path = 0, *export_path[2] = { 0, 0 };
     bool no_audio = false, no_tearing = false, no_jit = false;
     int jit_hot = 0;
@@ -519,6 +581,13 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--trace-dev") && v) { trace_devs = v; i++; }
         else if (!strcmp(a, "--usbip") && v) { usbip_addr = v; i++; }
         else if (!strcmp(a, "--gdb") && v) { gdb_addr = v; i++; }
+        else if ((!strcmp(a, "--expect-text") || !strcmp(a, "--fail-text")) && v) {
+            if (nexpect == sizeof expect / sizeof expect[0]) return fail("%s: at most %d texts", a, (int)nexpect);
+            expect[nexpect].never = a[2] == 'f';
+            expect[nexpect++].text = v;
+            i++;
+        }
+        else if (!strcmp(a, "--record") && v) { record_path = v; i++; }
         else if (!strcmp(a, "--symbols") && v) {
             char serr[600];
             if (!symbols_add(&symbols, v, serr, sizeof serr)) return fail("%s", serr);
@@ -707,6 +776,15 @@ bad:
     go.overlays = (cfg.mask ? OVL_MASK : 0) | (cfg.lines ? OVL_LINES : 0);
     script_t *script = 0;
     if (input_path && !(script = script_load(input_path, cerr, sizeof cerr))) { fprintf(stderr, "ap30emu: %s\n", cerr); return 1; }
+    if (nexpect && !script && !(script = script_empty())) return fail("no memory");
+    for (unsigned k = 0; k < nexpect; k++)
+        if (!script_expect(script, expect[k].text, expect[k].never)) return fail("--expect-text, --fail-text: a text of 1 to 219 characters");
+    if (headless && !until_set && script_decides_end(script)) {    /* no time was given: the script decides */
+        until = UINT64_MAX / 4;
+        script_end_quits(script);
+    }
+    if (record_path && headless) return fail("--record keeps what is pressed in the window; there is none here");
+    if (input_path && !headless && record_path) return fail("--record can't be combined with --input: the recording would miss the script's part");
     if (!image) { usage(stderr); return 1; }
     if (internal_dir && emmc_path) return fail("--internal-dir builds the internal storage; it can't go into a dump (--emmc)");
 
@@ -923,6 +1001,12 @@ bad:
     board_set_headphone(s->board, 1, cfg.hp44);
     board_set_dac_hp_detect(s->board, cfg.dac_hp);
     board_set_sd(s->board, cfg.microsd);
+    if (!headless && rtc_secs < 0) {             /* the computer's local time, but known, to repeat the run */
+        time_t t = time(0);
+        struct tm lt;
+        compat_localtime(t, &lt);
+        rtc_secs = (long long)compat_timegm(&lt);
+    }
     if (rtc_secs >= 0) board_set_rtc(s->board, rtc_secs);
     if (no_tearing) board_set_panel_scan(s->board, false);
     audio_t *audio = audio_new();
@@ -960,9 +1044,16 @@ bad:
         go.audio = audio;
         go.mon = &mon;
         go.show_computer = host_report;
+        static char head[16384];
+        char serr[600];
+        session_head(head, sizeof head, argc, argv, &cfg, rtc_secs, record_path);
+        if (!(go.session = session_new(s, head, record_path, serr, sizeof serr))) return fail("%s", serr);
         int grc = gui_run(e, s, &go);
+        if (record_path) emu_log(e, LOG_INFO, "keys written to %s (play it back with --input; its first lines say how)", record_path);
+        session_free(go.session);
         gdb_free(gdb);
         emu_report(e);
+        if (!script_verdict(script, e) && !grc) grc = 7;
         symbols_report(symbols, e);
         hostmon_report(&mon, e, true, host_report);
         i2s_report(s);
@@ -1035,8 +1126,8 @@ bad:
             if (dumps[k].path && dumps[k].t <= e->now) {
                 board_render(s->board, e->now, frame);
                 if (png_write(dumps[k].path, frame, SCREEN_W, SCREEN_H)) perror(dumps[k].path);
-                else emu_log(e, LOG_INFO, "frame written to %s (backlight %u per mille)", dumps[k].path,
-                             board_backlight(s->board));
+                else emu_log(e, LOG_INFO, "frame written to %s (backlight %u per mille%s)", dumps[k].path,
+                             board_backlight(s->board), board_backlight(s->board) ? "" : ": the screen is dark");
                 dumps[k].path = 0;
             }
         if (gif && gif_next <= e->now) {          /* 25 frames per emulated second */
@@ -1070,6 +1161,7 @@ bad:
     }
     if (e->exit_code == 0 && e->stop && !e->strict && e->now < until && !script_quit_requested(script) && !gdb_wants_quit(gdb))
         e->exit_code = 2;
+    if (!script_verdict(script, e) && !e->exit_code) e->exit_code = 7;
     gdb_free(gdb);
     hostmon_tick(&mon, compat_monotonic_ns(), e->now, 0);
     if (gif) {

@@ -15,7 +15,7 @@
 typedef enum {
     A_RIGHT, A_UP, A_LEFT, A_DOWN, A_FUNCTION, A_PLAY, A_B, A_A, A_POWER,   /* same order as ap30_key_t */
     A_WHEEL_UP, A_WHEEL_DOWN, A_VBUS, A_HP35, A_HP44, A_MICROSD,
-    A_HELP, A_MASK, A_LINES, A_STATUS, A_COMPUTER, A_PAUSE, A_SCREENSHOT, A_RECORD, A_SAVE_STATE, A_LOAD_STATE, A_QUIT,
+    A_HELP, A_MASK, A_LINES, A_STATUS, A_COMPUTER, A_PAUSE, A_SCREENSHOT, A_RECORD, A_SAVE_SESSION, A_SAVE_STATE, A_LOAD_STATE, A_QUIT,
     A_COUNT
 } action_t;
 
@@ -45,9 +45,16 @@ int config_dac_hp(const char *v);
 int config_load(config_t *c, const char *path, bool optional, char *err, int errlen);
 void config_write(const config_t *c, FILE *f);
 
-/* timed input script: "<time> <command> [arg]" per line, see input.c */
+/* timed input script: "<time> <command> [arg]" per line, and "wait ..." lines, see input.c */
 typedef struct script script_t;
 script_t *script_load(const char *path, char *err, int errlen);
+script_t *script_empty(void);                    /* for script_expect without a script */
+/* a UART text that has to come during the run, or (never) ends it as failed */
+bool script_expect(script_t *sc, const char *text, bool never);
+bool script_decides_end(const script_t *sc);     /* it has waits or a quit */
+void script_end_quits(script_t *sc);             /* the run ends with the script's last line */
+/* at the end: log what the waits and expectations gave; false = failed */
+bool script_verdict(const script_t *sc, emu_t *e);
 /* schedule the script's events on the emulator's clock (relative to now) */
 void script_start(script_t *sc, soc_t *s);
 bool script_quit_requested(const script_t *sc);

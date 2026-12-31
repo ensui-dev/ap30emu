@@ -29,13 +29,18 @@ static void flush_line(uart_t *u)
 static void log_byte(uart_t *u, uint8_t b)
 {
     if (b == '\n' || u->len >= sizeof u->line - 1) flush_line(u);
+    emu_t *e = u->soc->emu;
+    if (b == '\n' && e->uart_text) e->uart_text(e->uart_text_arg, u->n, "\n");
     if (b == '\n' || b == '\r' || !b) return;
+    char shown[5] = { (char)b };
     if (b < 0x20 || b > 0x7E) {                  /* binary fields of a protocol: shown as \xNN */
         static const char hex[] = "0123456789ABCDEF";
         if (u->len + 5 > sizeof u->line) flush_line(u);
-        u->line[u->len++] = '\\'; u->line[u->len++] = 'x';
-        u->line[u->len++] = hex[b >> 4]; u->line[u->len++] = hex[b & 15];
+        shown[0] = '\\'; shown[1] = 'x'; shown[2] = hex[b >> 4]; shown[3] = hex[b & 15];
+        memcpy(u->line + u->len, shown, 4);
+        u->len += 4;
     } else u->line[u->len++] = (char)b;
+    if (e->uart_text) e->uart_text(e->uart_text_arg, u->n, shown);
 }
 
 static double clock_hz(const uart_t *u)

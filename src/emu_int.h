@@ -60,6 +60,8 @@ struct emu {
     void *dbg_ctx;
     dbg_point_t bp[DBG_POINTS], wp[DBG_POINTS];
     unsigned nbp, nwp;
+    void (*uart_text)(void *arg, unsigned port, const char *s);   /* what the UARTs send, as the log shows it; "\n" ends a line */
+    void *uart_text_arg;
     struct symbols *symbols;                     /* --symbols: names for the addresses in the log (0 = none) */
     bool dbg_reset_halt;                         /* stop core A before its first instruction after the next reset */
 

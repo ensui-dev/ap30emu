@@ -1024,3 +1024,13 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   "lr", "at", "watch"), so no message needs to know about it. A function's first 64 bytes must be in memory at that moment; words with an
   R_ARM_ABS32 relocation (kept by ld -q) don't count, as a module loader changes them. A file linked at 0 is found by its longest
   function. For lr the function is that of the call before it. --profile now also samples while --trace-pc is on. Test: Symbols.
+* 2026-12-31, scripts that wait (src/front/input.c). The lines up to a wait are one part, sorted by time, with the wait last. UART texts are collected
+  from the part's beginning, or from right behind the last wait's text, so one sent before a tap's release isn't missed; a changed picture is looked for from the last key on for the same
+  reason. Pictures are compared at the end of each panel refresh, light and sound every millisecond. The checks are events of the host, not part of the
+  machine or of saved states. Status 7 only replaces 0: a lock-up, a reset with --stop-on-reset or a power-off keep theirs. PNG files are read
+  by src/util/png_read.c. Tests: Waits, PngReader.
+* 2026-12-31, recorded sessions (src/front/session.c). A run depends on where emu_run is told to stop while both cores run, and on the moment a key
+  arrives. So the window now runs in whole milliseconds from the start, as a run without a window does, and a key becomes a host event half
+  a millisecond after it was noticed: the script's line has that time. Events of the same picosecond had no fixed order (it followed from the heap's
+  shape, which a script's own events change); now it is the order of their creation, the host's last. The reference run stayed the same.
+  Checked with random keys in real windows on the MUNIX player, with sound, on a computer too slow for it. Test: Recorded (tests/window_keys.c).

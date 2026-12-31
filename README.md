@@ -70,7 +70,7 @@ python3 -I tools/blinktrace.py FILE    # decode a MUNIX blink code from a GPIO t
 Default keys: arrows = D-pad, X = A, Z = B, Tab = Function (left pill), Space = Play (right pill), P or W = Power
 (wheel push), PageUp / PageDown or the mouse wheel = volume wheel; F5 USB power, F6 / F7 3.5 mm / 4.4 mm plug,
 F8 microSD; F1 help, F2 glass mask (rounded corners, radius 60 px), F3 outline lines (measured edge and the 62 px
-layout circle), F4 status line, C is the computer fast enough, F9 pause, F12 screenshot, R record a GIF, F11 / F10 save / load state, Esc quit.
+layout circle), F4 status line, C is the computer fast enough, F9 pause, F12 screenshot, R record a GIF, S save what was pressed as a script that repeats the run (or `--record FILE`), F11 / F10 save / load state, Esc quit.
 Drop an image on the window to restart with it (same options), or a `.state` file to load it.
 
 Bindings and start-up settings come from one file: `--config FILE`, else `ap30emu.toml` in the current directory, else
@@ -96,6 +96,14 @@ Headless runs take a timed input script (`--input FILE`), one command per line, 
 9s   dump out.png     # panel picture
 10s  quit
 ```
+Or wait for what the firmware does; the last word is the limit, and missing it ends the run with exit status 7:
+```
+wait uart "ready" 5s      # a text on a UART; also: wait lit 2s, wait dark 90s, wait sound 5s, wait silence 1s 300s
++200ms tap a              # after a wait, times count from its end
+wait change 1s            # the picture changes; wait still 500ms 5s: it stays the same for 500 ms
+wait screen menu.png 5s   # it is this one (transparent pixels don't count)
+```
+`--expect-text TEXT` and `--fail-text TEXT` judge a run by what the UARTs send (also exit status 7).
 A run ends (exit status 6) when the firmware powers the player off, unless the script presses Power or connects USB power
 later: that starts the player again, as on the device.
 

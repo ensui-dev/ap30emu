@@ -15,6 +15,7 @@
 #include "../board/panel.h"
 #include "../util/png.h"
 #include "input.h"
+#include "session.h"
 #include "audio.h"
 
 #ifdef HAVE_SDL
@@ -115,7 +116,8 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
     hostmon_t *mon = o->mon;
     hostmon_init(mon, speed, wall0, e->now);
     emu_time_t last_emu = e->now;
-    unsigned shots = 0, clips = 0;
+    unsigned shots = 0, clips = 0, sessions = 0;
+    emu_time_t grid0 = e->now;                   /* whole milliseconds from here, as without a window */
     gif_t *rec = 0;                              /* R: recording the composed screen */
     uint64_t rec_last = 0;
     int rc = 0;
@@ -138,8 +140,11 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                 if (n > 6 && !SDL_strcasecmp(path + n - 6, ".state")) {
                     char err[512];
                     if (state_load(e, s, o->disks, path, err, sizeof err)) emu_log(e, LOG_ERR, "%s", err);
-                    else emu_log(e, LOG_INFO, "state loaded from %s (emulated time %.3f s)", path,
-                                 (double)e->now / PS_PER_S);
+                    else {
+                        session_break(o->session, "a state was loaded");
+                        emu_log(e, LOG_INFO, "state loaded from %s (emulated time %.3f s)", path, (double)e->now / PS_PER_S);
+                    }
+                    grid0 = e->now;
                     wall0 = SDL_GetTicksNS();
                     emu0 = e->now;
                     hostmon_skip(mon, wall0, emu0);
@@ -152,16 +157,16 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
             if (ev.type == SDL_EVENT_MOUSE_WHEEL && ev.wheel.y != 0) {
                 for (unsigned i = 0; i < nbinds; i++)
                     if (binds[i].mouse && (binds[i].mouse > 0) == (ev.wheel.y > 0))
-                        input_apply(s, binds[i].a, true);
+                        session_input(o->session, binds[i].a, true);
             }
             if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP) {
                 bool down = ev.type == SDL_EVENT_KEY_DOWN;
                 for (unsigned i = 0; i < nbinds; i++) {
                     if (binds[i].key != ev.key.key) continue;
                     action_t a = binds[i].a;
-                    if (a <= A_POWER) { if (!ev.key.repeat) input_apply(s, a, down); continue; }
+                    if (a <= A_POWER) { if (!ev.key.repeat) session_input(o->session, a, down); continue; }
                     if (!down) continue;
-                    if (a == A_WHEEL_UP || a == A_WHEEL_DOWN) { input_apply(s, a, true); continue; }   /* repeats spin */
+                    if (a == A_WHEEL_UP || a == A_WHEEL_DOWN) { session_input(o->session, a, true); continue; }   /* repeats spin */
                     if (ev.key.repeat) continue;
                     switch (a) {
                     case A_QUIT: quit = true; break;
@@ -184,6 +189,8 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                         if (r) emu_log(e, LOG_ERR, "%s", err);
                         else emu_log(e, LOG_INFO, "state %s %s (emulated time %.3f s)", save ? "saved to" : "loaded from",
                                      o->state_path, (double)e->now / PS_PER_S);
+                        if (!save && !r) session_break(o->session, "a state was loaded");
+                        if (!save) grid0 = e->now;
                         wall0 = SDL_GetTicksNS();        /* pace on from the (loaded) moment */
                         emu0 = e->now;
                         hostmon_skip(mon, wall0, emu0);
@@ -204,6 +211,14 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                             else emu_log(e, LOG_ERR, "%s: cannot write", name);
                         }
                         break;
+                    case A_SAVE_SESSION: {
+                        char name[64];
+                        SDL_snprintf(name, sizeof name, "ap30emu-%03u.txt", sessions++);
+                        const char *bad = session_save(o->session, name);
+                        if (bad) emu_log(e, LOG_ERR, "%s: not saved: %s", name, bad);
+                        else emu_log(e, LOG_INFO, "keys so far saved to %s (play it back with --input; its first lines say how)", name);
+                        break;
+                    }
                     case A_SCREENSHOT: {
                         char name[64];
                         SDL_snprintf(name, sizeof name, "ap30emu-%03u.png", shots++);
@@ -211,7 +226,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
                         if (!png_write(name, frame, SCREEN_W, SCREEN_H)) emu_log(e, LOG_INFO, "screenshot %s", name);
                         break;
                     }
-                    default: input_apply(s, a, true); break;
+                    default: session_input(o->session, a, true); break;
                     }
                 }
             }
@@ -219,6 +234,7 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
         if (!paused && !e->stop) {
             uint64_t wall = SDL_GetTicksNS();
             emu_time_t target = emu0 + (emu_time_t)((double)(wall - wall0) * 1000.0 * speed);
+            target = session_grid(grid0, target);
             if (o->until && target > o->until) target = o->until;
             /* at most so much emulation per picture. A computer only a little faster than the player needs the 80 ms: with
              * less, drawing takes the time it lacks */

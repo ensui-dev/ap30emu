@@ -21,6 +21,7 @@
 static event_t *g_reg[MAX_REG_EVENTS];
 static bool g_reg_host[MAX_REG_EVENTS];
 static unsigned g_nreg;
+#define HOST_ORDER 0x10000u                      /* the host's events come after the machine's of the same moment */
 
 /* ---- event heap (min-heap on `when`) --------------------------------------------- */
 void event_init(event_t *ev, event_fn fn, void *arg)
@@ -30,7 +31,8 @@ void event_init(event_t *ev, event_fn fn, void *arg)
     ev->arg = arg;
     ev->heap_index = -1;
     for (unsigned i = 0; i < g_nreg; i++)
-        if (g_reg[i] == ev) return;
+        if (g_reg[i] == ev) { ev->order = i | (g_reg_host[i] ? HOST_ORDER : 0); return; }
+    ev->order = g_nreg;
     if (g_nreg < MAX_REG_EVENTS) { g_reg_host[g_nreg] = false; g_reg[g_nreg++] = ev; }
 }
 
@@ -44,7 +46,7 @@ unsigned emu_machine_events(void)
 void event_host(event_t *ev)
 {
     for (unsigned i = 0; i < g_nreg; i++)
-        if (g_reg[i] == ev) g_reg_host[i] = true;
+        if (g_reg[i] == ev) { g_reg_host[i] = true; ev->order = i | HOST_ORDER; }
 }
 
 static void heap_swap(emu_t *e, unsigned a, unsigned b)
@@ -56,9 +58,13 @@ static void heap_swap(emu_t *e, unsigned a, unsigned b)
     e->heap[b]->heap_index = (int)b;
 }
 
+/* two events in the same picosecond: in the order they were made, whatever else is queued. So an event of the host's, such as
+ * a script's, never changes the order of the player's own */
+static bool before(const event_t *a, const event_t *b) { return a->when != b->when ? a->when < b->when : a->order < b->order; }
+
 static void heap_up(emu_t *e, unsigned i)
 {
-    while (i && e->heap[(i - 1) / 2]->when > e->heap[i]->when) {
+    while (i && before(e->heap[i], e->heap[(i - 1) / 2])) {
         heap_swap(e, i, (i - 1) / 2);
         i = (i - 1) / 2;
     }
@@ -68,8 +74,8 @@ static void heap_down(emu_t *e, unsigned i)
 {
     for (;;) {
         unsigned l = 2 * i + 1, r = l + 1, m = i;
-        if (l < e->nheap && e->heap[l]->when < e->heap[m]->when) m = l;
-        if (r < e->nheap && e->heap[r]->when < e->heap[m]->when) m = r;
+        if (l < e->nheap && before(e->heap[l], e->heap[m])) m = l;
+        if (r < e->nheap && before(e->heap[r], e->heap[m])) m = r;
         if (m == i) return;
         heap_swap(e, i, m);
         i = m;

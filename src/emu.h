@@ -44,6 +44,7 @@ typedef struct event {
     event_fn fn;
     void *arg;
     int heap_index;                              /* -1 when not queued */
+    unsigned order;                              /* among events of the same moment */
 } event_t;
 
 void event_init(event_t *ev, event_fn fn, void *arg);

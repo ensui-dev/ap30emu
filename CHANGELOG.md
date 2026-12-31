@@ -23,6 +23,15 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * `--symbols FILE.elf` puts function names behind the code addresses in the log: `pc 0x03050502 <idle+0x6>`. Repeat it for core B and for
   modules, also ones that get their address when they are loaded. A name appears only while the memory really holds that function.
   `--trace-pc` and `--watch` then take names, and `--profile` logs the busiest functions.
+* Input scripts can wait instead of guessing a time: for a text on a UART, a picture, any change of the picture, a still picture, the
+  backlight, sound or silence (`wait uart "ready" 5s`, `wait screen menu.png 5s`), then go on relative to it (`+200ms tap a`). A wait that
+  doesn't come true in its time ends the run with the new exit status 7. The log says how long each took, such as from a key to
+  the changed picture.
+* A session in the window can be repeated exactly: `S` saves everything pressed so far as an input script, `--record FILE` writes it as you
+  go. Its first lines hold the command that plays it back, with the clock and settings of the run. Same instructions, same sound,
+  also when the computer was too slow while recording.
+* `--expect-text TEXT` and `--fail-text TEXT` make a run fail (exit status 7) when a UART never sends a text, or does.
+* The log says so when a picture is taken, or a script presses a key, while the screen is dark.
 * Is the computer fast enough? `C` in the window opens a panel: speed now and at its lowest, how fast it could go, how often it fell
   behind, gaps in the sound that come from the computer and not from the firmware, and changed timings. The status line turns red
   while it is too slow. `--host-report` logs the figures at the end, also without a window. The player's own times never depend on it.
@@ -38,6 +47,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Changed
 
+* A script that says `quit` runs until then when there is no `--until`; it ended after 10 s. Script lines with the same time run in the order
+  of the file. Events of the same moment inside the player have a fixed order, whatever a script has planned.
 * A buffered store to an address that doesn't exist is reported as on the device (MUNIX T31, T32): 5 cycles later, as an
   imprecise bus fault without the address, also when the next instructions are slow. `--late-bus-faults off` reports it at
   once with its address, as before. With ACTLR.DISDEFWBUF set, faults are precise, as on the device.

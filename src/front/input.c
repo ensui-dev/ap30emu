@@ -22,6 +22,17 @@
  *   8s   power_cut        the supply fails and comes back at once: RAM is lost, the firmware boots anew
  *   9s   dump out.png     panel picture (296x240 PNG)
  *   10s  quit
+ * Waiting instead of a time. A wait begins when the lines above it are done; times after it are written +T, from the moment
+ * it ended. The last word is the limit: when it passes, the run ends with exit status 7.
+ *   wait uart "ready" 5s      a text in what a UART sends, as the log shows it (uart1 ... : that one only), since the last wait
+ *   wait screen menu.png 5s   the panel shows this picture (296x240 PNG); its transparent pixels don't count. It can be
+ *                             one that this script dumps further up
+ *   wait change 1s            the picture is another one than before the last key or command
+ *   wait still 500ms 10s      the picture stays the same for 500 ms
+ *   wait lit 2s / dark 90s    the backlight is on / off
+ *   wait sound 5s             the DAC puts out something audible after the last key or command
+ *   wait silence 1s 300s      nothing audible for 1 s
+ *   +200ms tap a
  * When the firmware powers the player off, a headless run goes on if the script still presses Power or connects USB
  * power: that starts the player again, as on the device.
  */
@@ -32,6 +43,7 @@
 #include "../board/board.h"
 #include "../board/btmodule.h"
 #include "../board/panel.h"
+#include "../cpu/cpu.h"
 #include "../util/png.h"
 #include "../util/toml.h"
 
@@ -43,7 +55,8 @@ static const struct { const char *name, *help; } actions[A_COUNT] = {
     { "microsd", "microSD in/out" }, { "help", "this help" }, { "mask", "glass mask" }, { "lines", "outline lines" },
     { "status", "status line" }, { "computer", "is the computer fast enough?" },
     { "pause", "pause" }, { "screenshot", "screenshot (PNG)" },
-    { "record", "record the screen (animated GIF) on / off" }, { "save_state", "save state (quick slot)" },
+    { "record", "record the screen (animated GIF) on / off" },
+    { "save_session", "save what was pressed so far as a script" }, { "save_state", "save state (quick slot)" },
     { "load_state", "load state (quick slot)" }, { "quit", "quit" },
 };
 
@@ -84,7 +97,7 @@ void config_defaults(config_t *c)
         { A_WHEEL_DOWN, { "PageDown", "MouseWheelDown" } }, { A_VBUS, { "F5" } }, { A_HP35, { "F6" } },
         { A_HP44, { "F7" } }, { A_MICROSD, { "F8" } }, { A_HELP, { "F1" } }, { A_MASK, { "F2" } },
         { A_LINES, { "F3" } }, { A_STATUS, { "F4" } }, { A_COMPUTER, { "C" } }, { A_PAUSE, { "F9" } }, { A_SCREENSHOT, { "F12" } },
-        { A_RECORD, { "R" } }, { A_SAVE_STATE, { "F11" } },
+        { A_RECORD, { "R" } }, { A_SAVE_SESSION, { "S" } }, { A_SAVE_STATE, { "F11" } },
         { A_LOAD_STATE, { "F10" } }, { A_QUIT, { "Escape" } },
     };
     for (unsigned i = 0; i < sizeof d / sizeof d[0]; i++)
@@ -189,22 +202,47 @@ void config_write(const config_t *c, FILE *f)
 }
 
 /* ---- input scripts ------------------------------------------------------------------------- */
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_WAIT };
+enum { W_UART, W_SCREEN, W_CHANGE, W_STILL, W_LIT, W_DARK, W_SOUND, W_SILENCE, W_COUNT };
+static const char *const wait_name[W_COUNT] = { "uart", "screen", "change", "still", "lit", "dark", "sound", "silence" };
+#define PIXELS (SCREEN_W * SCREEN_H)
+#define TEXT_MAX 219
 
 typedef struct sitem {
     emu_time_t t;
     int kind, action, arg;
-    emu_time_t dur;                              /* S_BATTERY: ramp length (0 = a step) */
+    emu_time_t dur;                              /* S_BATTERY: ramp length (0 = a step); S_WAIT: the limit */
+    emu_time_t hold;                             /* S_WAIT still, silence: for how long */
+    unsigned part, line;                         /* the lines up to a wait are one part; a wait is its part's last item */
+    uint32_t *pic;                               /* S_WAIT screen */
     char path[220];                              /* as long as a word of the script */
 } sitem_t;
+
+typedef struct { char s[2 * TEXT_MAX + 2]; unsigned n; } textbuf_t;
 
 struct script {
     sitem_t *items;
     unsigned n, cap, next;
     event_t ev;
     soc_t *soc;
-    emu_time_t t0;
-    bool quit;
+    emu_time_t t0;                               /* the start, or the end of the last wait */
+    bool quit, end_quits;
+    /* waits */
+    unsigned waits, waited;
+    const sitem_t *w;                            /* this part's wait, already looked for before it begins */
+    bool waiting, seen, acted;                   /* seen: its text or change has come; acted: after a key or command */
+    event_t poll_ev;
+    emu_time_t wait_t0, seen_t, act_t, since;    /* act_t: the last command that isn't a release */
+    uint32_t ref[PIXELS], cur[PIXELS];           /* pictures */
+    uint64_t audible;
+    bool dark_said;
+    /* UART texts */
+    textbuf_t all[6], part[6];                   /* for the expectations; for the waits */
+    struct late { emu_time_t t; uint8_t port; char c; } late[4096];   /* came after a wait's text and before the wait's end: for the next one */
+    unsigned nlate;
+    struct expect { char *text; bool never, seen; } *ex;
+    unsigned nex;
+    char failed[400];
     event_t ramp_ev;                             /* battery ramp: 10 ms steps */
     emu_time_t ramp_t0, ramp_t1;
     unsigned ramp_from, ramp_to;
@@ -253,7 +291,49 @@ static void add(script_t *sc, sitem_t it)
 static int cmp_item(const void *a, const void *b)
 {
     const sitem_t *x = a, *y = b;
-    return x->t < y->t ? -1 : x->t > y->t ? 1 : 0;
+    if (x->part != y->part) return x->part < y->part ? -1 : 1;
+    if ((x->kind == S_WAIT) != (y->kind == S_WAIT)) return x->kind == S_WAIT ? 1 : -1;
+    return x->t != y->t ? (x->t < y->t ? -1 : 1) : x->line < y->line ? -1 : x->line > y->line;
+}
+
+/* what follows "wait" on a line; false = not understood, or *why says more */
+static bool parse_wait(const script_t *sc, sitem_t *it, char *p, const char **why)
+{
+    char what[16] = "", w[3][220] = { "", "", "" };
+    int used = 0;
+    if (sscanf(p, "%15s%n", what, &used) != 1) return false;
+    p += used;
+    int k = 0;
+    it->kind = S_WAIT;
+    it->arg = -1;
+    if (!strncmp(what, "uart", 4) && what[4] >= '0' && what[4] <= '5' && !what[5]) { it->arg = what[4] - '0'; what[4] = 0; }
+    while (k < W_COUNT && strcmp(what, wait_name[k])) k++;
+    if (k == W_COUNT) return false;
+    it->action = k;
+    if (k == W_UART) {
+        char *a = strchr(p, '"'), *b = a ? strrchr(p, '"') : 0;
+        if (!a || b <= a + 1 || strspn(p, " \t") != (size_t)(a - p) || b - a - 1 > TEXT_MAX) return false;
+        snprintf(it->path, sizeof it->path, "%.*s", (int)(b - a - 1), a + 1);
+        p = b + 1;
+    }
+    int n = sscanf(p, "%219s %219s %219s", w[0], w[1], w[2]), i = 0;
+    if (k == W_SCREEN) {
+        if (n < 1) return false;
+        memcpy(it->path, w[i], sizeof it->path);
+        i++;
+    } else if (k == W_STILL || k == W_SILENCE) {
+        if (n < 1 || !parse_time(w[i++], &it->hold) || !it->hold) return false;
+    }
+    if (n <= i) { *why = "a wait needs a limit, such as 5s, as its last word"; return false; }
+    if (n != i + 1 || !parse_time(w[i], &it->dur)) return false;
+    if (it->hold && it->dur < it->hold) { *why = "the limit is shorter than the time it has to stay so"; return false; }
+    if (k == W_SCREEN) {
+        if (!(it->pic = malloc(PIXELS * sizeof *it->pic))) return false;
+        for (unsigned j = 0; j < sc->n; j++)     /* written by this script: read when the wait begins */
+            if (sc->items[j].kind == S_DUMP && !strcmp(sc->items[j].path, it->path)) { it->arg = 1; return true; }
+        if ((*why = png_read(it->path, it->pic, SCREEN_W, SCREEN_H))) return false;
+    }
+    return true;
 }
 
 script_t *script_load(const char *path, char *err, int errlen)
@@ -263,15 +343,37 @@ script_t *script_load(const char *path, char *err, int errlen)
     script_t *sc = calloc(1, sizeof *sc);
     char line[300];
     int ln = 0;
+    unsigned part = 0;
+    emu_time_t last = 0;                         /* the latest time in this part */
     while (fgets(line, sizeof line, f)) {
         ln++;
-        char *hash = strchr(line, '#');
-        if (hash) *hash = 0;
+        const char *why = 0;
+        char first[8] = "";
+        (void)sscanf(line, "%7s", first);
+        bool wait = !strcmp(first, "wait"), quoted = false;
+        for (char *h = line; *h; h++) {
+            if (wait && *h == '"') quoted = !quoted;
+            if (*h == '#' && !quoted) { *h = 0; break; }
+        }
         char ts[32] = "", cmd[32] = "", a1[220] = "", a2[32] = "";
         int nf = sscanf(line, "%31s %31s %219s %31s", ts, cmd, a1, a2);
         if (nf <= 0) continue;
-        sitem_t it = { 0 };
-        if (nf < 2 || !parse_time(ts, &it.t)) goto bad;
+        sitem_t it = { .part = part, .line = (unsigned)ln };
+        if (wait) {
+            it.t = last;
+            bool ok = parse_wait(sc, &it, strstr(line, "wait") + 4, &why);
+            add(sc, it);                         /* first: script_free then frees its picture */
+            if (!ok) goto bad;
+            sc->waits++;
+            part++;
+            last = 0;
+            continue;
+        }
+        bool plus = ts[0] == '+';
+        if (nf >= 2 && !strcmp(cmd, "wait")) { why = "a wait has no time of its own: it begins when the lines above it are done"; goto bad; }
+        if (nf < 2 || !parse_time(ts + plus, &it.t)) goto bad;
+        if (part && !plus) { why = "after a wait, times count from its end: write +200ms"; goto bad; }
+        unsigned n0 = sc->n;
         if (!strcmp(cmd, "press") || !strcmp(cmd, "release") || !strcmp(cmd, "tap")) {
             int a = action_from_name(a1);
             if (a < 0 || a > A_POWER) goto bad;
@@ -297,9 +399,9 @@ script_t *script_load(const char *path, char *err, int errlen)
             timing_defaults(scratch);
             if (nf < 4 || strlen(a1) + strlen(a2) + 2 > sizeof it.path) goto bad;
             if (timing_set(scratch, a1, a2, err, errlen)) {
-                char why[200];
-                snprintf(why, sizeof why, "%s", err);
-                snprintf(err, (size_t)errlen, "%s:%d: %s", path, ln, why);
+                char said[200];
+                snprintf(said, sizeof said, "%s", err);
+                snprintf(err, (size_t)errlen, "%s:%d: %s", path, ln, said);
                 fclose(f);
                 script_free(sc);
                 return 0;
@@ -325,10 +427,10 @@ script_t *script_load(const char *path, char *err, int errlen)
                 it.action = !strcmp(a1, "no_start");
                 it.arg = (int)n;
                 add(sc, it);
-                continue;
+                goto added;
             }
             bool sd = !strcmp(cmd, "microsd"), hang = sd && !strcmp(a1, "hang"), ok = sd && !strcmp(a1, "ok");
-            if (sd && !strcmp(a1, "swap")) { it.kind = S_SWAP; add(sc, it); continue; }
+            if (sd && !strcmp(a1, "swap")) { it.kind = S_SWAP; add(sc, it); goto added; }
             if (strcmp(a1, "on") && strcmp(a1, "off") && !hang && !ok) goto bad;
             it.kind = hang || ok ? S_HANG : S_SET;
             it.action = action_from_name(cmd);
@@ -370,9 +472,13 @@ script_t *script_load(const char *path, char *err, int errlen)
         } else {
             goto bad;
         }
+added:
+        for (; n0 < sc->n; n0++) if (sc->items[n0].t > last) last = sc->items[n0].t;
         continue;
 bad:
-        snprintf(err, (size_t)errlen, "%s:%d: not understood: %s", path, ln, line);
+        if (why) snprintf(err, (size_t)errlen, "%s:%d: %s%s%s", path, ln, it.kind == S_WAIT && it.pic ? it.path : "",
+                          it.kind == S_WAIT && it.pic ? ": " : "", why);
+        else snprintf(err, (size_t)errlen, "%s:%d: not understood: %s", path, ln, line);
         fclose(f);
         script_free(sc);
         return 0;
@@ -398,7 +504,14 @@ static void run_item(script_t *sc, const sitem_t *it)
     soc_t *s = sc->soc;
     board_t *b = s->board;
     switch (it->kind) {
-    case S_PRESS: board_key(b, (ap30_key_t)it->action, true); break;
+    case S_PRESS:
+        if (board_backlight(b)) sc->dark_said = false;
+        else if (it->action != A_POWER && !sc->dark_said && !board_powered_off(b)) {
+            emu_log(s->emu, LOG_INFO, "script: %s pressed while the screen is dark", action_name((action_t)it->action));
+            sc->dark_said = true;
+        }
+        board_key(b, (ap30_key_t)it->action, true);
+        break;
     case S_RELEASE: board_key(b, (ap30_key_t)it->action, false); break;
     case S_WHEEL: board_wheel_timed(b, it->arg, it->dur); break;
     case S_SET:
@@ -441,7 +554,7 @@ static void run_item(script_t *sc, const sitem_t *it)
         static uint32_t frame[SCREEN_W * SCREEN_H];
         board_render(b, emu_now(s->emu), frame);
         if (png_write(it->path, frame, SCREEN_W, SCREEN_H)) emu_log(s->emu, LOG_ERR, "script: cannot write %s", it->path);
-        else emu_log(s->emu, LOG_INFO, "script: frame written to %s", it->path);
+        else emu_log(s->emu, LOG_INFO, "script: frame written to %s%s", it->path, board_backlight(b) ? "" : " (the screen is dark: this is the panel's memory)");
         break;
     }
     case S_QUIT: sc->quit = true; s->emu->stop = true; break;
@@ -469,25 +582,291 @@ static void run_item(script_t *sc, const sitem_t *it)
     }
 }
 
+/* ---- waits ------------------------------------------------------------------------------------- */
+static void picture(script_t *sc, uint32_t *to) { board_render(sc->soc->board, emu_now(sc->soc->emu), to); }
+
+static void wait_char(script_t *sc, unsigned port, char c, emu_time_t t);
+static void part_begin(script_t *sc)             /* sc->next is its first item */
+{
+    emu_time_t now = emu_now(sc->soc->emu);
+    sc->t0 = sc->act_t = now;
+    sc->waiting = sc->seen = sc->acted = false;
+    memset(sc->part, 0, sizeof sc->part);
+    unsigned i = sc->next;
+    while (i < sc->n && sc->items[i].kind != S_WAIT) i++;
+    sc->w = i < sc->n ? &sc->items[i] : 0;
+    if (sc->w && sc->w->action == W_CHANGE) picture(sc, sc->ref);
+    board_audio_frames(sc->soc->board, &sc->audible);
+    unsigned n = sc->nlate;                      /* read faster than it is refilled */
+    sc->nlate = 0;
+    for (i = 0; i < n; i++) wait_char(sc, sc->late[i].port, sc->late[i].c, sc->late[i].t);
+}
+
+static void before_item(script_t *sc, const sitem_t *it)
+{
+    if (it->kind == S_RELEASE || it->kind == S_DUMP || !sc->w) return;
+    sc->act_t = emu_now(sc->soc->emu);
+    sc->acted = true;
+    if (sc->w->action == W_CHANGE) {             /* looked for at once: a tap's release, and so the wait, comes later */
+        picture(sc, sc->ref);
+        sc->seen = false;
+        event_schedule(sc->soc->emu, &sc->poll_ev, board_next_pass_end(sc->soc->board, sc->act_t + 1));
+    }
+    board_audio_frames(sc->soc->board, &sc->audible);
+}
+
+static void stop_failed(script_t *sc)
+{
+    emu_log(sc->soc->emu, LOG_ERR, "%s", sc->failed);
+    sc->quit = true;
+    sc->soc->emu->stop = true;
+    emu_shrink_step(sc->soc->emu, sc->soc->emu->cur_core ? core_now(sc->soc->emu->cur_core) : sc->soc->emu->now);
+}
+
+static const char *wait_text(const sitem_t *w, char *s, size_t n)
+{
+    double hold = (double)w->hold / (double)PS_PER_S;
+    if (w->action == W_UART) snprintf(s, n, "uart \"%s\"", w->path);
+    else if (w->action == W_SCREEN) snprintf(s, n, "screen %s", w->path);
+    else if (w->hold) snprintf(s, n, "%s %g s", wait_name[w->action], hold);
+    else snprintf(s, n, "%s", wait_name[w->action]);
+    return s;
+}
+
+/* is it so now? *found: since when */
+static bool wait_true(script_t *sc, emu_time_t *found)
+{
+    const sitem_t *w = sc->w;
+    board_t *b = sc->soc->board;
+    emu_time_t now = emu_now(sc->soc->emu);
+    uint64_t a;
+    *found = now;
+    switch (w->action) {
+    case W_UART: *found = sc->seen_t; return sc->seen;
+    case W_LIT: return !board_powered_off(b) && board_backlight(b) > 0;
+    case W_DARK: return board_powered_off(b) || !board_backlight(b);
+    case W_SOUND: board_audio_frames(b, &a); return a != sc->audible;
+    case W_SILENCE:
+        board_audio_frames(b, &a);
+        if (a != sc->audible) { sc->audible = a; sc->since = now; }
+        *found = sc->since;
+        return now - sc->since >= w->hold;
+    case W_SCREEN:
+        picture(sc, sc->cur);
+        for (unsigned i = 0; i < PIXELS; i++)
+            if (w->pic[i] >> 31 && (w->pic[i] ^ sc->cur[i]) & 0xFFFFFF) return false;
+        return true;
+    case W_CHANGE:
+        if (!sc->seen) {
+            picture(sc, sc->cur);
+            sc->seen = memcmp(sc->cur, sc->ref, PIXELS * sizeof *sc->cur) != 0;
+            sc->seen_t = now;
+        }
+        *found = sc->seen_t;
+        return sc->seen;
+    default:
+        picture(sc, sc->cur);
+        if (memcmp(sc->cur, sc->ref, PIXELS * sizeof *sc->cur)) {
+            memcpy(sc->ref, sc->cur, PIXELS * sizeof *sc->cur);
+            sc->since = now;
+        }
+        *found = sc->since;
+        return now - sc->since >= w->hold;
+    }
+}
+
+static void wait_failed(script_t *sc)
+{
+    const sitem_t *w = sc->w;
+    char t[300], more[120] = "";
+    if (w->action == W_SCREEN) {                 /* where it differs */
+        unsigned n = 0, x0 = SCREEN_W, x1 = 0, y0 = SCREEN_H, y1 = 0;
+        for (unsigned i = 0; i < PIXELS; i++)
+            if (w->pic[i] >> 31 && (w->pic[i] ^ sc->cur[i]) & 0xFFFFFF) {
+                unsigned x = i % SCREEN_W, y = i / SCREEN_W;
+                n++;
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+        snprintf(more, sizeof more, ": %u pixels differ, in x %u to %u, y %u to %u", n, x0, x1, y0, y1);
+    } else if (w->action != W_UART && w->action != W_LIT && w->action != W_DARK && w->action != W_SOUND && w->action != W_SILENCE &&
+               !board_backlight(sc->soc->board)) snprintf(more, sizeof more, ": the screen is dark");
+    snprintf(sc->failed, sizeof sc->failed, "script: line %u: waited %g s for %s, in vain%s", w->line,
+             (double)w->dur / (double)PS_PER_S, wait_text(w, t, sizeof t), more);
+    stop_failed(sc);
+}
+
+static void script_tick(emu_t *e, void *arg);
+static void poll_tick(emu_t *e, void *arg)       /* while waiting */
+{
+    script_t *sc = arg;
+    const sitem_t *w = sc->w;
+    emu_time_t found, end = sc->wait_t0 + w->dur;
+    if (!sc->waiting) {                          /* a change, before its wait begins */
+        if (!wait_true(sc, &found)) event_schedule(e, &sc->poll_ev, board_next_pass_end(sc->soc->board, e->now + 1));
+        return;
+    }
+    if (wait_true(sc, &found)) {
+        char t[300];
+        emu_log(e, LOG_INFO, "script: line %u: %s, %.6f s after %s", w->line, wait_text(w, t, sizeof t),
+                found > sc->act_t ? (double)(found - sc->act_t) / (double)PS_PER_S : 0.0,
+                sc->acted ? "the last key or command" : sc->waited ? "the wait before" : "the start");
+        event_cancel(e, &sc->poll_ev);
+        sc->waited++;
+        sc->next++;
+        part_begin(sc);
+        script_tick(e, sc);
+        return;
+    }
+    if (e->now >= end) { wait_failed(sc); return; }
+    if (w->action == W_UART) { event_schedule(e, &sc->poll_ev, end); return; }    /* or when the text comes */
+    bool pic = w->action == W_SCREEN || w->action == W_CHANGE || w->action == W_STILL;
+    emu_time_t next = pic ? board_next_pass_end(sc->soc->board, e->now + 1) : e->now + PS_PER_MS;    /* whole pictures */
+    if (w->hold && sc->since + w->hold < next) next = sc->since + w->hold;
+    event_schedule(e, &sc->poll_ev, next < end ? next : end);
+}
+
+static void text_add(textbuf_t *b, char c)
+{
+    if (c == '\n') { b->n = 0; return; }
+    if (b->n == sizeof b->s) { memmove(b->s, b->s + b->n - TEXT_MAX, TEXT_MAX); b->n = TEXT_MAX; }
+    b->s[b->n++] = c;
+}
+
+static bool text_ends(const textbuf_t *b, const char *with)
+{
+    size_t l = strlen(with);
+    return l <= b->n && !memcmp(b->s + b->n - l, with, l);
+}
+
+static void wait_char(script_t *sc, unsigned port, char c, emu_time_t t)
+{
+    const sitem_t *w = sc->w;
+    if (!w || w->action != W_UART) return;
+    if (sc->seen) {
+        if (sc->nlate < sizeof sc->late / sizeof sc->late[0]) sc->late[sc->nlate++] = (struct late){ t, (uint8_t)port, c };
+        return;
+    }
+    text_add(&sc->part[port], c);
+    if (c == '\n' || (w->arg >= 0 && w->arg != (int)port) || !text_ends(&sc->part[port], w->path)) return;
+    sc->seen = true;
+    sc->seen_t = t;
+    if (sc->waiting) event_schedule(sc->soc->emu, &sc->poll_ev, t);
+}
+
+static void script_text(void *arg, unsigned port, const char *s)
+{
+    script_t *sc = arg;
+    emu_t *e = sc->soc->emu;
+    emu_time_t t = e->cur_core ? core_now(e->cur_core) : e->now;
+    for (; *s && port < 6; s++) {
+        wait_char(sc, port, *s, t);
+        if (!sc->nex) continue;
+        text_add(&sc->all[port], *s);
+        for (unsigned i = 0; i < sc->nex && *s != '\n'; i++) {
+            struct expect *x = &sc->ex[i];
+            if (x->seen || !text_ends(&sc->all[port], x->text)) continue;
+            x->seen = true;
+            if (x->never && !sc->failed[0]) {
+                snprintf(sc->failed, sizeof sc->failed, "expectation: uart%u sent \"%s\" (--fail-text)", port, x->text);
+                stop_failed(sc);
+            }
+        }
+    }
+}
+
 static void script_tick(emu_t *e, void *arg)
 {
     script_t *sc = arg;
-    while (sc->next < sc->n && sc->t0 + sc->items[sc->next].t <= e->now + 1)
-        run_item(sc, &sc->items[sc->next++]);
+    while (sc->next < sc->n && sc->t0 + sc->items[sc->next].t <= e->now + 1) {
+        const sitem_t *it = &sc->items[sc->next];
+        if (it->kind == S_WAIT) {
+            sc->waiting = true;
+            event_cancel(e, &sc->poll_ev);
+            sc->wait_t0 = sc->since = e->now;
+            if (it->action == W_STILL) picture(sc, sc->ref);
+            const char *bad = it->action == W_SCREEN && it->arg == 1 ? png_read(it->path, it->pic, SCREEN_W, SCREEN_H) : 0;
+            if (bad) {
+                snprintf(sc->failed, sizeof sc->failed, "script: line %u: %s: %s", it->line, it->path, bad);
+                stop_failed(sc);
+                return;
+            }
+            poll_tick(e, sc);
+            return;
+        }
+        before_item(sc, it);
+        run_item(sc, it);
+        sc->next++;
+    }
     if (sc->next < sc->n)
         event_schedule(e, &sc->ev, sc->t0 + sc->items[sc->next].t);
+    else if (sc->end_quits && !sc->quit) {
+        emu_log(e, LOG_INFO, "script: done");
+        sc->quit = e->stop = true;
+    }
 }
 
 void script_start(script_t *sc, soc_t *s)
 {
     sc->soc = s;
-    sc->t0 = emu_now(s->emu);
     sc->next = 0;
     event_init(&sc->ev, script_tick, sc);
     event_host(&sc->ev);                         /* not part of save states */
+    event_init(&sc->poll_ev, poll_tick, sc);
+    event_host(&sc->poll_ev);
     event_init(&sc->ramp_ev, ramp_tick, sc);
     event_host(&sc->ramp_ev);
+    part_begin(sc);
+    if (sc->waits || sc->nex) {
+        s->emu->uart_text = script_text;
+        s->emu->uart_text_arg = sc;
+    }
     if (sc->n) event_schedule(s->emu, &sc->ev, sc->t0 + sc->items[0].t);
+}
+
+script_t *script_empty(void) { return calloc(1, sizeof(script_t)); }
+bool script_decides_end(const script_t *sc)
+{
+    for (unsigned i = 0; sc && i < sc->n; i++)
+        if (sc->items[i].kind == S_WAIT || sc->items[i].kind == S_QUIT) return true;
+    return false;
+}
+void script_end_quits(script_t *sc) { sc->end_quits = true; }
+
+bool script_expect(script_t *sc, const char *text, bool never)
+{
+    struct expect *x = *text && strlen(text) <= TEXT_MAX ? realloc(sc->ex, (sc->nex + 1) * sizeof *x) : 0;
+    if (!x) return false;
+    sc->ex = x;
+    x[sc->nex] = (struct expect){ .text = malloc(strlen(text) + 1), .never = never };
+    if (!x[sc->nex].text) return false;
+    strcpy(x[sc->nex++].text, text);
+    return true;
+}
+
+bool script_verdict(const script_t *sc, emu_t *e)
+{
+    if (!sc || (!sc->waits && !sc->nex)) return true;
+    bool ok = !sc->failed[0];
+    unsigned texts = 0;
+    if (ok && sc->waited < sc->waits) {
+        const sitem_t *w = sc->w;
+        char t[300];
+        emu_log(e, LOG_ERR, "script: the run ended before the wait in line %u (%s) was over", w ? w->line : 0, w ? wait_text(w, t, sizeof t) : "?");
+        ok = false;
+    }
+    for (unsigned i = 0; i < sc->nex; i++) {
+        if (sc->ex[i].never) continue;
+        texts += sc->ex[i].seen;
+        if (sc->ex[i].seen) continue;
+        emu_log(e, LOG_ERR, "expectation: no UART sent \"%s\" (--expect-text)", sc->ex[i].text);
+        ok = false;
+    }
+    emu_log(e, ok ? LOG_INFO : LOG_ERR, "verdict: %s (%u of %u waits, %u expected texts%s)", ok ? "passed" : "FAILED", sc->waited, sc->waits,
+            texts, sc->failed[0] ? "; the reason is above" : "");
+    return ok;
 }
 
 bool script_quit_requested(const script_t *sc) { return sc && sc->quit; }
@@ -505,6 +884,9 @@ bool script_powers_on(const script_t *sc)
 void script_free(script_t *sc)
 {
     if (!sc) return;
+    for (unsigned i = 0; i < sc->n; i++) free(sc->items[i].pic);
+    for (unsigned i = 0; i < sc->nex; i++) free(sc->ex[i].text);
+    free(sc->ex);
     free(sc->items);
     free(sc);
 }
