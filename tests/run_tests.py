@@ -3203,6 +3203,26 @@ class Experiment(unittest.TestCase):
             self.assertEqual(p.returncode, 1, p.stdout)
             self.assertIn("experiment.py: ", p.stderr)
 
+    def test_faults(self):
+        # the DAC's I2C bus is never used, a hung ADC conversion isn't in the list; the firmware's three conversions take 39 us
+        with tempfile.TemporaryDirectory() as d:
+            sc = os.path.join(d, "in.txt")
+            for script, code, says in (("1ms FAULT  # here\n9ms quit\n", 7, "3 faults: 0 passed, 1 failed, 1 left no trace, 1 not tried"),
+                                       ("9ms quit\n", 1, "TIME FAULT"), ("1ms FAULT\n2ms FAULT\n", 1, "TIME FAULT"),
+                                       ("1ms no such line\n1ms FAULT\n", 1, "exit status 1")):
+                with open(sc, "w") as f:
+                    f.write(script)
+                p = self.tool("faults", "--only", "^(i2c1 nak|dmac1 5 stall 100ms)$", "--add", "reset", "--jobs", "2",
+                              extra=("--input", sc, "--expect", "run.resets == 0"))
+                self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                self.assertIn(says, p.stdout + p.stderr)
+                with open(sc) as f:
+                    self.assertEqual(f.read(), script)
+            p = self.tool("faults", extra=())
+            self.assertEqual((p.returncode, "needs an --input script" in p.stderr), (1, True), p.stderr)
+            p = self.tool("faults", "--only", "xyz", extra=("--input", sc))
+            self.assertEqual(p.returncode, 1, p.stdout)
+
 
 class Recorded(unittest.TestCase):
     """--record and S in the window (src/front/session.c): the script repeats the run exactly"""

@@ -7,10 +7,11 @@
     experiment.py limit NAME GOOD BAD         [options] -- ...    where between these does it start to fail?
     experiment.py suspects [--factor 3]       [options] -- ...    each timing the run uses, slower, one at a time
     experiment.py guesses                     [options] -- ...    does the result depend on a value nobody has measured?
+    experiment.py faults                      [options] -- ...    one hardware fault at a time, where the --input script says FAULT
 
 NAME and VALUE as for ap30emu --set (storage.microsd.read, 5ms, x3). A run passes if ap30emu ends with exit status 0 and fails
-with 7: a missed `wait`, --expect, --expect-text or --fail-text. Any other status stops the experiment.
-Exit status: 0 = done, 1 = something went wrong, 7 = suspects or guesses found a timing that changes the verdict."""
+with 7: a missed `wait`, --expect, --expect-text or --fail-text. Any other status stops the experiment, except when a fault causes it.
+Exit status: 0 = done, 1 = something went wrong, 7 = suspects, guesses or faults found something that changes the verdict."""
 import argparse
 import concurrent.futures
 import json
@@ -30,6 +31,10 @@ OTHER = {
     "storage.internal.write_pause_seed": [],
     "storage.microsd.write_pause_seed": [],
 }
+SHOW_FAULTS = ["sound.gaps", "sound.time", "run.resets", "run.hardware_warnings"]
+LINES = ["dmac1", "dmac2", "microsd", "internal", "usb", "adc", "i2s1"]
+FAULTS = (["irq %s %s" % (n, w) for n in LINES for w in ("lose", "late 100ms", "raise")] + ["dmac1 %d stall 100ms" % c for c in range(6)] +
+          ["dmac2 %d stall 100ms" % c for c in range(2)] + ["i2c0 nak", "i2c1 nak", "microsd bad_crc", "microsd no_start"])
 UNITS = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0}
 
 
@@ -38,8 +43,9 @@ class Trouble(Exception):
 
 
 class Result:
-    def __init__(self, sets, status, report):
-        self.sets, self.ok, self.figures, self.timings = sets, status == 0, report["figures"], report["timings"]
+    def __init__(self, sets, status, report, log=""):
+        self.sets, self.status, self.ok, self.log = sets, status, status == 0, log
+        self.figures, self.timings = report.get("figures", {}), report.get("timings", {})
 
 
 def number(text):
@@ -68,7 +74,7 @@ class Bench:
     def line(self, sets):
         return self.command + [a for s in sets for a in ("--set", s)]
 
-    def run(self, sets):
+    def run(self, sets, any_status=False):
         fd, path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
         try:
@@ -77,10 +83,14 @@ class Bench:
                                    stderr=subprocess.PIPE, text=True, errors="replace", timeout=self.timeout)
             except subprocess.TimeoutExpired:
                 raise Trouble("no end after %g s: %s" % (self.timeout, shlex.join(self.line(sets)))) from None
+            if any_status and p.returncode > 1:       # 1: the command itself is wrong
+                with open(path) as f:
+                    said = f.read()
+                return Result(sets, p.returncode, json.loads(said) if said else {}, p.stderr)
             if p.returncode not in (0, 7):
                 raise Trouble("exit status %d: %s\n%s" % (p.returncode, shlex.join(self.line(sets)), p.stderr[-1500:]))
             with open(path) as f:
-                return Result(sets, p.returncode, json.load(f))
+                return Result(sets, p.returncode, json.load(f), p.stderr)
         finally:
             os.unlink(path)
 
@@ -109,8 +119,9 @@ def header(show, width):
     print("%-*s %-6s %s" % (width, "", "", " ".join("%-14s" % s for s in show)))
 
 
-def row(label, r, show, width):
-    print("%-*s %-6s %s" % (width, label, "ok" if r.ok else "FAILS", " ".join("%-14s" % shown(s, r.figures[s]) for s in show)), flush=True)
+def row(label, r, show, width, verdict=None, note=""):
+    cells = " ".join("%-*s" % (max(14, len(s)), shown(s, r.figures.get(s))) for s in show)
+    print(("%-*s %-6s %s %s" % (width, label, verdict or ("ok" if r.ok else "FAILS"), cells, note)).rstrip(), flush=True)
 
 
 def ap30(bench):
@@ -217,6 +228,66 @@ def guesses(bench, a):
     return code
 
 
+def faults(bench, a):
+    where = [i + 1 for i, v in enumerate(bench.command[:-1]) if v == "--input"]
+    if len(where) != 1:
+        raise Trouble("faults needs an --input script in the command")
+    with open(bench.command[where[0]]) as f:
+        script = f.read().splitlines()
+    marks = [i for i, s in enumerate(script) if s.split("#")[0].split()[1:] == ["FAULT"]]
+    if len(marks) != 1:
+        raise Trouble("%s: one line has to be `TIME FAULT` or `+TIME FAULT`, where the fault goes" % bench.command[where[0]])
+    when = script[marks[0]].split()[0]
+    try:
+        tries = [s for s in FAULTS if re.search(a.only, s)] + (a.add or [])
+    except re.error as e:
+        raise Trouble("--only: %s" % e) from None
+    if not tries:
+        raise Trouble("--only %s leaves no fault" % a.only)
+
+    with tempfile.TemporaryDirectory() as d:
+        def one(i, fault):
+            path = os.path.join(d, "%d.txt" % i)
+            with open(path, "w") as f:
+                f.write("\n".join(script[:marks[0]] + ["%s %s" % (when, fault)] + script[marks[0] + 1:]) + "\n")
+            command = list(bench.command)
+            command[where[0]] = path
+            return Bench(command, 1, bench.timeout).run([], any_status=i > 0)
+
+        width = max(len(s) for s in tries) + 1
+        header(a.show, width)
+        base = one(0, "irq dmac1 lose 0")            # changes nothing, but keeps the script's times
+        row("no fault", base, a.show, width)
+        if not base.ok:
+            raise Trouble("the run fails without a fault, too")
+        bad, idle, same = [], 0, 0
+        with concurrent.futures.ThreadPoolExecutor(bench.jobs) as pool:
+            todo = [pool.submit(one, i + 1, s) for i, s in enumerate(tries)]
+            try:
+                for s, t in zip(tries, todo):
+                    r = t.result()
+                    missed = ("never came" in r.log and "as the script asked" not in r.log) or "without a cause: no core" in r.log
+                    if r.ok and missed:
+                        idle += 1
+                        row(s, r, a.show, width, "-", "not tried: it never came")
+                    elif r.ok:
+                        same += r.figures == base.figures
+                        row(s, r, a.show, width, note="no trace: perhaps nothing was there to hit" if r.figures == base.figures else "")
+                    else:
+                        bad.append(s)
+                        row(s, r, a.show, width, "FAILS" if r.status == 7 else "exit %d" % r.status)
+            finally:
+                for t in todo:
+                    t.cancel()
+    print("\n%d faults: %d passed, %d failed, %d left no trace, %d not tried" %
+          (len(tries), len(tries) - len(bad) - idle - same, len(bad), same, idle))
+    for s in bad:
+        print("fails with: %s %s" % (when, s))
+    if bad:
+        print("Repeat one: put its line into the script in place of FAULT.")
+    return 7 if bad else 0
+
+
 def main():
     argv = sys.argv[1:]
     command = []
@@ -240,19 +311,22 @@ def main():
     s = sub.add_parser("suspects", parents=[common])
     s.add_argument("--factor", type=float, default=3)
     sub.add_parser("guesses", parents=[common])
+    s = sub.add_parser("faults", parents=[common])
+    s.add_argument("--only", default="", metavar="REGEX", help="only the faults that match, such as 'dmac1|i2c'")
+    s.add_argument("--add", action="append", metavar="LINE", help="one more, as in a script without its time: 'irq dmac1 lose 5'; repeatable")
     a = p.parse_args(argv)
     if not command:
         p.error("the ap30emu command goes behind --")
     if a.jobs < 1:
         p.error("--jobs: at least 1")
-    a.show = a.show or SHOW
+    a.show = a.show or (SHOW_FAULTS if a.what == "faults" else SHOW)
     bench = Bench(command, a.jobs, a.timeout)
     try:
         listed = subprocess.run([command[0], "--expect", "list"], capture_output=True, text=True, timeout=60).stdout
         for f in a.show:
             if not re.search(r"^  %s " % re.escape(f), listed, re.M):
                 raise Trouble("no figure %s; ap30emu --expect list shows them" % f)
-        return {"sweep": sweep, "limit": limit, "suspects": suspects, "guesses": guesses}[a.what](bench, a)
+        return {"sweep": sweep, "limit": limit, "suspects": suspects, "guesses": guesses, "faults": faults}[a.what](bench, a)
     except (Trouble, OSError) as e:
         print("experiment.py: %s" % e, file=sys.stderr)
         return 1
