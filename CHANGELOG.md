@@ -17,6 +17,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   a group (`--set storage.microsd.write=20ms`, `--set storage=x2`), `--timing` takes a preset (`ideal`, `slow-card`, `flash-pauses`),
   the configuration has a `[timing]` section, and `set` in an input script changes one during the run. A run that isn't on the
   AP30's timing says so in the log and in the window's title.
+* Debugging with GDB: `--gdb PORT`, then `target remote :PORT`. Both cores as threads, breakpoints (in the boot ROM too), watchpoints that
+  also see DMA, single steps, memory and registers, reset. `--gdb-wait` holds the player until GDB continues; `-s` and `-S` as in QEMU.
+  Emulated time stands still while the cores are stopped, so a run with stops is the same run as one without.
 * Is the computer fast enough? `C` in the window opens a panel: speed now and at its lowest, how fast it could go, how often it fell
   behind, gaps in the sound that come from the computer and not from the firmware, and changed timings. The status line turns red
   while it is too slow. `--host-report` logs the figures at the end, also without a window. The player's own times never depend on it.

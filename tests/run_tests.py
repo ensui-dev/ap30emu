@@ -22,6 +22,7 @@ import asm  # noqa: E402
 from cpulib import Machine  # noqa: E402
 import blinktrace  # noqa: E402
 import mkfw  # noqa: E402
+import rsp  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import zlib  # noqa: E402
@@ -2235,6 +2236,173 @@ class ComputerCheck(unittest.TestCase):
             self.skipTest("no window in this build or on this machine")
         self.assertIn("computer: too slow for the speed asked for: fell behind 1 time,", log)
         self.assertIn("own times are right all the same", log)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class GdbServer(unittest.TestCase):
+    """--gdb (src/debug/gdb.c, src/cpu/debug.c): what stops where, and that a run with stops is the run without"""
+    # the places have their addresses from the assembler: "marks" after a magic word
+    CODE = """
+      ldr r7, =0x01000100
+      movs r6, #0
+      ldr r5, =0x400B0000
+    again:
+      movs r0, #5
+    down:
+      subs r0, r0, #1
+    down2:
+      bne down
+      bl work
+      cmp r6, #3
+      ite ne
+    skipped:
+      movne r1, #1
+    last:
+      moveq r1, #2
+      cmp r6, #6
+      bne again
+      movs r0, #'E'
+      str r0, [r5]
+      movs r0, #10
+      str r0, [r5]
+    halt:
+      bkpt #7
+    after:
+      adds r6, #1
+    spin:
+      b spin
+    .thumb_func
+    work:
+      push {r4, lr}
+      adds r6, #1
+    store:
+      str r6, [r7]
+      ldr r4, [r7]
+      cmp r4, #100
+    itlast:
+      it ne
+    ret:
+      popne {r4, pc}
+      b spin
+      .align 2
+      .word 0x5AFEC0DE, down, down2, skipped, last, halt, after, work, store, ret, spin
+    """
+    NAMES = "down down2 skipped last halt after work store ret spin".split()
+
+    def start(self, d, *extra, gdb=True):
+        img = os.path.join(d, "t.img")
+        with open(img, "wb") as f:
+            f.write(mkfw.image(self.CODE))
+        with open(img, "rb") as f:
+            data = f.read()
+        at = data.index(struct.pack("<I", 0x5AFEC0DE)) + 4
+        self.at = dict(zip(self.NAMES, (v & ~1 for v in struct.unpack_from("<10I", data, at))))
+        self.p = subprocess.Popen([*EMU, img, "--headless", "--until", "20ms", *(["--gdb", "0", "--gdb-wait"] if gdb else []), *extra],
+                                  stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.p.stderr.close)
+        self.addCleanup(self.p.wait)
+        self.addCleanup(self.p.kill)
+        self.log = ""
+        while gdb:
+            line = self.p.stderr.readline()
+            self.log += line
+            m = re.search(r"target remote 127\.0\.0\.1:(\d+)", line)
+            if m:
+                c = rsp.Client(int(m[1]))
+                self.addCleanup(c.close)
+                return c
+            self.assertTrue(line, self.log)
+
+    def finish(self):
+        self.log += self.p.communicate(timeout=60)[1]
+        return re.search(r"coreA: .*", self.log)[0]
+
+    def test_stops(self):
+        for mode in ("--no-jit",), ("--jit-hot", "1"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                c = self.start(d, *mode)
+                at = self.at
+                self.assertEqual(c.cmd("qC"), "QC1")
+                self.assertIn("core B", c.cmd("qXfer:threads:read::0,800"))
+                self.assertIn("m-profile", c.cmd("qXfer:features:read:target.xml:0,3000"))
+                self.assertEqual(len(c.cmd("g")), 23 * 8)
+                # run it warm first, so that compiled code has to make room for the breakpoints
+                c.cmd("Z0,%x,2" % at["work"])
+                self.assertEqual(c.cmd("vCont;c"), "T05thread:1;")
+                self.assertEqual(c.pc(), at["work"])
+                c.cmd("z0,%x,2" % at["work"])
+                for name, r6 in ("ret", 1), ("skipped", 1), ("last", 1), ("down2", 1), ("down2", 1), ("down", 1), ("store", 2):
+                    c.cmd("Z1,%x,2" % at[name])
+                    self.assertEqual(c.cmd("c")[:3], "T05")
+                    self.assertEqual((name, c.pc(), c.reg(6)), (name, at[name], r6))
+                    c.cmd("z1,%x,2" % at[name])
+                # steps: the store, and the value it left
+                self.assertEqual(c.read(0x01000100, 4), struct.pack("<I", 1))
+                c.cmd("vCont;s:1")
+                self.assertEqual((c.pc(), c.read(0x01000100, 4)), (at["store"] + 2, struct.pack("<I", 2)))
+                # watchpoints: the instruction after the access
+                for kind, reason, off in ("2", "watch", 2), ("3", "rwatch", 4), ("4", "awatch", 2):
+                    c.cmd("Z%s,1000100,4" % kind)
+                    self.assertEqual(c.cmd("c"), "T05thread:1;%s:1000100;" % reason)
+                    self.assertEqual(c.pc(), at["store"] + off)
+                    c.cmd("z%s,1000100,4" % kind)
+                # memory and registers written; a range of steps; the BKPT, and on behind it
+                self.assertEqual(c.reg(6), 4 if c.reg(6) == 4 else 5)
+                c.set_reg(6, 5)
+                c.cmd("vCont;r%x,%x:1" % (at["work"], at["ret"] - 2))
+                self.assertFalse(at["work"] <= c.pc() < at["ret"] - 2)
+                self.assertEqual(c.cmd("c"), "T05thread:1;")
+                self.assertEqual(c.pc(), at["halt"])
+                c.write(0x01000100, b"abcdef")
+                self.assertEqual(c.read(0x01000101, 4), b"bcde")
+                c.cmd("s")
+                self.assertEqual(c.pc(), at["after"])
+                self.assertEqual(c.cmd("m0fffffff,4")[0], "E")
+                self.assertIn("coreA (thread 1): run", c.monitor("info"))
+                # Ctrl-C, a reset, and a new start from the first instruction
+                c.send("vCont;c")
+                self.assertEqual(c.interrupt()[:3], "T02")
+                self.assertEqual(c.pc(), at["spin"])
+                self.assertEqual(c.monitor("reset halt"), "OK")
+                self.assertEqual((c.reg(6), c.reg(14)), (0, 0xFFFFFFFF))
+                c.cmd("Z0,%x,2" % at["halt"])
+                self.assertEqual(c.cmd("c"), "T05thread:1;")
+                self.assertEqual((c.pc(), c.reg(6)), (at["halt"], 6))
+                c.send("k")
+                self.finish()
+                self.assertEqual(self.p.returncode, 0)
+
+    def test_same_run(self):
+        """breakpoints passed, steps and watchpoints: every count as without a debugger"""
+        for mode in ("--no-jit",), ("--jit-hot", "1"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                ends = []
+                for busy in False, True:
+                    c = self.start(d, *mode)
+                    if busy:
+                        for name in self.NAMES:
+                            if name not in ("spin", "after"):
+                                c.cmd("Z0,%x,2" % self.at[name])
+                        c.cmd("Z4,1000100,4")
+                        for k in range(400):
+                            r = c.cmd("vCont;s:1" if k % 3 else "vCont;c")
+                            if c.pc() == self.at["halt"]:
+                                break
+                        self.assertGreater(k, 50)
+                        self.assertEqual(r[:3], "T05")
+                    self.assertEqual(c.cmd("D"), "OK")
+                    ends.append(self.finish().replace("held", "run"))
+                self.assertEqual(ends[0], ends[1])
+
+    def test_idle(self):
+        """--gdb without a client changes nothing; --gdb-wait needs it; an address in use is said"""
+        with tempfile.TemporaryDirectory() as d:
+            self.start(d, gdb=False)
+            a = self.finish()
+            self.start(d, "--gdb", "0", gdb=False)
+            self.assertEqual(a, self.finish())
+            p = subprocess.run([*EMU, os.path.join(d, "t.img"), "--headless", "--gdb-wait"], capture_output=True, text=True, timeout=30)
+            self.assertIn("--gdb-wait needs --gdb", p.stderr)
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")

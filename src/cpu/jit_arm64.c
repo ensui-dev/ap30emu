@@ -1139,6 +1139,7 @@ static bool is_countdown(core_t *c, struct dc_entry *base, uint32_t o, uint32_t 
     if ((h1 & 0xFE00) != 0x1E00 || BITS(h1, 8, 6) != 1 || (h1 & 7) != BITS(h1, 5, 3) || o + 2 >= fsz - 1) return false;
     struct dc_entry *nx = base + ((o + 2) >> 1);
     if (!nx->fn) dc_fill(c, nx, o + 2);
+    if (dc_stops(nx)) return false;
     unsigned cond = (nx->h1 >> 8) & 15;
     return (nx->h1 & 0xF0FF) == 0xD0FD && (cond == 1 || cond == 8);
 }
@@ -1313,7 +1314,7 @@ static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry
                 keep[(*nkeep)++] = (struct fix){ bcond(CS), lpc + llen, 0 };
             }
             if (after) patch(after, bp);
-        } else if (is_bx(xl->h1)) {              /* a last BX: inline under its condition, else as below */
+        } else if (is_bx(xl->h1) && !dc_stops(xl)) {              /* a last BX: inline under its condition, else as below */
             unsigned cond = state[cnt - 1] >> 4;
             uint8_t *skip = 0, *slow2;
             if (cond < 14) skip = emit_cond_skip(cond);
@@ -1459,6 +1460,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
     while (!ended && ninsn < JIT_MAX_INSNS && o < olim) {
         struct dc_entry *e = base + (o >> 1);
         if (!e->fn) dc_fill(c, e, o);
+        if (dc_stops(e)) break;
         unsigned len = e->wide ? 4 : 2;
         struct plan pl;
         plan_run(c, base, o, olim, fsz, pc, JIT_MAX_INSNS - ninsn, &pl);

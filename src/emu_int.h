@@ -21,6 +21,10 @@ typedef struct hwwarn {
     char first[200];
 } hwwarn_t;
 
+/* where a debugger wants to stop (cpu/debug.c): the address, and the RAM behind it in each core's map */
+#define DBG_POINTS 64
+typedef struct { uint32_t addr, len; uint8_t kind; struct { ram_t *ram; uint32_t off; } at[2]; } dbg_point_t;
+
 struct emu {
     core_t core[2];
     bus_map_t *map[2];
@@ -50,6 +54,13 @@ struct emu {
 
     hwwarn_t hwwarn[MAX_HWWARN];
     unsigned nhwwarn;
+
+    /* the debugger: dbg_stop returns when the user goes on (0 = none is connected) */
+    void (*dbg_stop)(void *ctx, core_t *c, int why);
+    void *dbg_ctx;
+    dbg_point_t bp[DBG_POINTS], wp[DBG_POINTS];
+    unsigned nbp, nwp;
+    bool dbg_reset_halt;                         /* stop core A before its first instruction after the next reset */
 
     void (*ram_sync)(emu_t *e, emu_time_t now);   /* apply due power-domain changes before a RAM access stalls */
     bool reset_pending;

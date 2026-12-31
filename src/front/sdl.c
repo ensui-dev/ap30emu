@@ -53,6 +53,30 @@ static unsigned build_binds(const config_t *cfg, bind_t *out, unsigned max, emu_
     return n;
 }
 
+/* stopped in GDB: the window stays alive (and can be closed), its picture as it was */
+typedef struct { SDL_Window *win; SDL_Renderer *ren; SDL_Texture *tex; const bind_t *binds; unsigned nbinds; bool told; uint64_t since; } hold_t;
+
+static bool gui_hold(void *ctx)
+{
+    hold_t *h = ctx;
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_EVENT_QUIT) return false;
+        if (ev.type == SDL_EVENT_KEY_DOWN)
+            for (unsigned i = 0; i < h->nbinds; i++)
+                if (h->binds[i].key == ev.key.key && h->binds[i].a == A_QUIT) return false;
+    }
+    if (!h->since) h->since = SDL_GetTicksNS();
+    if (!h->told && SDL_GetTicksNS() - h->since > 200000000ull) {   /* not for every step */
+        SDL_SetWindowTitle(h->win, "ap30emu  stopped in GDB");
+        h->told = true;
+    }
+    SDL_RenderClear(h->ren);
+    SDL_RenderTexture(h->ren, h->tex, 0, 0);
+    SDL_RenderPresent(h->ren);
+    return true;
+}
+
 int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
 {
     SDL_SetMainReady();                          /* our own main(), not SDL_main */
@@ -95,8 +119,15 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
     gif_t *rec = 0;                              /* R: recording the composed screen */
     uint64_t rec_last = 0;
     int rc = 0;
+    hold_t hold = { win, ren, tex, binds, nbinds, false, 0 };
+    if (o->gdb) gdb_set_idle(o->gdb, gui_hold, &hold);
+    uint64_t in_gdb = 0;                         /* wall time stopped there so far */
 
     while (!quit) {
+        if (o->gdb) {
+            gdb_poll(o->gdb);
+            if (e->stop && gdb_wants_quit(o->gdb)) break;
+        }
         bool late = false;                       /* more to emulate than there was time for */
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
@@ -195,9 +226,23 @@ int gui_run(emu_t *e, soc_t *s, const gui_opts_t *o)
             while (e->now < target && !e->stop && SDL_GetTicksNS() < budget_end) {
                 emu_time_t step = e->now + PS_PER_MS;
                 emu_run(e, step < target ? step : target);
+                if (o->gdb) {
+                    gdb_poll(o->gdb);
+                    if (gdb_stopped_ns(o->gdb) != in_gdb) break;
+                }
             }
             uint64_t after = SDL_GetTicksNS();
-            hostmon_tick(mon, after, e->now, after - wall);
+            if (gdb_stopped_ns(o->gdb) != in_gdb) {              /* real time went on, the player's didn't */
+                in_gdb = gdb_stopped_ns(o->gdb);
+                hold.told = false;
+                hold.since = 0;
+                wall0 = after;
+                emu0 = e->now;
+                hostmon_skip(mon, after, e->now);
+                if (o->audio) audio_pause(o->audio);
+                target = e->now;
+                if (gdb_wants_quit(o->gdb)) quit = true;
+            } else hostmon_tick(mon, after, e->now, after - wall);
             if (e->now < target && !e->stop) {                   /* behind: do not try to catch up */
                 uint64_t due = wall0 + (uint64_t)((double)(e->now - emu0) / 1000.0 / speed);   /* when e->now should have been */
                 hostmon_lost(mon, after, after > due ? after - due : 0);

@@ -15,29 +15,7 @@
 #include "../soc/soc.h"
 #include "../soc/usbotg.h"
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-typedef SOCKET sock_t;
-#define BAD_SOCK INVALID_SOCKET
-#define close_sock closesocket
-static bool would_block(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
-static void set_nonblock(sock_t s) { u_long on = 1; ioctlsocket(s, FIONBIO, &on); }
-#else
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <unistd.h>
-typedef int sock_t;
-#define BAD_SOCK (-1)
-#define close_sock close
-static bool would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
-static void set_nonblock(sock_t s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK); }
-#endif
-
+#include "../util/net.h"
 #include "../util/compat.h"
 
 enum { OP_REQ_DEVLIST = 0x8005, OP_REP_DEVLIST = 0x0005, OP_REQ_IMPORT = 0x8003, OP_REP_IMPORT = 0x0003 };
@@ -59,7 +37,7 @@ struct usbip {
     emu_t *e;
     usbhost_t *h;
     event_t ev;
-    sock_t lsock, csock;
+    net_t lsock, csock;
     bool imported;
     uint8_t *rx;
     size_t rx_n, rx_cap;
@@ -85,10 +63,10 @@ static void free_urbs(usbip_t *u)
 
 static void drop_client(usbip_t *u, const char *why)
 {
-    if (u->csock == BAD_SOCK) return;
+    if (u->csock == NET_NONE) return;
     LOGI(u, "client %s%s", why, u->imported ? " (the device is detached from it)" : "");
-    close_sock(u->csock);
-    u->csock = BAD_SOCK;
+    net_close(u->csock);
+    u->csock = NET_NONE;
     u->imported = false;
     u->rx_n = 0;
     free_urbs(u);
@@ -97,15 +75,9 @@ static void drop_client(usbip_t *u, const char *why)
 /* blocking send of a whole reply (the client reads promptly; give up after 5 s) */
 static bool send_all(usbip_t *u, const uint8_t *p, size_t n)
 {
-    uint64_t t0 = compat_monotonic_ns();
-    while (n) {
-        long k = (long)send(u->csock, (const char *)p, (int)(n > 1u << 30 ? 1u << 30 : n), 0);
-        if (k > 0) { p += k; n -= (size_t)k; continue; }
-        if (k < 0 && would_block() && compat_monotonic_ns() - t0 < 5000000000ull) { compat_sleep_us(200); continue; }
-        drop_client(u, "stopped reading");
-        return false;
-    }
-    return true;
+    if (net_send(u->csock, p, n)) return true;
+    drop_client(u, "stopped reading");
+    return false;
 }
 
 /* the usbip_usb_device record: path, busid, bus/dev numbers, speed, ids, classes, configuration */
@@ -198,7 +170,7 @@ static void urb_done(void *ctx, int status, unsigned actual)
     u->cur = 0;
     if (!r) return;
     LOGD(u, "URB %u ep %u %s: status %d, %u of %u bytes", r->seqnum, r->ep, r->dir ? "in" : "out", status, actual, r->len);
-    if (u->csock != BAD_SOCK) send_ret_submit(u, r, status, actual);
+    if (u->csock != NET_NONE) send_ret_submit(u, r, status, actual);
     free(r->buf);
     free(r);
     start_next(u);
@@ -312,7 +284,7 @@ static bool parse(usbip_t *u)
                 return false;
             }
         }
-        if (u->csock == BAD_SOCK) return false;
+        if (u->csock == NET_NONE) return false;
         memmove(u->rx, u->rx + used, u->rx_n - used);
         u->rx_n -= used;
     }
@@ -322,34 +294,25 @@ static bool parse(usbip_t *u)
 static void service(emu_t *e, void *arg)
 {
     usbip_t *u = arg;
-    if (u->csock == BAD_SOCK) {
-        struct sockaddr_in a;
-        socklen_t al = sizeof a;
-        sock_t c = accept(u->lsock, (struct sockaddr *)&a, &al);
-        if (c != BAD_SOCK) {
-            int one = 1;
-            setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
-            set_nonblock(c);
-            u->csock = c;
+    if (u->csock == NET_NONE) {
+        u->csock = net_accept(u->lsock);
+        if (u->csock != NET_NONE) {
             u->rx_n = 0;
-            char ip[64];
-            inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip);
-            LOGD(u, "client %s connected", ip);
+            LOGD(u, "client connected");
         }
     }
-    if (u->csock != BAD_SOCK) {
+    if (u->csock != NET_NONE) {
         for (;;) {
             if (u->rx_cap - u->rx_n < 65536) {
                 u->rx_cap = u->rx_cap ? 2 * u->rx_cap : 1u << 20;
                 u->rx = realloc(u->rx, u->rx_cap);
             }
-            long k = (long)recv(u->csock, (char *)u->rx + u->rx_n, (int)(u->rx_cap - u->rx_n), 0);
+            long k = net_recv(u->csock, u->rx + u->rx_n, u->rx_cap - u->rx_n);
             if (k > 0) { u->rx_n += (size_t)k; continue; }
-            if (k == 0) { drop_client(u, "disconnected"); break; }
-            if (!would_block()) drop_client(u, "connection failed");
+            if (k < 0) drop_client(u, "disconnected");
             break;
         }
-        if (u->csock != BAD_SOCK && parse(u)) start_next(u);
+        if (u->csock != NET_NONE && parse(u)) start_next(u);
     }
     event_schedule(e, &u->ev, emu_now(e) + PS_PER_MS);
 }
@@ -366,50 +329,20 @@ static void on_device(void *ctx, bool ready)
 
 usbip_t *usbip_new(soc_t *s, usbhost_t *h, const char *addr, char *err, size_t n)
 {
-#ifdef _WIN32
-    static bool wsa;
-    if (!wsa) { WSADATA w; if (WSAStartup(MAKEWORD(2, 2), &w)) { snprintf(err, n, "--usbip: no Winsock"); return 0; } wsa = true; }
-#endif
-    char host[64] = "127.0.0.1";
-    const char *colon = strrchr(addr, ':');
-    if (colon) {
-        size_t hl = (size_t)(colon - addr);
-        if (hl >= sizeof host) { snprintf(err, n, "--usbip: bad address \"%s\"", addr); return 0; }
-        memcpy(host, addr, hl);
-        host[hl] = 0;
-    }
-    char *end;
-    long port = strtol(colon ? colon + 1 : addr, &end, 10);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    if (*end || port < 0 || port > 65535 || inet_pton(AF_INET, host, &a.sin_addr) != 1) {
-        snprintf(err, n, "--usbip: give PORT or IPv4-ADDRESS:PORT, not \"%s\"", addr);
-        return 0;
-    }
-    a.sin_port = htons((uint16_t)port);
-    sock_t l = socket(AF_INET, SOCK_STREAM, 0);
-    int one = 1;
-    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
-    if (l == BAD_SOCK || bind(l, (struct sockaddr *)&a, sizeof a) || listen(l, 2)) {
-        snprintf(err, n, "--usbip: cannot listen on %s:%ld (in use?)", host, port);
-        if (l != BAD_SOCK) close_sock(l);
-        return 0;
-    }
-    socklen_t al = sizeof a;
-    getsockname(l, (struct sockaddr *)&a, &al);
-    set_nonblock(l);
+    char where[80];
+    net_t l = net_listen("--usbip", addr, where, err, n);
+    if (l == NET_NONE) return 0;
     usbip_t *u = calloc(1, sizeof *u);
     u->s = s;
     u->e = s->emu;
     u->h = h;
     u->lsock = l;
-    u->csock = BAD_SOCK;
+    u->csock = NET_NONE;
     usbhost_set_listener(h, on_device, u);
     event_init(&u->ev, service, u);
     event_host(&u->ev);
     event_schedule(u->e, &u->ev, emu_now(u->e) + PS_PER_MS);
-    LOGI(u, "listening on %s:%u", host, (unsigned)ntohs(a.sin_port));
+    LOGI(u, "listening on %s", where);
     return u;
 }
 
@@ -420,7 +353,7 @@ void usbip_free(usbip_t *u)
     drop_client(u, "closed");
     usbhost_set_listener(u->h, 0, 0);
     event_cancel(u->e, &u->ev);
-    close_sock(u->lsock);
+    net_close(u->lsock);
     free(u->rx);
     free(u);
 }

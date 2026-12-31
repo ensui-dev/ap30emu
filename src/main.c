@@ -18,6 +18,7 @@
 #include "util/gif.h"
 #include "util/compat.h"
 #include "state.h"
+#include "debug/gdb.h"
 #include "front/front.h"
 #include "front/input.h"
 #include "front/audio.h"
@@ -67,6 +68,9 @@ static const char USAGE[] =
         "                      integer stereo WAV, each sample left-aligned; a rate change starts FILE-2.wav)\n"
         "  --no-audio          no sound in the window\n"
         "  --rtc \"Y-M-D H:M:S\" RTC time at power-on (default: the host's local time)\n"
+        "  --gdb [ADDR:]PORT   let GDB connect: `target remote :PORT` (127.0.0.1 unless ADDR is given; -s = port 1234).\n"
+        "                      Both cores as threads, breakpoints, watchpoints; time stands still while they are stopped\n"
+        "  --gdb-wait, -S      with --gdb: start only when GDB is connected and continues\n"
         "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (up to 32; debugging)\n"
         "  --watch A[,A..]     log every store that changes one of these words, or write to this register (up to 16; slow)\n"
         "  --sd-dir DIR        microSD card built from a host directory (FAT32, long names; implies --microsd)\n"
@@ -399,7 +403,8 @@ int main(int argc, char **argv)
     unsigned nbt = 0;
     const char *usb_audio = 0, *second_path = 0;
     bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
-    const char *profile_path = 0;
+    const char *profile_path = 0, *gdb_addr = 0;
+    bool gdb_hold = false;
     const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *i2s_wav_path = 0, *export_path[2] = { 0, 0 };
     bool no_audio = false, no_tearing = false, no_jit = false;
     int jit_hot = 0;
@@ -508,6 +513,9 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--trace-pc") && v) { trace_pcs = v; i++; }
         else if (!strcmp(a, "--trace-dev") && v) { trace_devs = v; i++; }
         else if (!strcmp(a, "--usbip") && v) { usbip_addr = v; i++; }
+        else if (!strcmp(a, "--gdb") && v) { gdb_addr = v; i++; }
+        else if (!strcmp(a, "-s")) gdb_addr = "1234";
+        else if (!strcmp(a, "--gdb-wait") || !strcmp(a, "-S")) gdb_hold = true;
         else if (!strcmp(a, "--watch") && v) { watch_addrs = v; i++; }
         else if (!strcmp(a, "--profile") && v) { profile_path = v; i++; }
         else if (!strcmp(a, "--wav") && v) { wav_path = v; i++; }
@@ -927,7 +935,14 @@ bad:
         seq_next += t0;
     }
     if (script) script_start(script, s);
+    gdb_t *gdb = 0;
+    if (gdb_addr) {
+        char gerr[200];
+        if (!(gdb = gdb_new(e, gdb_addr, gdb_hold, gerr, sizeof gerr))) return fail("%s", gerr);
+        if (usbip) emu_log(e, LOG_WARN, "gdb: the computer on the other end of --usbip doesn't stop with the player and may give up on it");
+    } else if (gdb_hold) return fail("--gdb-wait needs --gdb PORT (or -s)");
     if (!headless) {
+        go.gdb = gdb;
         go.until = until_set ? until : 0;
         go.disks = disks;
         go.state_path = state_path;
@@ -937,6 +952,7 @@ bad:
         go.mon = &mon;
         go.show_computer = host_report;
         int grc = gui_run(e, s, &go);
+        gdb_free(gdb);
         emu_report(e);
         hostmon_report(&mon, e, true, host_report);
         i2s_report(s);
@@ -976,6 +992,7 @@ bad:
     bool was_lit = false, off = false;
     uint64_t worst_lag = 0;
     hostmon_init(&mon, 1, wall0, e->now);
+    if (gdb) gdb_poll(gdb);
     while (!e->stop && e->now < until) {
         emu_time_t step = e->now + PS_PER_MS;
         if (usbip) {                             /* a real computer on the other end: keep to wall time */
@@ -1022,6 +1039,7 @@ bad:
             else emu_log(e, LOG_INFO, "state saved to %s (emulated time %.3f s)", save_at.path, (double)e->now / PS_PER_S);
             save_at.path = 0;
         }
+        if (gdb) gdb_poll(gdb);
         core_t *a = &e->core[0];
         if (board_powered_off(s->board) && !e->reset_pending) {
             if (!script_powers_on(script)) { e->exit_code = 6; break; }
@@ -1040,8 +1058,9 @@ bad:
         }
         if (stop_on_reset && e->resets != resets0) { e->exit_code = 4; break; }
     }
-    if (e->exit_code == 0 && e->stop && !e->strict && e->now < until && !script_quit_requested(script))
+    if (e->exit_code == 0 && e->stop && !e->strict && e->now < until && !script_quit_requested(script) && !gdb_wants_quit(gdb))
         e->exit_code = 2;
+    gdb_free(gdb);
     hostmon_tick(&mon, compat_monotonic_ns(), e->now, 0);
     if (gif) {
         unsigned n = gif_frames(gif);

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "cpu_int.h"
+#include "debug.h"
 #include "../state.h"
 #include "../emu_int.h"
 
@@ -139,6 +140,7 @@ static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, boo
             c->stall += r->xstore;               /* across the bridge: the store waits for it */
         if (r->ram->gated_banks || c->nwatch) c->data_size = c->data2_size = 0;  /* bank gating / watchpoints */
         else if (r->xload | r->xstore | ((r->base | r->size) & 3)) {}   /* across the bridge: never on the inline paths */
+        else if (c->emu->nwp && dbg_covers(c->emu, r->ram, r->ram_off, r->size)) {}    /* a debugger's */
         else if ((c->dwt_rd | c->dwt_wr) && dwt_covers(c, r->base, r->size, r->kind == REG_RAM)) {}   /* a watchpoint */
         else {
         if (c->data_base != r->base || !c->data_size) {   /* keep the previous region as the second entry */
@@ -156,6 +158,7 @@ static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, boo
         data_vars(c);
         }
         uint8_t *p = r->ram->data + r->ram_off + (addr - r->base);
+        if (c->emu->nwp) dbg_access(c->emu, c, r->ram, r->ram_off + (addr - r->base), addr, size, write);
         if (write) {
             if (r->kind == REG_ROM) {            /* nothing happens, as measured (MUNIX T31): no fault, ROM unchanged */
                 if (c->emu->rom_fault) return BUS_ERROR;
@@ -204,6 +207,7 @@ static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, boo
         }
         c->bus_err = false;
         c->stall += write ? r->xstore : r->xload;
+        if (c->emu->nwp) dbg_access(c->emu, c, 0, 0, addr, size, write);
         uint32_t off = addr - d->base;
         bool lost = d->clock_off && emu_clock_off(c->emu, d, off, *v, write, c->insn_pc);
         if (write) {
@@ -335,7 +339,8 @@ int32_t mem_fetch16_slow(core_t *c, uint32_t addr)
         if (c->fetch_wait != r->ram->wait) c->fs = (addr >> 1) & 1;   /* the states are per wait state */
         c->fetch_wait = r->ram->wait;
         c->fetch_ram = r->ram;
-        c->fetch_plain = !(r->xload | r->ram->gated_banks | c->nwatch) && !(c->dwt_rd && dwt_covers(c, r->base, r->size, false));
+        c->fetch_plain = !(r->xload | r->ram->gated_banks | c->nwatch) && !(c->dwt_rd && dwt_covers(c, r->base, r->size, false)) &&
+                         !(c->emu->nwp && dbg_covers(c->emu, r->ram, r->ram_off, r->size));
         data_vars(c);
         c->fetch_dc = dc_for_region(r->ram, r->ram_off);
         return hwv;
@@ -418,7 +423,7 @@ static bool using_psp(const core_t *c) { return c->ipsr == 0 && (c->control & 2)
 static void sp_out(core_t *c) { if (using_psp(c)) c->psp = c->r[13]; else c->msp = c->r[13]; }
 static void sp_in(core_t *c) { c->r[13] = using_psp(c) ? c->psp : c->msp; }
 
-static uint32_t xpsr(const core_t *c)
+uint32_t cpu_xpsr(const core_t *c)
 {
     uint32_t it = c->itstate;
     return apsr_get(c) | (c->ipsr & 0x1FF) | ((uint32_t)c->tbit << 24) | ((it & 3) << 25) |
@@ -479,7 +484,7 @@ static void exc_entry(core_t *c, unsigned exc, uint32_t ret)
     uint32_t sp = using_psp(c) ? c->psp : c->msp;
     bool align = (c->ccr & CCR_STKALIGN) && (sp & 4);
     uint32_t frame = (sp - 0x20) & ~(align ? 4u : 0u);
-    uint32_t xp = xpsr(c) | (align ? (1u << 9) : 0), bad;
+    uint32_t xp = cpu_xpsr(c) | (align ? (1u << 9) : 0), bad;
     uint32_t vals[8] = { c->r[0], c->r[1], c->r[2], c->r[3], c->r[12], c->r[14], ret, xp };
     bus_result_t res = BUS_OK;
     for (int i = 0; i < 8 && res == BUS_OK; i++) {
@@ -663,6 +668,7 @@ static void late_deliver(core_t *c, uint64_t by)
 
 void cpu_bkpt(core_t *c, unsigned imm)
 {
+    if (dbg_bkpt(c)) return;
     if ((c->demcr & DEMCR_MON_EN) && exc_group(c, EXC_DEBUGMON) < exec_priority(c, false)) {
         c->dfsr |= DFSR_BKPT;                    /* a monitor in the firmware takes it, back to the BKPT itself */
         c->stall += exc_entry_cycles(c);
@@ -1235,14 +1241,25 @@ void cpu_run(core_t *c, emu_time_t until)
         }
         if (c->state != CORE_RUN)
             return;                              /* asleep: the clock follows the step end (or a wake-up) */
+        if (c->dbg_look) { c->dbg_look = false; c->fetch_size = 0; }
+        if (c->dbg & DBG_HALT) { dbg_before(c); continue; }
         if (c->late) late_deliver(c, c->cycles);
         if (c->arb && take_pending(c)) {
             c->cycles += c->exit_pending ? exc_tailchain_cycles(c) : exc_entry_cycles(c);
             c->exit_pending = 0;
+            if (c->dbg & DBG_ONE) c->dbg = DBG_HALT;
             continue;
         }
         c->arb = false;
         if (c->exit_pending) { c->cycles += c->exit_pending; c->exit_pending = 0; }
+        if (c->dbg) {                            /* a debugger's step, or the first instruction after a stop */
+            bool one = c->dbg & DBG_ONE;
+            c->dbg |= DBG_SKIP;
+            single(c);
+            c->dbg &= (uint8_t)~(DBG_SKIP | DBG_ONE);
+            if (one) c->dbg |= DBG_HALT;
+            continue;
+        }
         if (c->late | c->dwt_pc) { single(c); continue; }   /* an event on its way, or a watched instruction address */
         if (c->ntrace) {                         /* debugging: one instruction at a time, check the PC */
             uint64_t t2 = c->cycles + 64 < target ? c->cycles + 64 : target;
@@ -1292,7 +1309,7 @@ void cpu_dump(core_t *c, int level)
     emu_log(c->emu, level, "%s: r8 %08x r9 %08x r10 %08x r11 %08x r12 %08x sp %08x lr %08x pc %08x", c->name,
             c->r[8], c->r[9], c->r[10], c->r[11], c->r[12], c->r[13], c->r[14], c->r[15]);
     emu_log(c->emu, level, "%s: xpsr %08x msp %08x psp %08x primask %u basepri %02x faultmask %u control %u "
-            "CFSR %08x HFSR %08x BFAR %08x state %s", c->name, xpsr(c), c->msp, c->psp, c->primask, c->basepri,
+            "CFSR %08x HFSR %08x BFAR %08x state %s", c->name, cpu_xpsr(c), c->msp, c->psp, c->primask, c->basepri,
             c->faultmask, c->control, c->cfsr, c->hfsr, c->bfar, cpu_state_name(c->state));
 }
 
@@ -1307,7 +1324,9 @@ void cpu_state(st_t *st, core_t *c)
               ST_KEEP(core_t, data2_ram), ST_KEEP(core_t, ntrace), ST_KEEP(core_t, trace_pc),
               ST_KEEP(core_t, trace_hits), ST_KEEP(core_t, prof_pc), ST_KEEP(core_t, prof_n),
               ST_KEEP(core_t, prof_cap), ST_KEEP(core_t, prof_left), ST_KEEP(core_t, nwatch), ST_KEEP(core_t, watch),
-              ST_KEEP(core_t, watch_at));
+              ST_KEEP(core_t, watch_at), ST_KEEP(core_t, dbg), ST_KEEP(core_t, dbg_why), ST_KEEP(core_t, dbg_kind),
+              ST_KEEP(core_t, dbg_in), ST_KEEP(core_t, dbg_look), ST_KEEP(core_t, dbg_dma), ST_KEEP(core_t, dbg_lo), ST_KEEP(core_t, dbg_hi),
+              ST_KEEP(core_t, dbg_watch));
     if (!st->err) {                              /* save and load: the code caches restart cold (state.c) */
         c->fetch_size = c->data_size = c->data2_size = 0;   /* fast paths refill on the next access */
         c->fetch_dc = 0;

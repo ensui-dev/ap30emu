@@ -1010,3 +1010,13 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   agrees with 0xDFC000), without a valid FW1 only the slot at half the system zone is tried, a watchdog reset keeps the marker
   as SYSRESETREQ does, a sector that can't be read is a failed check. The loader's time (about 1.5 s) is not modelled, and
   0x18AF / 0x18EF (loader USB mode) end the run. With --emmc the image from the command line starts. Test: tests/slot_test.c.
+* 2026-12-31, GDB (src/debug/gdb.c the protocol, src/cpu/debug.c the stops; TCP in src/util/net.c, shared with USB/IP). A stop is a
+  call from inside the core's run loop that returns when the user goes on: nothing is unwound, so the run is the same as without it.
+  A breakpoint is a decoded entry (f_stop in exec.c) that stops and then calls the real handler; compiled blocks end before one, so
+  only the code around it is slower. In both JITs three places choose by the opcode instead of the handler and look for it
+  explicitly: the block loop, a last BX in an IT block, the branch of a countdown loop. A step runs one instruction in cpu_run.
+  Watchpoints are found by RAM word, like --watch, and keep their region off the inline paths; the cost of a multiple load there
+  is that of the inline path (multi_wait_once). After a change of watchpoints the fetch region is looked up again only after the
+  instruction under way, whose cost depends on it. The firmware sees nothing: DHCSR.C_DEBUGEN stays 0. Save-state format 13.
+  Checked with several hundred stops, steps and watchpoints on both cores while T33 plays music: instruction counts, sound and
+  picture as without a debugger, with either JIT setting and the interpreter. Test: GdbServer (tests/rsp.py is the client).

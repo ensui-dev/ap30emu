@@ -34,6 +34,7 @@ enum {
     JOP_DPPLAIN,                                 /* ADDW / SUBW / MOVW / MOVT / SBFX / UBFX / BFI / BFC */  /* multiple loads / stores, same fast path */                      /* single loads / stores: inline RAM fast path, handler otherwise */
 };
 unsigned dc_jop(exec_fn fn);
+bool dc_stops(const struct dc_entry *e);         /* a debugger's breakpoint: compiled code ends before it */
 /* core_t.ls_kind, the last access: a store that is done, a multiple load, a store whose bus hand-over the next access
  * still has to wait for, a single load, one that also updates its base. A single load directly after one of the first
  * three takes 2 + the value (ld_cost in exec.c, and the JITs) */

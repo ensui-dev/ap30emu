@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cpu/debug.h"
 #include "emu_int.h"
 #include "soc/soc.h"
 #include "state.h"
@@ -312,6 +313,11 @@ void emu_run(emu_t *e, emu_time_t until)
             e->resets++;
             emu_log(e, LOG_INFO, "%s (%s)", power ? "power-on reset" : "system reset", e->reset_why);
             soc_reset(e->soc, power);
+            if (e->dbg_reset_halt) {
+                e->dbg_reset_halt = false;
+                e->core[0].dbg = DBG_HALT;
+                e->core[0].dbg_why = DBG_USER;
+            }
         }
     }
 }

@@ -152,7 +152,8 @@ loads them next time (DIR is made if it's missing); an overlay saved for a diffe
 A write to the boot area (physical sectors below 0x2000) raises a hardware warning: on the device it would
 destroy the loader and the recovery path.
 
-Debugging: `--profile FILE` samples where each core spends its (emulated) time; `--trace-pc ADDR[,ADDR]` (up to 32) logs registers, flags and ITSTATE whenever a core reaches an address;
+Debugging: `--gdb 1234 --gdb-wait`, then `arm-none-eabi-gdb my.elf -ex 'target remote :1234'`: breakpoints, watchpoints and steps on both
+cores; stopping doesn't change the run. `--profile FILE` samples where each core spends its (emulated) time; `--trace-pc ADDR[,ADDR]` (up to 32) logs registers, flags and ITSTATE whenever a core reaches an address;
 `--watch ADDR[,ADDR]` logs every CPU or DMA store that changes a word, also through an alias such as core B's
 HIGHRAM0 at address 0, and every CPU write to a device register at that address (both slow the emulator down).
 

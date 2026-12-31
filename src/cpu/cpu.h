@@ -161,6 +161,12 @@ struct core {
     uint32_t mv;                                 /* value returned by the slow load path */
     uint64_t insn_count;
     uint32_t last_fault_pc;
+
+    /* a debugger (debug.h) */
+    uint8_t dbg, dbg_why, dbg_kind;              /* DBG_*; why it stops; the watchpoint's kind */
+    bool dbg_look;                               /* watchpoints have changed: fetch from memory anew */
+    bool dbg_in, dbg_dma;                        /* stopped inside the instruction at insn_pc; DMA hit the watchpoint */
+    uint32_t dbg_lo, dbg_hi, dbg_watch;          /* a step goes on in here; the watchpoint's address */
 };
 
 static inline uint32_t apsr_get(const core_t *c)
@@ -205,6 +211,7 @@ device_t *dwt_device(core_t *c);
 bool cpu_read32(core_t *c, uint32_t addr, uint32_t *v);
 bool cpu_write32(core_t *c, uint32_t addr, uint32_t v);
 
+uint32_t cpu_xpsr(const core_t *c);
 const char *cpu_state_name(core_state_t s);
 void cpu_dump(core_t *c, int level);
 

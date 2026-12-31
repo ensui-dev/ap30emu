@@ -34,6 +34,7 @@
  * I2S underrun on ch5 per run].
  */
 #include <string.h>
+#include "../cpu/debug.h"
 #include "soc.h"
 #include "../state.h"
 
@@ -122,6 +123,7 @@ static bool dma_access(dmac_t *d, uint32_t addr, int size, uint32_t *v, bool wri
         }
         uint8_t *p = r->ram->data + r->ram_off + (addr - r->base);
         d->xc += write ? r->xstore : r->xload;
+        if (d->soc->emu->nwp) dbg_access(d->soc->emu, 0, r->ram, r->ram_off + (addr - r->base), addr, size, write);
         if (write) {
             if (r->kind == REG_ROM) return false;
             const core_t *k = &d->soc->emu->core[0];

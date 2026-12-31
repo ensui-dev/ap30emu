@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "cpu_int.h"
+#include "debug.h"
 #include "../emu_int.h"
 
 
@@ -248,7 +249,7 @@ static void multi_wait_once(core_t *c, uint32_t a0, unsigned cnt)
     unsigned w;
     if (c->data_size && bytes <= c->data_size && o <= c->data_size - bytes) w = c->data_wait;
     else if (c->data2_size && bytes <= c->data2_size && o2 <= c->data2_size - bytes) w = c->data2_wait;
-    else if (c->nwatch | c->dwt_rd | c->dwt_wr) {   /* --watch and watchpoints keep regions off the inline paths: same cost */
+    else if (c->nwatch | c->dwt_rd | c->dwt_wr | c->emu->nwp) {   /* --watch and watchpoints keep regions off the inline paths: same cost */
         const region_t *r = bus_lookup(c->map, a0);
         if (!r || (r->kind != REG_RAM && r->kind != REG_ROM) || r->ram->gated_banks || (r->xload | r->xstore) ||
             a0 - r->base > r->size - bytes) return;
@@ -353,7 +354,8 @@ static unsigned op16_03(core_t *c, uint32_t hw, uint32_t h2)
         uint32_t o = c->r[15] - c->fetch_base, nx = 0;
         if (c->fetch_size && o < c->fetch_size - 1) { uint16_t h; memcpy(&h, c->fetch_ptr + o, 2); nx = h; }
         unsigned cond = (nx >> 8) & 15;
-        if ((nx & 0xF0FF) == 0xD0FD && (cond == 1 || cond == 8)) {
+        if ((nx & 0xF0FF) == 0xD0FD && (cond == 1 || cond == 8) &&
+            !(c->emu->nbp && (dbg_code_at(c->emu, c->insn_pc) || dbg_code_at(c->emu, c->r[15])))) {
             unsigned pass = fetch_tab_of(c)->loop[c->fs];   /* 0: the fetch unit is not in step with the loop yet */
             uint64_t now = c->cycles + 1 + c->stall;
             uint64_t budget = pass && c->run_target > now ? (c->run_target - now) / pass : 0;
@@ -1669,6 +1671,15 @@ uint32_t dc_expand_imm(uint32_t h1, uint32_t h2)
     return thumb_expand_imm_c((BIT(h1, 10) << 11) | (BITS(h2, 14, 12) << 8) | (h2 & 0xFF), 0, &ic);
 }
 
+/* a debugger's breakpoint: stop, then the instruction itself */
+static unsigned f_stop(core_t *c, uint32_t h1, uint32_t h2)
+{
+    if (dbg_insn(c)) return 1;
+    return resolve(h1, h2, (h1 >> 11) >= 0x1D)(c, h1, h2);
+}
+
+bool dc_stops(const struct dc_entry *e) { return e->fn == f_stop; }
+
 __attribute__((noinline)) void dc_fill(core_t *c, struct dc_entry *e, uint32_t o)
 {
     uint32_t w;
@@ -1679,6 +1690,7 @@ __attribute__((noinline)) void dc_fill(core_t *c, struct dc_entry *e, uint32_t o
     e->fn = resolve_fast(e->h1, e->h2, e->wide);
     ram_t *r = c->fetch_ram;
     uint32_t ro = (uint32_t)(e - r->dc) * 2;
+    if (c->emu->nbp && dbg_code_in(c->emu, r, ro)) e->fn = f_stop;
     e->kind = (uint8_t)dc_kind(e->fn, e->h1);
     e->hits = 0;
     /* ram_written looks at the pages of off - 2 and off + len - 1: mark the pages of ro and ro + 2 */
@@ -1689,6 +1701,7 @@ __attribute__((noinline)) void dc_fill(core_t *c, struct dc_entry *e, uint32_t o
 /* an instruction inside an IT block (ITSTATE non-zero before it): condition check, then ITSTATE advance */
 static __attribute__((noinline)) unsigned exec_in_it(core_t *c, exec_fn fn, uint32_t h1, uint32_t h2)
 {
+    if (c->emu->nbp && dbg_insn(c)) return 1;    /* the ones skipped stop as well, as in hardware */
     uint8_t it = c->itstate;
     if (!((h1 & 0xFF00) == 0xBF00 && (h1 & 0xF)) && !cond_pass(c, it >> 4)) {
         it_advance(c);
@@ -1749,7 +1762,7 @@ static inline __attribute__((always_inline)) unsigned exec_body(core_t *c)
                 return 0;
             h2 = (uint32_t)f2;
         }
-        fn = resolve(h1, h2, wide);
+        fn = c->emu->nbp ? f_stop : resolve(h1, h2, wide);
     }
     c->r[15] = pc + (wide ? 4 : 2);
     c->cycles += fetch_start(c, wide);
