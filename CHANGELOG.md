@@ -20,6 +20,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * Debugging with GDB: `--gdb PORT`, then `target remote :PORT`. Both cores as threads, breakpoints (in the boot ROM too), watchpoints that
   also see DMA, single steps, memory and registers, reset. `--gdb-wait` holds the player until GDB continues; `-s` and `-S` as in QEMU.
   Emulated time stands still while the cores are stopped, so a run with stops is the same run as one without.
+* `--symbols FILE.elf` puts function names behind the code addresses in the log: `pc 0x03050502 <idle+0x6>`. Repeat it for core B and for
+  modules, also ones that get their address when they are loaded. A name appears only while the memory really holds that function.
+  `--trace-pc` and `--watch` then take names, and `--profile` logs the busiest functions.
 * Is the computer fast enough? `C` in the window opens a panel: speed now and at its lowest, how fast it could go, how often it fell
   behind, gaps in the sound that come from the computer and not from the firmware, and changed timings. The status line turns red
   while it is too slow. `--host-report` logs the figures at the end, also without a window. The player's own times never depend on it.

@@ -19,6 +19,7 @@
 #include "util/compat.h"
 #include "state.h"
 #include "debug/gdb.h"
+#include "debug/symbols.h"
 #include "front/front.h"
 #include "front/input.h"
 #include "front/audio.h"
@@ -71,6 +72,9 @@ static const char USAGE[] =
         "  --gdb [ADDR:]PORT   let GDB connect: `target remote :PORT` (127.0.0.1 unless ADDR is given; -s = port 1234).\n"
         "                      Both cores as threads, breakpoints, watchpoints; time stands still while they are stopped\n"
         "  --gdb-wait, -S      with --gdb: start only when GDB is connected and continues\n"
+        "  --symbols FILE.elf  names from the firmware's ELF file behind the code addresses in the log; repeatable (core B's file,\n"
+        "                      modules). --trace-pc and --watch then take names too; --profile also logs the busiest functions.\n"
+        "                      FILE.elf@ADDR: loaded ADDR higher than linked (a file linked at 0 is looked for in memory)\n"
         "  --trace-pc A[,A..]  log the registers whenever core A or B reaches one of these addresses (up to 32; debugging)\n"
         "  --watch A[,A..]     log every store that changes one of these words, or write to this register (up to 16; slow)\n"
         "  --sd-dir DIR        microSD card built from a host directory (FAT32, long names; implies --microsd)\n"
@@ -405,6 +409,7 @@ int main(int argc, char **argv)
     bool vbus = false, hp35 = false, hp44 = false, microsd = false, mask = false, lines = false, print_config = false;
     const char *profile_path = 0, *gdb_addr = 0;
     bool gdb_hold = false;
+    symbols_t *symbols = 0;
     const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *i2s_wav_path = 0, *export_path[2] = { 0, 0 };
     bool no_audio = false, no_tearing = false, no_jit = false;
     int jit_hot = 0;
@@ -514,6 +519,11 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--trace-dev") && v) { trace_devs = v; i++; }
         else if (!strcmp(a, "--usbip") && v) { usbip_addr = v; i++; }
         else if (!strcmp(a, "--gdb") && v) { gdb_addr = v; i++; }
+        else if (!strcmp(a, "--symbols") && v) {
+            char serr[600];
+            if (!symbols_add(&symbols, v, serr, sizeof serr)) return fail("%s", serr);
+            i++;
+        }
         else if (!strcmp(a, "-s")) gdb_addr = "1234";
         else if (!strcmp(a, "--gdb-wait") || !strcmp(a, "-S")) gdb_hold = true;
         else if (!strcmp(a, "--watch") && v) { watch_addrs = v; i++; }
@@ -840,28 +850,27 @@ bad:
             e->core[k].prof_cap = 1u << 24;
             e->core[k].prof_pc = malloc(e->core[k].prof_cap * sizeof(uint32_t));
         }
+    e->symbols = symbols;
     for (const char *p = watch_addrs; p && *p;) {
-        char *end;
-        unsigned long a = strtoul(p, &end, 0);
-        if (end == p) { fprintf(stderr, "ap30emu: --watch: bad address list\n"); return 1; }
+        char aerr[300];
+        uint32_t at;
+        if (!symbols_parse(symbols, &p, &at, aerr, sizeof aerr)) return fail("--watch: %s", aerr);
         for (int k = 0; k < 2; k++) {
             if (e->core[k].nwatch >= CPU_MAX_WATCH)
                 return fail("--watch: at most %d addresses (more were given)", CPU_MAX_WATCH);
-            e->core[k].watch[e->core[k].nwatch++] = (uint32_t)a & ~3u;
+            e->core[k].watch[e->core[k].nwatch++] = at & ~3u;
         }
-        p = *end == ',' ? end + 1 : end;
     }
     for (int k = 0; k < 2; k++) cpu_watch_resolve(&e->core[k], e->map);
     for (const char *p = trace_pcs; p && *p;) {
-        char *end;
-        unsigned long a = strtoul(p, &end, 0);
-        if (end == p) { fprintf(stderr, "ap30emu: --trace-pc: bad address list\n"); return 1; }
+        char aerr[300];
+        uint32_t at;
+        if (!symbols_parse(symbols, &p, &at, aerr, sizeof aerr)) return fail("--trace-pc: %s", aerr);
         for (int k = 0; k < 2; k++) {
             if (e->core[k].ntrace >= CPU_MAX_TRACE)
                 return fail("--trace-pc: at most %d addresses (more were given)", CPU_MAX_TRACE);
-            e->core[k].trace_pc[e->core[k].ntrace++] = (uint32_t)a & ~1u;
+            e->core[k].trace_pc[e->core[k].ntrace++] = at & ~1u;
         }
-        p = *end == ',' ? end + 1 : end;
     }
     if (write_log) {
         FILE *wl = fopen(write_log, "w");
@@ -954,6 +963,7 @@ bad:
         int grc = gui_run(e, s, &go);
         gdb_free(gdb);
         emu_report(e);
+        symbols_report(symbols, e);
         hostmon_report(&mon, e, true, host_report);
         i2s_report(s);
         i2s0_report(s);
@@ -1082,7 +1092,9 @@ bad:
         for (int k = 0; k < 2 && pf; k++)
             for (uint64_t j = 0; j < e->core[k].prof_n; j++) fprintf(pf, "%d %08x\n", k, e->core[k].prof_pc[j]);
         if (pf) fclose(pf);
+        symbols_profile(symbols, e);
     }
+    symbols_report(symbols, e);
     i2s_report(s);
     i2s0_report(s);
     usbotg_report(s);

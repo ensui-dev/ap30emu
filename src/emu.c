@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cpu/debug.h"
+#include "debug/symbols.h"
 #include "emu_int.h"
 #include "soc/soc.h"
 #include "state.h"
@@ -137,7 +138,13 @@ static void vlog(emu_t *e, int level, const char *fmt, va_list ap)
     FILE *f = e->logf ? e->logf : stderr;
     double t = (double)e->now / (double)PS_PER_S;
     fprintf(f, "[%11.6f] %-5s ", t, tag[level & 3]);
-    vfprintf(f, fmt, ap);
+    if (e->symbols) {
+        char line[1024], named[2048];
+        vsnprintf(line, sizeof line, fmt, ap);
+        symbols_annotate(e->symbols, e, line, named, sizeof named);
+        fputs(named, f);
+    } else
+        vfprintf(f, fmt, ap);
     fputc('\n', f);
 }
 
@@ -256,6 +263,7 @@ void emu_free(emu_t *e)
 {
     if (!e) return;
     soc_free(e->soc);
+    symbols_free(e->symbols);
     for (int i = 0; i < 2; i++) bus_free(e->map[i]);
     free(e);
 }

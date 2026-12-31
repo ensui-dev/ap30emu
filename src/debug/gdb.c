@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include "gdb.h"
+#include "symbols.h"
 #include "../cpu/cpu_int.h"
 #include "../cpu/debug.h"
 #include "../util/compat.h"
@@ -190,15 +191,16 @@ static void v_cont(gdb_t *g, const char *p)      /* vCont;ACTION[:THREAD];...: t
 
 static void monitor(gdb_t *g, const char *hex)
 {
-    char cmd[128], t[600];
+    char cmd[128], t[900], name[160];
     cmd[from_hex((uint8_t *)cmd, hex, sizeof cmd - 1)] = 0;
     emu_t *e = g->e;
     if (!strcmp(cmd, "info")) {
         int k = snprintf(t, sizeof t, "emulated time %.9f s\n", (double)core_now(g->cur) / PS_PER_S);
         for (int i = 0; i < 2; i++) {
-            const core_t *c = &e->core[i];
-            k += snprintf(t + k, sizeof t - (size_t)k, "%s (thread %d): %s, pc 0x%08x, %llu instructions, %.3f MHz\n", c->name, i + 1,
-                          cpu_state_name(c->state), dbg_pc(c), (unsigned long long)c->insn_count, (double)c->hz / 1e6);
+            core_t *c = &e->core[i];
+            bool named = symbols_code(e->symbols, c, dbg_pc(c), name, sizeof name);
+            k += snprintf(t + k, sizeof t - (size_t)k, "%s (thread %d): %s, pc 0x%08x%s%s%s, %llu instructions, %.3f MHz\n", c->name, i + 1,
+                          cpu_state_name(c->state), dbg_pc(c), named ? " <" : "", named ? name : "", named ? ">" : "", (unsigned long long)c->insn_count, (double)c->hz / 1e6);
         }
         reply_text(g, t);
     } else if (!strcmp(cmd, "reset") || !strcmp(cmd, "reset run") || !strcmp(cmd, "reset halt") || !strcmp(cmd, "reset init")) {

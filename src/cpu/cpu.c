@@ -1230,6 +1230,16 @@ int cpu_watch_hit(const core_t *c, const ram_t *ram, uint32_t off, int size, int
 
 bool cpu_can_run(const core_t *c, emu_time_t until) { return cycles_at(c, until) > c->cycles; }
 
+/* --profile: the core ran so many cycles; a sample when the period is over */
+#define PROF_PERIOD 997u
+static void prof_ran(core_t *c, uint64_t ran)
+{
+    uint64_t left = c->prof_left ? c->prof_left : PROF_PERIOD;
+    if (ran < left) { c->prof_left = left - ran; return; }
+    if (c->prof_n < c->prof_cap) c->prof_pc[c->prof_n++] = c->r[15];
+    c->prof_left = 0;
+}
+
 void cpu_run(core_t *c, emu_time_t until)
 {
     uint64_t target = cycles_at(c, until);
@@ -1273,7 +1283,9 @@ void cpu_run(core_t *c, emu_time_t until)
                                 c->r[14], c->r[13], apsr_get(c), c->itstate, c->ipsr,
                                 (unsigned long long)core_now(c));
                     }
+                uint64_t c0 = c->cycles;
                 exec_run(c, c->cycles + 1);
+                if (c->prof_pc) prof_ran(c, c->cycles - c0);
             }
             continue;
         }
@@ -1281,15 +1293,10 @@ void cpu_run(core_t *c, emu_time_t until)
             /* Only cycles spent running count towards the next sample, carried over between slices: a slice that
                ends early (another core's quantum, a step end, WFI) neither takes a sample of its own nor loses
                the cycles it ran. Sleep doesn't advance c->cycles inside exec_run, so it never counts. */
-            uint64_t left = c->prof_left ? c->prof_left : 997, c0 = c->cycles;
+            uint64_t left = c->prof_left ? c->prof_left : PROF_PERIOD, c0 = c->cycles;
             uint64_t t2 = c->cycles + left < target ? c->cycles + left : target;
             exec_run(c, t2);
-            uint64_t ran = c->cycles - c0;
-            if (ran >= left) {
-                if (c->prof_n < c->prof_cap) c->prof_pc[c->prof_n++] = c->r[15];
-                c->prof_left = 0;
-            } else
-                c->prof_left = left - ran;
+            prof_ran(c, c->cycles - c0);
             continue;
         }
         exec_run(c, target);

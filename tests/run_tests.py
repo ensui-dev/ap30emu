@@ -2406,6 +2406,140 @@ class GdbServer(unittest.TestCase):
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class Symbols(unittest.TestCase):
+    """--symbols (src/debug/symbols.c): names in the log, for code that is there, also of a module placed at run time"""
+    MODULE = """
+    .global mod_entry
+    .type mod_entry, %function
+    mod_entry:
+      ldr r3, =mod_word
+      movs r2, #77
+      movs r2, #78
+      movs r2, #79
+      bx lr
+      .ltorg
+    .size mod_entry, . - mod_entry
+    .type mod_word, %object
+    mod_word: .word 5
+    .size mod_word, 4
+    """
+    # copies the module to 0x01000201-1, adds the address to its pointer as a loader does, calls it, then loops
+    CODE = """
+    .type start, %%function
+    start:
+      ldr r0, =module
+      ldr r1, =0x01000200
+      movs r2, #%d
+    copy:
+      ldr r3, [r0], #4
+      str r3, [r1], #4
+      subs r2, r2, #4
+      bne copy
+      ldr r1, =0x01000200
+      ldr r3, [r1, #%d]
+      add r3, r1
+      str r3, [r1, #%d]
+      ldr r5, =0x01000201
+      blx r5
+      bl leaf
+      ldr r1, =0x01000100
+      movs r0, #9
+      str r0, [r1]
+    hang:
+      b hang
+      .ltorg
+    .size start, . - start
+    .type leaf, %%function
+    leaf:
+      bx lr
+    .size leaf, . - leaf
+      .align 2
+    module:
+      .word %s
+    """
+
+    def build(self, d, name, src, at):
+        s, o, e = (os.path.join(d, name + x) for x in (".s", ".o", ".elf"))
+        with open(s, "w") as f:
+            f.write(".syntax unified\n.cpu cortex-m3\n.thumb\n.text\n" + src)
+        subprocess.run(["arm-none-eabi-as", "-mcpu=cortex-m3", "-o", o, s], check=True)
+        subprocess.run(["arm-none-eabi-ld", "-q", "-e", "0", "-Ttext=0x%x" % at, "-o", e, o], check=True)
+        b = os.path.join(d, name + ".bin")
+        subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", e, b], check=True)
+        with open(b, "rb") as f:
+            return e, f.read()
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d = d = t.name
+        self.mod, m = self.build(d, "mod", self.MODULE, 0)
+        m += bytes(-len(m) % 4)
+        w = struct.unpack("<%dI" % (len(m) // 4), m)
+        lit = 4 * w.index(len(m) - 4)                    # the literal with mod_word's address
+        self.main, code = self.build(d, "main", self.CODE % (len(m), lit, lit, ",".join(map(hex, w))), mkfw.CODE_PA)
+        self.img = os.path.join(d, "t.img")
+        with open(self.img, "wb") as f:
+            f.write(mkfw.image_of_code(code))
+
+    def run_emu(self, *extra):
+        p = subprocess.run([*EMU, self.img, "--headless", "--until", "5ms", *extra], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        return p.returncode, p.stderr
+
+    def test_names(self):
+        prof = os.path.join(self.d, "p")
+        rc, log = self.run_emu("--symbols", self.main, "--symbols", self.mod, "--trace-pc", "leaf,0x01000204,start+2",
+                               "--watch", "0x01000100", "--profile", prof)
+        self.assertEqual(rc, 0, log)
+        self.assertRegex(log, r"at 0x[0-9a-f]{8} <leaf> .* lr [0-9a-f]{8} <start\+0x")
+        self.assertRegex(log, r"at 0x01000204 <mod_entry\+0x4> ")
+        self.assertRegex(log, r"at 0x[0-9a-f]{8} <start\+0x2> ")
+        self.assertRegex(log, r"watch 0x01000100: 0x00000000 -> 0x00000009 by pc 0x[0-9a-f]{8} <start\+0x")
+        self.assertRegex(log, r"coreA: run, pc 0x[0-9a-f]{8} <start\+0x")
+        self.assertRegex(log, r"profile: +100\.0 % +start")
+        # the samples are the same without a trace, and the run is the same without names
+        with open(prof) as f:
+            samples = f.read()
+        self.assertGreater(samples.count("\n"), 100)
+        plain = self.run_emu("--profile", prof)[1]
+        with open(prof) as f:
+            self.assertEqual(samples, f.read())
+        self.assertNotIn("<", plain)
+        self.assertEqual(re.findall(r"coreA: .* (\d+) instr", log), re.findall(r"coreA: .* (\d+) instr", plain))
+
+    def test_other_build(self):
+        """the ELF file of another build gives no names, and the log says so"""
+        other, _ = self.build(self.d, "other", ".type wrong, %function\nwrong:\n.rept 40\nadds r0, #3\n.endr\n.size wrong, . - wrong\n",
+                              mkfw.CODE_PA)
+        rc, log = self.run_emu("--symbols", other)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("<wrong", log)
+        self.assertIn("from another build?", log)
+
+    def test_refused(self):
+        for args, say in ((["--trace-pc", "leaf"], "needs --symbols"), (["--symbols", self.main, "--watch", "nothing"], "no nothing in"),
+                          (["--symbols", self.main, "--trace-pc", "leaf+x"], "is not an address"), (["--trace-pc", "0x12q"], "is not an address"),
+                          (["--symbols", self.mod, "--trace-pc", "mod_entry"], "gets its address when it is loaded"),
+                          (["--symbols", self.img], "not a 32-bit ARM ELF file"), (["--symbols", self.d + "/none"], "No such file")):
+            rc, log = self.run_emu(*args)
+            self.assertNotEqual(rc, 0, args)
+            self.assertIn(say, log)
+        self.assertRegex(self.run_emu("--symbols", self.mod + "@0x01000200", "--trace-pc", "mod_entry")[1], "at 0x01000200 <mod_entry>")
+        stripped = os.path.join(self.d, "s.elf")
+        subprocess.run(["arm-none-eabi-objcopy", "--strip-all", self.main, stripped], check=True)
+        self.assertIn("stripped?", self.run_emu("--symbols", stripped)[1])
+
+    def test_module_not_loaded(self):
+        """a module that isn't in memory isn't searched for at every line of a trace"""
+        absent, _ = self.build(self.d, "absent", ".type gone, %function\ngone:\n.rept 200\nadds r0, #3\n.endr\n.size gone, . - gone\n", 0)
+        t = time.monotonic()
+        rc, log = self.run_emu("--symbols", absent, "--trace-pc", "0x0305002a")
+        self.assertGreater(log.count(" at 0x0305002a "), 20000)
+        self.assertLess(time.monotonic() - t, 20)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Install(unittest.TestCase):
     """--install: another image over FW1; what else is on the flash stays, and so does the installation with --persist"""
     def test_install(self):

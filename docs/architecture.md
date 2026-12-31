@@ -1020,3 +1020,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   instruction under way, whose cost depends on it. The firmware sees nothing: DHCSR.C_DEBUGEN stays 0. Save-state format 13.
   Checked with several hundred stops, steps and watchpoints on both cores while T33 plays music: instruction counts, sound and
   picture as without a debugger, with either JIT setting and the interpreter. Test: GdbServer (tests/rsp.py is the client).
+* 2026-12-31, names (src/debug/symbols.c, --symbols): the ELF symbol table, applied to finished log lines by their wording ("pc 0x...",
+  "lr", "at", "watch"), so no message needs to know about it. A function's first 64 bytes must be in memory at that moment; words with an
+  R_ARM_ABS32 relocation (kept by ld -q) don't count, as a module loader changes them. A file linked at 0 is found by its longest
+  function. For lr the function is that of the call before it. --profile now also samples while --trace-pc is on. Test: Symbols.

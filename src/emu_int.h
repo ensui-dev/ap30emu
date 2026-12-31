@@ -60,6 +60,7 @@ struct emu {
     void *dbg_ctx;
     dbg_point_t bp[DBG_POINTS], wp[DBG_POINTS];
     unsigned nbp, nwp;
+    struct symbols *symbols;                     /* --symbols: names for the addresses in the log (0 = none) */
     bool dbg_reset_halt;                         /* stop core A before its first instruction after the next reset */
 
     void (*ram_sync)(emu_t *e, emu_time_t now);   /* apply due power-domain changes before a RAM access stalls */
