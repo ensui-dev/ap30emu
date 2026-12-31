@@ -26,6 +26,10 @@ typedef struct hwwarn {
 #define DBG_POINTS 64
 typedef struct { uint32_t addr, len; uint8_t kind; struct { ram_t *ram; uint32_t off; } at[2]; } dbg_point_t;
 
+/* An access to a powered-down or unclocked block never ends. On an AP30 the watchdog did not end the mailbox's with PD_HIGH
+ * off (81 s), but did end a store to HIGHRAM without its bus clock (MUNIX M3 device runs); why they differ is not known. */
+enum { BUS_HANG_MEASURED, BUS_HANG_WATCHDOG, BUS_HANG_HOLD };   /* as measured; always ends it; never does */
+
 struct emu {
     core_t core[2];
     bus_map_t *map[2];
@@ -45,6 +49,8 @@ struct emu {
     bool strict;
     bool rom_fault;                              /* --rom-write fault: a store to the boot ROM is a bus error */
     bool rom_stop;                               /* --rom-write stop: it ends the run */
+    uint8_t bus_hang;                            /* --bus-hang: does the watchdog end a hung bus access? BUS_HANG_* */
+    bool bus_hung;                               /* one hangs that the watchdog doesn't end: until a reset */
     bool no_dwt;                                 /* --dwt off: a core without watchpoints */
     bool no_jit;                                 /* --no-jit: interpreter only */
     uint8_t jit_hot;                             /* arrivals before compiling (0 = default; tests use 1) */

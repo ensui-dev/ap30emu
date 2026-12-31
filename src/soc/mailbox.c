@@ -43,9 +43,10 @@ static bool hang_if_off(mbox_t *m, core_t *c, uint32_t off, bool write)
     pmu_sync(m->soc, core_now(c));
     if (pd_high_on(m->soc)) return false;
     emu_hwwarn(m->soc->emu, "mailbox-pd-high-off", "%s: mailbox %s +0x%02x with PD_HIGH powered down (pc 0x%08x): "
-               "the bus hangs, the watchdog does not recover it (M3 device run)", c->name, write ? "write" : "read",
-               off, c->insn_pc);
+               "the bus hangs%s", c->name, write ? "write" : "read", off, c->insn_pc,
+               m->soc->emu->bus_hang == BUS_HANG_WATCHDOG ? "" : ", the watchdog does not recover it (M3 device run)");
     c->state = CORE_STALL;
+    if (m->soc->emu->bus_hang != BUS_HANG_WATCHDOG) m->soc->emu->bus_hung = true;
     return true;
 }
 

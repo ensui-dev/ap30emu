@@ -67,6 +67,12 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   --internal-write-busy 250` gives that back. The official firmware's first start takes 5 s instead of 3.3 s.
 * Save states from 0.3.0 don't load.
 
+### Fixed
+
+* A mailbox access with PD_HIGH off now really holds off the watchdog, as measured on an AP30 (no reset for 81 s). The log said so, but
+  the watchdog still reset the player. A hung access to RAM still ends with the watchdog's reset. `--bus-hang watchdog|hold` makes it always or
+  never end them.
+
 ## [0.3.0] - 2026-12-29
 
 Sound in USB Audio mode, Bluetooth headphones to connect to, the player's two firmware slots, and hardware blocks that can be

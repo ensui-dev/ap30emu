@@ -187,6 +187,10 @@ static void wdt_sched(wdt_t *w)
 static void wdt_fire(emu_t *e, void *arg)
 {
     wdt_t *w = arg;
+    if (e->bus_hung) {
+        emu_log(e, LOG_WARN, "wdt: timeout, but no reset: the hung bus access holds it off (--bus-hang)");
+        return;
+    }
     if ((w->cr & 2) && !w->irq_raised) {
         w->irq_raised = true;
         w->stat = 1;

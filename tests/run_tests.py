@@ -1046,6 +1046,36 @@ MAILBOX_HELD = """
 """
 
 
+# starts the watchdog (shortest period), powers PD_HIGH down and reads the word at %d, which hangs
+HUNG_BUS = """
+  ldr r5, =0x400B0000          @ UART1
+  movs r1, #'S'
+  str r1, [r5]
+  movs r1, #10
+  str r1, [r5]
+  ldr r4, =0x40120000          @ WDT
+  movs r0, #0
+  str r0, [r4, #0x04]
+  movs r0, #0x76
+  str r0, [r4, #0x0C]
+  movs r0, #0x1F               @ on, interrupt first
+  str r0, [r4]
+  ldr r6, =0x50020000          @ PMU
+  movs r0, #2
+  str r0, [r6, #0x0C]          @ PD_HIGH power down
+  ldr r0, =2000
+1:subs r0, #1
+  bne 1b
+  ldr r4, =%d
+  ldr r1, [r4]
+  movs r1, #'!'
+  str r1, [r5]
+  movs r1, #10
+  str r1, [r5]
+  b .
+"""
+
+
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Mailbox(unittest.TestCase):
     def test_held_core_and_pd_high_off(self):
@@ -1053,6 +1083,20 @@ class Mailbox(unittest.TestCase):
         self.assertIn("uart1> 0K", log)
         self.assertIn("mailbox-pd-high-off", log)
         self.assertNotIn("uart1> !", log)
+
+    def test_watchdog_and_a_hung_bus(self):
+        """PD_HIGH off with the watchdog running: it ends a hung RAM access but not the mailbox's (M3 device runs), or as --bus-hang says"""
+        for addr, mode, resets in ((0x40110004, None, False), (0x01000000, None, True), (0x40110004, "watchdog", True),
+                                   (0x01000000, "hold", False), (0x40110004, "hold", False)):
+            with self.subTest(addr=hex(addr), mode=mode):
+                rc, log = run_script(HUNG_BUS % addr, "0.3s quit\n", extra=["--bus-hang", mode] if mode else [])
+                self.assertIn("uart1> S", log)
+                self.assertNotIn("uart1> !", log)
+                self.assertEqual("system reset (watchdog)" in log, resets)
+                self.assertEqual("the hung bus access holds it off" in log, not resets)
+        rc, log = run_script(HUNG_BUS % 0x40110004, "0.1s reset\n0.3s quit\n")
+        self.assertEqual(log.count("uart1> S"), 2)           # a reset from outside ends it
+        self.assertEqual(log.count("the hung bus access holds it off"), 2)
 
 
 # brings the microSD card up at 400 kHz, reads its first two sectors twice with CMD18, each time sending a line: the

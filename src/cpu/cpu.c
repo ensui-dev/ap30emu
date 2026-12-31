@@ -85,6 +85,7 @@ static void stall(core_t *c, uint32_t addr, const char *what)
     emu_hwwarn(c->emu, "unreachable-ram-access", "%s: %s 0x%08x while its power domain is off or its clocks are "
                "gated: the bus stalls (M3 device runs)", c->name, what, addr);
     c->state = CORE_STALL;
+    if (c->emu->bus_hang == BUS_HANG_HOLD) c->emu->bus_hung = true;
 }
 
 static void data_vars(core_t *c)                 /* after a change of a cached region: core_t.data_var */

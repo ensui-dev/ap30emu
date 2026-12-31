@@ -328,6 +328,7 @@ void emu_run(emu_t *e, emu_time_t until)
             e->reset_pending = e->reset_power = false;
             e->resets++;
             emu_log(e, LOG_INFO, "%s (%s)", power ? "power-on reset" : "system reset", e->reset_why);
+            e->bus_hung = false;
             soc_reset(e->soc, power);
             if (e->dbg_reset_halt) {
                 e->dbg_reset_halt = false;
@@ -369,6 +370,7 @@ void emu_state(st_t *st, emu_t *e)
     st_bytes(st, "emu reset", &e->reset_pending, sizeof e->reset_pending);
     st_bytes(st, "emu reset why", e->reset_why, sizeof e->reset_why);
     st_bytes(st, "emu reset power", &e->reset_power, sizeof e->reset_power);
+    st_bytes(st, "emu bus hung", &e->bus_hung, sizeof e->bus_hung);
     st_bytes(st, "emu hwwarn", e->hwwarn, sizeof e->hwwarn);
     st_bytes(st, "emu nhwwarn", &e->nhwwarn, sizeof e->nhwwarn);
 }
