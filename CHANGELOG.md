@@ -32,6 +32,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   also when the computer was too slow while recording.
 * A run in figures: `--report FILE` writes gaps in the sound, the time from a key to the changed picture, both cores' load, storage
   use and more as JSON. `--expect "key.slowest < 100ms"` makes a run fail (exit status 7) when a figure is worse; `--expect list` shows them all.
+* Input scripts, more faults to test drivers with: `irq dmac1 lose [N]` (interrupts that never arrive), `irq dmac1 raise` (one without a cause),
+  `dmac1 3 stall [TIME]` (a transfer that doesn't end) and `i2c0 nak [N]` (a chip that doesn't answer).
 * Input scripts: `dmac1 3 stuck [suspend|disable|both] [TIME]` makes a DMA channel run on when the firmware suspends or disables it, to test
   what a driver does then.
 * `tools/experiment.py`: runs a firmware many times with other timings. `sweep` tries values, `limit` finds where it starts to fail and how much room the

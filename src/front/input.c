@@ -13,6 +13,10 @@
  *   4s   microsd no_start 3    ... do not arrive: no start bit, the transfer ends there
  *   4s   dmac1 3 stuck disable 20ms   DMA channel 3 runs on when it is disabled, for 20 ms (none: until the controller is
  *                             reset); `suspend`: it ignores being suspended; `both` (default)
+ *   4s   dmac1 3 stall 20ms    DMA channel 3 moves nothing for 20 ms (none: until the controller is reset)
+ *   4s   irq dmac1 lose 2      the next 2 interrupts of that line which the firmware waits for never arrive (default 1); a
+ *                              number or a name (irq_name); `irq dmac1 raise`: one arrives without a cause
+ *   4s   i2c0 nak 3            the next 3 chips addressed on I2C0 don't answer (default 1)
  *   4s   set storage.microsd.read x5   change a timing from here on (--list-timings; xN = N times the AP30's; `default`)
  *   4s   microsd write_pause 95ms   the next write command to the card keeps it busy for so long (`internal write_pause`:
  *                             the internal flash); at most 10 s
@@ -204,7 +208,19 @@ void config_write(const config_t *c, FILE *f)
 }
 
 /* ---- input scripts ------------------------------------------------------------------------- */
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_WAIT };
+/* an interrupt line [TRM table 2-1], by number or by the name of its block; -1: neither */
+static int irq_from_name(const char *n)
+{
+    static const struct { const char *name; int line; } T[] = {
+        { "internal", 3 }, { "microsd", 4 }, { "usb", 5 }, { "dmac1", 6 }, { "adc", 20 }, { "uart5", 21 }, { "uart4", 22 }, { "uart3", 23 },
+        { "uart2", 24 }, { "uart1", 25 }, { "uart0", 26 }, { "i2c2", 29 }, { "i2c1", 30 }, { "i2c0", 31 }, { "i2s1", 32 }, { "dmac2", 40 } };
+    for (unsigned i = 0; i < sizeof T / sizeof T[0]; i++) if (!strcmp(n, T[i].name)) return T[i].line;
+    char *e;
+    long v = strtol(n, &e, 10);
+    return *n >= '0' && *n <= '9' && !*e && v < IRQ_LINES ? (int)v : -1;
+}
+
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_IRQ, S_DEAF, S_WAIT };
 enum { W_UART, W_SCREEN, W_CHANGE, W_STILL, W_LIT, W_DARK, W_SOUND, W_SILENCE, W_COUNT };
 static const char *const wait_name[W_COUNT] = { "uart", "screen", "change", "still", "lit", "dark", "sound", "silence" };
 #define PIXELS (SCREEN_W * SCREEN_H)
@@ -415,16 +431,32 @@ script_t *script_load(const char *path, char *err, int errlen)
         } else if (!strcmp(cmd, "dmac1") || !strcmp(cmd, "dmac2")) {
             char what[12] = "both", len[24] = "", more[2] = "";
             bool two = cmd[4] == '2';
-            if (sscanf(line, "%*s %*s %*s %*s %11s %23s %1s", what, len, more) == 3 || strcmp(a2, "stuck")) goto bad;
+            if (sscanf(line, "%*s %*s %*s %*s %11s %23s %1s", what, len, more) == 3 || (strcmp(a2, "stuck") && strcmp(a2, "stall"))) goto bad;
             if (a1[0] < '0' || a1[0] > (two ? '1' : '5') || a1[1]) goto bad;
             emu_time_t d = 0;
+            bool stall = !strcmp(a2, "stall");
+            if (stall && *len) goto bad;
+            if (stall && nf >= 4 && sscanf(line, "%*s %*s %*s %*s %23s", len) == 1) strcpy(what, "both");
             if (*len && (!parse_time(len, &d) || !d)) goto bad;
-            it.arg = !strcmp(what, "suspend") ? DMAC_NO_SUSPEND : !strcmp(what, "disable") ? DMAC_NO_DISABLE :
+            it.arg = stall ? DMAC_STALL : !strcmp(what, "suspend") ? DMAC_NO_SUSPEND : !strcmp(what, "disable") ? DMAC_NO_DISABLE :
                      !strcmp(what, "both") ? DMAC_NO_SUSPEND | DMAC_NO_DISABLE : 0;
             if (!it.arg) goto bad;
             it.kind = S_STICK;
             it.action = two << 4 | (a1[0] - '0');
             it.dur = d;
+            add(sc, it);
+        } else if (!strcmp(cmd, "irq") || (!strncmp(cmd, "i2c", 3) && cmd[3] >= '0' && cmd[3] <= '2' && !cmd[4])) {
+            bool irq = cmd[1] == 'r', raise = irq && !strcmp(a2, "raise");
+            char count[16] = "", more[2] = "", *e;
+            if (irq && (it.action = irq_from_name(a1)) < 0) goto bad;
+            if (!irq) it.action = cmd[3] - '0';
+            if (strcmp(irq ? a2 : a1, irq ? raise ? "raise" : "lose" : "nak")) goto bad;
+            int k = irq ? sscanf(line, "%*s %*s %*s %*s %15s %1s", count, more) : sscanf(line, "%*s %*s %*s %15s %1s", count, more);
+            if (k > 1 || (raise && k == 1)) goto bad;
+            long n = k == 1 ? strtol(count, &e, 10) : 1;
+            if ((k == 1 && (e == count || *e)) || n < 0 || n > 1000000) goto bad;
+            it.kind = irq ? S_IRQ : S_DEAF;
+            it.arg = raise ? -1 : (int)n;
             add(sc, it);
         } else if ((!strcmp(cmd, "microsd") || !strcmp(cmd, "internal")) && !strcmp(a1, "write_pause")) {
             emu_time_t d = 0;
@@ -568,10 +600,27 @@ static void run_item(script_t *sc, const sitem_t *it)
         char t[40] = "until the controller is reset";
         if (it->dur) snprintf(t, sizeof t, "for %.3f ms", (double)it->dur / PS_PER_MS);
         dmac_stick(s, (unsigned)it->action >> 4, (unsigned)it->action & 15, (unsigned)it->arg, it->dur);
-        emu_log(s->emu, LOG_INFO, "script: DMAC%d channel %d ignores being %s, %s", (it->action >> 4) + 1, it->action & 15,
+        if (it->arg == DMAC_STALL) emu_log(s->emu, LOG_INFO, "script: DMAC%d channel %d moves nothing, %s", (it->action >> 4) + 1, it->action & 15, t);
+        else emu_log(s->emu, LOG_INFO, "script: DMAC%d channel %d ignores being %s, %s", (it->action >> 4) + 1, it->action & 15,
                 it->arg == DMAC_NO_SUSPEND ? "suspended" : it->arg == DMAC_NO_DISABLE ? "disabled" : "suspended or disabled", t);
         break;
     }
+    case S_IRQ: {
+        core_t *c = s->emu->core;
+        unsigned e = EXC_IRQ0 + (unsigned)it->action;
+        if (it->arg >= 0) {
+            c[0].irq_lose[it->action] = (uint32_t)it->arg;
+            emu_log(s->emu, LOG_INFO, "script: the next %d interrupts %d get lost", it->arg, it->action);
+            break;
+        }
+        for (int k = 0; k < 2; k++) if (c[k].enabled[e]) cpu_set_pending(&c[k], e);
+        emu_log(s->emu, LOG_INFO, "script: interrupt %d without a cause%s", it->action, c[0].enabled[e] || c[1].enabled[e] ? "" : ": no core has it enabled");
+        break;
+    }
+    case S_DEAF:
+        i2c_deaf((unsigned)it->action, (uint32_t)it->arg);
+        emu_log(s->emu, LOG_INFO, "script: the next %d chips addressed on I2C%d don't answer", it->arg, it->action);
+        break;
     case S_SDFAULT:
         board_fault_sd(b, it->action, (unsigned)it->arg);
         emu_log(s->emu, LOG_INFO, "script: the next %d blocks read from the microSD card %s", it->arg,
@@ -876,6 +925,15 @@ bool script_expect(script_t *sc, const char *text, bool never)
 bool script_verdict(const script_t *sc, emu_t *e, unsigned figures, unsigned failed)
 {
     static const script_t none;
+    /* a fault that never came true: the run says nothing about it */
+    for (int i = 0; i < IRQ_LINES; i++) {
+        const core_t *c = e->core;
+        if (c[0].irq_lose[i])
+            emu_log(e, LOG_WARN, "script: %u of the interrupts %d to lose never came%s", c[0].irq_lose[i], i,
+                    c[0].enabled[EXC_IRQ0 + i] || c[1].enabled[EXC_IRQ0 + i] ? "" : ": no core has it enabled now");
+    }
+    for (unsigned n = 0; n < 3; n++)
+        if (i2c_deaf_left(n)) emu_log(e, LOG_WARN, "script: %u of the addresses on I2C%u to leave unanswered never came", i2c_deaf_left(n), n);
     if (!sc) sc = &none;
     if (!sc->waits && !sc->nex && !figures) return true;
     bool ok = !sc->failed[0] && !failed;

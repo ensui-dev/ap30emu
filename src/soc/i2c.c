@@ -32,6 +32,7 @@ typedef struct i2c {
     unsigned nslaves;
     i2c_slave_t *cur;                            /* addressed slave, until STOP */
     bool cur_read, addressed;
+    uint32_t deaf;                               /* a script's fault: so many chips addressed don't answer */
     bool stuck, warned_stuck;                    /* after a NAK, until the block reset */
     uint32_t pending_ipd;                        /* raised when the phase event fires */
     event_t ev;
@@ -86,6 +87,11 @@ static bool address(i2c_t *b, uint8_t byte)
         if (b->slaves[i]->addr7 == byte >> 1) b->cur = b->slaves[i];
     b->cur_read = byte & 1;
     b->addressed = true;
+    if (b->deaf) {
+        b->deaf--;
+        b->cur = 0;
+        emu_log(b->soc->emu, LOG_INFO, "i2c%u: address 0x%02x gets no answer, as the script asked", b->n, byte >> 1);
+    }
     if (!b->cur) return false;
     return b->cur->start ? b->cur->start(b->cur->ctx, b->cur_read) : true;
 }
@@ -248,6 +254,9 @@ void i2c_reset(soc_t *s, unsigned n)
     b->stuck = b->warned_stuck = false;
     update_irq(b);
 }
+
+void i2c_deaf(unsigned n, uint32_t count) { g_i2c[n].deaf = count; }
+uint32_t i2c_deaf_left(unsigned n) { return g_i2c[n].deaf; }
 
 void i2c_attach(soc_t *s, unsigned n, i2c_slave_t *sl)
 {

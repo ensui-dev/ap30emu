@@ -1034,6 +1034,8 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   a millisecond after it was noticed: the script's line has that time. Events of the same picosecond had no fixed order (it followed from the heap's
   shape, which a script's own events change); now it is the order of their creation, the host's last. The reference run stayed the same.
   Checked with random keys in real windows on the MUNIX player, with sound, on a computer too slow for it. Test: Recorded (tests/window_keys.c).
+* 2026-12-31, faults for driver tests, none measured on a device. A lost interrupt (cpu_set_irq) is a rise of the line that the core doesn't see, until the line
+  falls: a driver that doesn't clear the cause gets no further one either. Only a line that is enabled in the NVIC counts. State format 15. Test: DmaStuck.
 * 2026-12-31, experiments (tools/experiment.py). A tool over the command line (--set, --report, exit status 7), so the emulator knows nothing of it. One run at a
   time unless told otherwise. Test: Experiment.
 * 2026-12-31, the timings a run used (timing_use, src/timing.c). Counted where a value is applied, so a timing that only decides something (does this write

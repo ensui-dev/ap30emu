@@ -217,7 +217,8 @@ void dmac_init(soc_t *s, device_t *d, unsigned which);
 void dmac_reset(soc_t *s, unsigned which);
 /* a fault: for `dur` (0: until the controller is reset) channel `ch` ignores CFG.CH_SUSP and / or being disabled in
  * ChEnReg and goes on moving data; false: no such channel */
-enum { DMAC_NO_SUSPEND = 1, DMAC_NO_DISABLE = 2 };
+/* DMAC_STALL: it moves nothing and never ends, but can be disabled */
+enum { DMAC_NO_SUSPEND = 1, DMAC_NO_DISABLE = 2, DMAC_STALL = 4 };
 bool dmac_stick(soc_t *s, unsigned which, unsigned ch, unsigned what, emu_time_t dur);
 /* hardware handshaking interface (TRM ch. 8, CFGx.HS_SEL_SRC / HS_SEL_DST = 0): the peripheral on `line` answers
  * whether it requests now; a channel without a request waits until the peripheral calls dmac_hs_request */
@@ -228,6 +229,9 @@ void dmac_hs_connect(unsigned which, unsigned line, dma_req_fn fn, void *ctx);
 void dmac_hs_request(soc_t *s, unsigned which, unsigned line, emu_time_t now);
 void i2c_init(soc_t *s, device_t *d, unsigned n);
 void i2c_reset(soc_t *s, unsigned n);
+/* a fault: the next `count` chips addressed on this bus don't answer */
+void i2c_deaf(unsigned n, uint32_t count);
+uint32_t i2c_deaf_left(unsigned n);
 void i2c_attach(soc_t *s, unsigned n, i2c_slave_t *slave);
 void acodec_init(soc_t *s, device_t *d);
 void acodec_reset(soc_t *s);

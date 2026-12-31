@@ -46,7 +46,7 @@ typedef struct dmach {
     bool active;
     bool waiting;                                /* parked until its handshake interface requests */
     bool ending;                                 /* the last items are on their way: done at the event */
-    uint8_t stuck;                               /* a fault from a script: DMAC_NO_SUSPEND, DMAC_NO_DISABLE */
+    uint8_t stuck;                               /* a fault from a script: DMAC_NO_SUSPEND, DMAC_NO_DISABLE, DMAC_STALL */
     bool off_asked;                              /* disabled meanwhile: stops when the fault is over */
     emu_time_t stuck_until;                      /* UINT64_MAX: until the controller is reset */
     bool contend;                                /* the transaction shares a RAM with core B's code */
@@ -221,7 +221,7 @@ static bool stuck(dmach_t *c, unsigned what, emu_time_t now)
     if (!c->stuck) return false;
     if (now < c->stuck_until) return c->stuck & what;
     c->stuck = 0;
-    emu_log(c->d->soc->emu, LOG_INFO, "%s ch%u: can be stopped again", c->d->name, c->n);
+    emu_log(c->d->soc->emu, LOG_INFO, "%s ch%u: works as usual again", c->d->name, c->n);
     if (c->off_asked) stop(c);
     return false;
 }
@@ -247,7 +247,7 @@ static void step(emu_t *e, void *arg)
     dmac_t *d = c->d;
     emu_time_t t = c->ev.when;
     (void)e;
-    bool runs_on = stuck(c, DMAC_NO_SUSPEND, t);
+    bool runs_on = stuck(c, DMAC_NO_SUSPEND, t), stalled = stuck(c, DMAC_STALL, t);
     if (!c->active) return;
     if (c->contend) {
         const core_t *b = &d->soc->emu->core[1];
@@ -260,7 +260,7 @@ static void step(emu_t *e, void *arg)
         }
     }
     if (c->ending) { c->ending = false; finish(c, false); return; }
-    if (((c->cfg_lo & (1u << 8)) && !runs_on) || soc_gated(d->soc, d == &g_dmac[0] ? 0x7D : 0x4B)) {   /* suspended or no clock: later */
+    if (stalled || ((c->cfg_lo & (1u << 8)) && !runs_on) || soc_gated(d->soc, d == &g_dmac[0] ? 0x7D : 0x4B)) {   /* suspended or no clock: later */
         event_schedule(d->soc->emu, &c->ev, t + 10 * PS_PER_US);
         return;
     }

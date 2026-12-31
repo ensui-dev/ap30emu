@@ -1618,10 +1618,10 @@ class SoftResets(unittest.TestCase):
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class DmaStuck(unittest.TestCase):
-    def run_emu(self, d, script, *args):
+    def run_emu(self, d, script, *args, firmware="dmastuck.c"):
         img, sc = os.path.join(d, "t.img"), os.path.join(d, "s.txt")
         with open(img, "wb") as f:
-            f.write(mkfw.image(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dmastuck.c"))))
+            f.write(mkfw.image(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), firmware))))
         with open(sc, "w") as f:
             f.write(script)
         return subprocess.run([*EMU, img, "--headless", "--watch", "0x03080000", "--input", sc, *args], capture_output=True, text=True, timeout=60)
@@ -1637,9 +1637,32 @@ class DmaStuck(unittest.TestCase):
                 self.assertEqual(re.findall(r"watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)[-1:], ["0x00000001"], p.stderr[-3000:])
                 self.assertIn("dmac1 ch3: disabled, but it is stuck and runs on", p.stderr)
 
+    def test_lost_and_false_interrupts_a_stall_and_a_silent_chip(self):
+        lines = "5ms irq dmac1 lose 2\n11ms irq 6 raise\n15ms dmac1 0 stall 5ms\n25ms dmac1 0 stall\n35ms i2c0 nak 2\n"
+        with tempfile.TemporaryDirectory() as d:
+            st = os.path.join(d, "s.state")
+            # saved between the two lost ones: the second gets lost after loading, too
+            for script, *args in [lines, "--until", "60ms", "--save-state", "8ms:" + st], \
+                    ["3ms irq dmac1 raise\n7ms dmac1 0 stall 5ms\n17ms dmac1 0 stall\n27ms i2c0 nak 2\n", "--until", "52ms", "--load-state", st]:
+                for engine in ["--no-jit"], ["--jit-hot", "1"]:
+                    p = self.run_emu(d, script, *args, *engine, firmware="faults.c")
+                    self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                    self.assertEqual(re.findall(r"watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)[-1:], ["0x00000001"], p.stderr[-3000:])
+                    self.assertEqual(p.stderr.count("interrupt 6 lost"), 2 if "--save-state" in args else 1)
+                    self.assertEqual(p.stderr.count("address 0x51 gets no answer"), 2)
+
+    def test_a_fault_that_never_came_true_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self.run_emu(d, "1ms irq dmac1 lose 3\n1ms i2c1 nak 2\n1ms irq usb lose 1\n2ms irq usb lose 0\n", "--until", "3ms")
+            self.assertIn("3 of the interrupts 6 to lose never came: no core has it enabled now", p.stderr)
+            self.assertIn("2 of the addresses on I2C1 to leave unanswered never came", p.stderr)
+            self.assertNotIn("interrupts 5 to lose", p.stderr)
+
     def test_refused(self):
         with tempfile.TemporaryDirectory() as d:
-            for bad in "dmac1 6 stuck", "dmac2 2 stuck", "dmac1 3", "dmac1 3 stuck hard", "dmac1 3 stuck both 0ms", "dmac1 3 stuck both 5ms now", "dmac1 33 stuck":
+            for bad in "dmac1 6 stuck", "dmac2 2 stuck", "dmac1 3", "dmac1 3 stuck hard", "dmac1 3 stuck both 0ms", "dmac1 3 stuck both 5ms now", "dmac1 33 stuck", \
+                    "dmac1 3 stall both", "dmac1 3 stall 0ms", "irq 64 lose", "irq dmac3 lose", "irq 6", "irq 6 lose x", "irq 6 lose 1 2", "irq 6 raise 2", \
+                    "irq -1 lose", "i2c3 nak", "i2c0", "i2c0 nak -1", "i2c0 ack":
                 self.assertEqual(self.run_emu(d, "5ms " + bad + "\n", "--until", "1ms").returncode, 1, bad)
 
 

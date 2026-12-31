@@ -69,6 +69,8 @@ struct core {
     uint8_t pri[EXC_COUNT];                      /* configured priority byte */
     bool pending[EXC_COUNT], active[EXC_COUNT], enabled[EXC_COUNT];
     bool irq_level[IRQ_LINES];
+    bool irq_lost[IRQ_LINES];                    /* a script's fault: this rise of the line never arrived; until it falls */
+    uint32_t irq_lose[IRQ_LINES];                /* how many more to lose, for both cores (core A's copy counts) */
     uint32_t vtor, aircr_prigroup, scr, ccr, shcsr, cfsr, hfsr, mmfar, bfar, actlr;
     uint32_t dfsr, demcr;
     bool dhcsr_reset;                            /* DHCSR.S_RESET_ST: a reset since the last read */

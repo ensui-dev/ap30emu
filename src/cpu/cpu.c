@@ -731,6 +731,14 @@ void cpu_set_pending(core_t *c, unsigned exc)
 void cpu_set_irq(core_t *c, unsigned line, bool level)
 {
     if (line >= IRQ_LINES) return;
+    if (!level) c->irq_lost[line] = false;
+    else if (c->irq_lost[line]) return;
+    else if (c->emu && !c->irq_level[line] && c->enabled[EXC_IRQ0 + line] && c->emu->core[0].irq_lose[line]) {
+        c->emu->core[0].irq_lose[line]--;
+        c->irq_lost[line] = true;
+        emu_log(c->emu, LOG_INFO, "%s: interrupt %u lost, as the script asked", c->name, line);
+        return;
+    }
     c->irq_level[line] = level;
     if (level && !c->active[EXC_IRQ0 + line])
         cpu_set_pending(c, EXC_IRQ0 + line);
