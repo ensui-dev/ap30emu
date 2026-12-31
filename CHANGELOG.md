@@ -59,6 +59,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * Input scripts, storage faults for the microSD card and the internal flash: `microsd unreadable next` (or sector numbers), `microsd read_fails 2`
   (works again after two attempts), `microsd write_fails` (the write is lost and
   the card reports it afterwards), `microsd read_only` (the card protects itself).
+* `tools/experiment.py keys` presses random keys for as long as you like and looks for resets, a player that switched off and a picture that no longer changes. The same
+  number gives the same keys. A script that fails is shortened to the keys it needs.
 
 ### Changed
 

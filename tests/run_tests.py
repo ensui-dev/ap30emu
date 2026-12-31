@@ -3241,6 +3241,38 @@ class Experiment(unittest.TestCase):
             self.assertEqual(p.returncode, 1, p.stdout)
 
 
+    def test_random_keys(self):
+        # a firmware that switches the player off when Right is pressed (key code 0): one key of the many is enough
+        with tempfile.TemporaryDirectory() as d:
+            img, sc, out = os.path.join(d, "t.img"), os.path.join(d, "in.txt"), os.path.join(d, "keys-3.txt")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(POWER_CYCLES.replace("cmp r0, #900", "cmp r0, #60")))
+            with open(sc, "w") as f:
+                f.write("10ms KEYS\n")
+            tool = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "experiment.py")
+
+            def go(*args):
+                return subprocess.run([sys.executable, tool, "keys", "--time", "10s", "--no-alive", "--out", d, *args, "--", *EMU, img, "--headless", "--input", sc],
+                                      capture_output=True, text=True, timeout=120)
+            p = go("--seeds", "3")
+            self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
+            self.assertIn("the player switched itself off", p.stdout)
+            self.assertEqual(go("--seeds", "3", "--off-ok").returncode, 0)
+            self.assertRegex(p.stdout, r"seed 3: 1 of its \d+ keys are enough")
+            with open(out) as f:
+                lines = f.read().split("\n")
+            self.assertRegex(lines[0], r"^\d+ms tap right \d+ms$")
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(subprocess.run([*EMU, img, "--headless", "--input", out], capture_output=True, timeout=60).returncode, 6)
+            p = go("--seeds", "3-4", "--keys", "up,down,left")
+            self.assertEqual((p.returncode, p.stdout.count(" ok ")), (0, 2), p.stdout + p.stderr)
+            for bad in (("--seeds", "x"), ("--seeds", "4-3"), ("--time", "5")):
+                self.assertEqual(go(*bad).returncode, 1, bad)
+            with open(sc, "a") as f:
+                f.write("20ms tap a\n")
+            self.assertEqual(go().returncode, 1)
+
+
 class Recorded(unittest.TestCase):
     """--record and S in the window (src/front/session.c): the script repeats the run exactly"""
     # sends every change of the keys' ADC value and of the wheel's and plugs' pins, so that both differ if a key comes at another moment

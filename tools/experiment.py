@@ -8,14 +8,16 @@
     experiment.py suspects [--factor 3]       [options] -- ...    each timing the run uses, slower, one at a time
     experiment.py guesses                     [options] -- ...    does the result depend on a value nobody has measured?
     experiment.py faults                      [options] -- ...    one hardware fault at a time, where the --input script says FAULT
+    experiment.py keys [--seeds 1-20]         [options] -- ...    random key presses, where the --input script says KEYS
 
 NAME and VALUE as for ap30emu --set (storage.microsd.read, 5ms, x3). A run passes if ap30emu ends with exit status 0 and fails
 with 7: a missed `wait`, --expect, --expect-text or --fail-text. Any other status stops the experiment, except when a fault causes it.
-Exit status: 0 = done, 1 = something went wrong, 7 = suspects, guesses or faults found something that changes the verdict."""
+Exit status: 0 = done, 1 = something went wrong, 7 = suspects, guesses, faults or keys found something that changes the verdict."""
 import argparse
 import concurrent.futures
 import json
 import os
+import random
 import re
 import shlex
 import subprocess
@@ -32,6 +34,7 @@ OTHER = {
     "storage.microsd.write_pause_seed": [],
 }
 SHOW_FAULTS = ["sound.gaps", "sound.time", "run.resets", "run.hardware_warnings"]
+SHOW_KEYS = ["run.resets", "run.hardware_warnings", "key.unanswered", "key.slowest"]
 LINES = ["dmac1", "dmac2", "microsd", "internal", "usb", "adc", "i2s1"]
 FAULTS = (["irq %s %s" % (n, w) for n in LINES for w in ("lose", "late 100ms", "raise")] + ["dmac1 %d stall 100ms" % c for c in range(6)] +
           ["dmac2 %d stall 100ms" % c for c in range(2)] + ["i2c0 nak", "i2c1 nak", "microsd bad_crc", "microsd no_start", "microsd read_only"] +
@@ -229,16 +232,21 @@ def guesses(bench, a):
     return code
 
 
-def faults(bench, a):
+def marked(bench, a, word):
+    """the --input script: its place in the command, its lines, the marked line's number and time"""
     where = [i + 1 for i, v in enumerate(bench.command[:-1]) if v == "--input"]
     if len(where) != 1:
-        raise Trouble("faults needs an --input script in the command")
+        raise Trouble("%s needs an --input script in the command" % a.what)
     with open(bench.command[where[0]]) as f:
         script = f.read().splitlines()
-    marks = [i for i, s in enumerate(script) if s.split("#")[0].split()[1:] == ["FAULT"]]
+    marks = [i for i, s in enumerate(script) if s.split("#")[0].split()[1:] == [word]]
     if len(marks) != 1:
-        raise Trouble("%s: one line has to be `TIME FAULT` or `+TIME FAULT`, where the fault goes" % bench.command[where[0]])
-    when = script[marks[0]].split()[0]
+        raise Trouble("%s: one line has to be `TIME %s` or `+TIME %s`" % (bench.command[where[0]], word, word))
+    return where[0], script, marks[0], script[marks[0]].split()[0]
+
+
+def faults(bench, a):
+    where, script, mark, when = marked(bench, a, "FAULT")
     try:
         tries = [s for s in FAULTS if re.search(a.only, s)] + (a.add or [])
     except re.error as e:
@@ -250,9 +258,9 @@ def faults(bench, a):
         def one(i, fault):
             path = os.path.join(d, "%d.txt" % i)
             with open(path, "w") as f:
-                f.write("\n".join(script[:marks[0]] + ["%s %s" % (when, fault)] + script[marks[0] + 1:]) + "\n")
+                f.write("\n".join(script[:mark] + ["%s %s" % (when, fault)] + script[mark + 1:]) + "\n")
             command = list(bench.command)
-            command[where[0]] = path
+            command[where] = path
             return Bench(command, 1, bench.timeout).run([], any_status=i > 0)
 
         width = max(len(s) for s in tries) + 1
@@ -289,6 +297,101 @@ def faults(bench, a):
     return 7 if bad else 0
 
 
+def random_keys(seed, start, plus, length, names):
+    """lines of taps and wheel steps; the keys share one wire, so one is up for 100 ms before the next goes down"""
+    rnd, t, lines = random.Random(seed), 0.0, []
+    while t < length:
+        at = "%s%dms" % (plus, round((start + t) * 1e3))
+        if rnd.random() < 0.1:
+            lines.append("%s wheel %+d" % (at, rnd.choice((-5, -2, -1, 1, 2, 5))))
+            t += 0.2
+        else:
+            hold = 0.7 if rnd.random() < 0.1 else rnd.choice((0.05, 0.1, 0.2))
+            lines.append("%s tap %s %dms" % (at, rnd.choice(names), round(hold * 1e3)))
+            t += hold
+        t += rnd.choice((0.1, 0.15, 0.3, 0.3, 0.6, 1.5))
+    return lines, t
+
+
+def keys(bench, a):
+    where, script, mark, when = marked(bench, a, "KEYS")
+    if any(s.split("#")[0].strip() for s in script[mark + 1:]):
+        raise Trouble("the KEYS line has to be the script's last one")
+    m = re.fullmatch(r"(\d+)(?:-(\d+))?", a.seeds)
+    if not m or int(m[2] or m[1]) < int(m[1]):
+        raise Trouble("--seeds: 7 or 1-20")
+    seeds = list(range(int(m[1]), int(m[2] or m[1]) + 1))
+    plus = "+" if when[0] == "+" else ""
+    (start, k1), (length, k2) = number(when.lstrip("+")), number(a.time)
+    if k1 != "s" or k2 != "s" or not length:
+        raise Trouble("the KEYS line and --time need times, such as 60s")
+    names = a.keys.split(",")
+
+    with tempfile.TemporaryDirectory() as d:
+        def text_of(lines, end):
+            tail = ["%s%dms wheel -2" % (plus, round((start + end + 1) * 1e3)), "%s%dms wheel +2" % (plus, round((start + end + 1.5) * 1e3)),
+                    "wait change 3s"] if a.alive else ["%s%dms quit" % (plus, round((start + end + 1) * 1e3))]
+            return "\n".join(script[:mark] + lines + tail) + "\n"
+
+        def one(name, lines, end):
+            path = os.path.join(d, "%s.txt" % name)
+            with open(path, "w") as f:
+                f.write(text_of(lines, end))
+            command = list(bench.command)
+            command[where] = path
+            return Bench(command + ["--expect", "run.resets == 0"], 1, bench.timeout).run([], any_status=True)
+
+        def kind(r):
+            return r.status, bool(r.figures.get("run.resets"))
+
+        def why(r):
+            said = [s.split("] ", 1)[-1] for s in r.log.splitlines() if "] error" in s] if r.log else []
+            return said[0][:150] if said else ""
+
+        header(a.show, 10)
+        made = {s: random_keys(s, start, plus, length, names) for s in seeds}
+        bad = []
+        with concurrent.futures.ThreadPoolExecutor(bench.jobs) as pool:
+            todo = [pool.submit(one, "seed%d" % s, *made[s]) for s in seeds]
+            try:
+                for s, t in zip(seeds, todo):
+                    r = t.result()
+                    off = r.status == 6
+                    row("seed %d" % s, r, a.show, 10, "off" if off else None if r.status in (0, 7) else "exit %d" % r.status,
+                        "the player switched itself off" if off else why(r))
+                    if not r.ok and not (off and a.off_ok):
+                        bad.append((s, r))
+            finally:
+                for t in todo:
+                    t.cancel()
+        print("\n%d runs of %s with random keys: %d passed, %d failed" % (len(seeds), a.time, len(seeds) - len(bad), len(bad)))
+        if any(r.status == 6 for s, r in bad):
+            print("Switched off: perhaps the keys chose that in a menu. --off-ok lets it pass.")
+        for s, r in bad:
+            lines, end = made[s]
+            want, runs, step = kind(r), 0, max(1, len(lines) // 2)
+            before = len(lines)
+            while runs < a.shrink and lines:       # leave out half, a quarter ... of the keys as long as it still fails the same way
+                i, less = 0, False
+                while i < len(lines) and runs < a.shrink:
+                    fewer = lines[:i] + lines[i + step:]
+                    runs += 1
+                    if kind(one("less", fewer, end)) == want:
+                        lines, less = fewer, True
+                    else:
+                        i += step
+                if step == 1 and not less:
+                    break
+                step = max(1, step // 2)
+            out = os.path.join(a.out, "keys-%d.txt" % s)
+            with open(out, "w") as f:
+                f.write(text_of(lines, end))
+            command = list(bench.command)
+            command[where] = out
+            print("seed %d: %d of its %d keys are enough: %s" % (s, len(lines), before, shlex.join(command + ["--expect", "run.resets == 0"])))
+    return 7 if bad else 0
+
+
 def main():
     argv = sys.argv[1:]
     command = []
@@ -315,19 +418,27 @@ def main():
     s = sub.add_parser("faults", parents=[common])
     s.add_argument("--only", default="", metavar="REGEX", help="only the faults that match, such as 'dmac1|i2c'")
     s.add_argument("--add", action="append", metavar="LINE", help="one more, as in a script without its time: 'irq dmac1 lose 5'; repeatable")
+    s = sub.add_parser("keys", parents=[common])
+    s.add_argument("--seeds", default="1-20", metavar="A-B", help="one run for each number; the same number gives the same keys (default 1-20)")
+    s.add_argument("--time", default="60s", help="how long keys are pressed, in emulated time (default 60s)")
+    s.add_argument("--keys", default="right,up,left,down,function,play,b,a", help="which (default: all but power)")
+    s.add_argument("--no-alive", dest="alive", action="store_false", help="don't turn the wheel at the end to see whether the picture still changes")
+    s.add_argument("--off-ok", action="store_true", help="the player may switch itself off, as from a menu")
+    s.add_argument("--shrink", type=int, default=60, metavar="RUNS", help="runs to spend on shortening a failing script (default 60)")
+    s.add_argument("--out", default=".", metavar="DIR", help="where failing scripts go, as keys-SEED.txt (default: here)")
     a = p.parse_args(argv)
     if not command:
         p.error("the ap30emu command goes behind --")
     if a.jobs < 1:
         p.error("--jobs: at least 1")
-    a.show = a.show or (SHOW_FAULTS if a.what == "faults" else SHOW)
+    a.show = a.show or ({"faults": SHOW_FAULTS, "keys": SHOW_KEYS}.get(a.what, SHOW))
     bench = Bench(command, a.jobs, a.timeout)
     try:
         listed = subprocess.run([command[0], "--expect", "list"], capture_output=True, text=True, timeout=60).stdout
         for f in a.show:
             if not re.search(r"^  %s " % re.escape(f), listed, re.M):
                 raise Trouble("no figure %s; ap30emu --expect list shows them" % f)
-        return {"sweep": sweep, "limit": limit, "suspects": suspects, "guesses": guesses, "faults": faults}[a.what](bench, a)
+        return {"sweep": sweep, "limit": limit, "suspects": suspects, "guesses": guesses, "faults": faults, "keys": keys}[a.what](bench, a)
     except (Trouble, OSError) as e:
         print("experiment.py: %s" % e, file=sys.stderr)
         return 1
