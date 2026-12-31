@@ -35,6 +35,7 @@ OTHER = {
 }
 SHOW_FAULTS = ["sound.gaps", "sound.time", "run.resets", "run.hardware_warnings"]
 SHOW_KEYS = ["run.resets", "run.hardware_warnings", "key.unanswered", "key.slowest"]
+PLUGS = ["headphone_35 off", "headphone_35 on", "headphone_44 off", "headphone_44 on", "vbus on", "vbus off", "microsd off", "microsd on"]
 LINES = ["dmac1", "dmac2", "microsd", "internal", "usb", "adc", "i2s1"]
 FAULTS = (["irq %s %s" % (n, w) for n in LINES for w in ("lose", "late 100ms", "raise")] + ["dmac1 %d stall 100ms" % c for c in range(6)] +
           ["dmac2 %d stall 100ms" % c for c in range(2)] + ["i2c0 nak", "i2c1 nak", "microsd bad_crc", "microsd no_start", "microsd read_only"] +
@@ -297,12 +298,14 @@ def faults(bench, a):
     return 7 if bad else 0
 
 
-def random_keys(seed, start, plus, length, names):
-    """lines of taps and wheel steps; the keys share one wire, so one is up for 100 ms before the next goes down"""
+def random_keys(seed, start, plus, length, names, others):
+    """lines of taps and wheel steps, one in 12 from a list of `others`; the keys share one wire, so one is up for 100 ms before the next goes down"""
     rnd, t, lines = random.Random(seed), 0.0, []
     while t < length:
         at = "%s%dms" % (plus, round((start + t) * 1e3))
-        if rnd.random() < 0.1:
+        if others and rnd.random() < 1 / 12:
+            lines.append("%s %s" % (at, rnd.choice(rnd.choice(others))))
+        elif rnd.random() < 0.1:
             lines.append("%s wheel %+d" % (at, rnd.choice((-5, -2, -1, 1, 2, 5))))
             t += 0.2
         else:
@@ -326,12 +329,16 @@ def keys(bench, a):
     if k1 != "s" or k2 != "s" or not length:
         raise Trouble("the KEYS line and --time need times, such as 60s")
     names = a.keys.split(",")
+    others = [PLUGS] * a.plugs + [FAULTS] * a.faults
+    calm = 3.0 if a.plugs else 0.0                   # at the end: cable out, card in, and time to settle
 
     with tempfile.TemporaryDirectory() as d:
         def text_of(lines, end):
+            back = ["%s%dms %s" % (plus, round((start + end + 0.5) * 1e3), s) for s in ("vbus off", "microsd on") if a.plugs]
+            end += calm
             tail = ["%s%dms wheel -2" % (plus, round((start + end + 1) * 1e3)), "%s%dms wheel +2" % (plus, round((start + end + 1.5) * 1e3)),
                     "wait change 3s"] if a.alive else ["%s%dms quit" % (plus, round((start + end + 1) * 1e3))]
-            return "\n".join(script[:mark] + lines + tail) + "\n"
+            return "\n".join(script[:mark] + lines + back + tail) + "\n"
 
         def one(name, lines, end):
             path = os.path.join(d, "%s.txt" % name)
@@ -349,7 +356,7 @@ def keys(bench, a):
             return said[0][:150] if said else ""
 
         header(a.show, 10)
-        made = {s: random_keys(s, start, plus, length, names) for s in seeds}
+        made = {s: random_keys(s, start, plus, length, names, others) for s in seeds}
         bad = []
         with concurrent.futures.ThreadPoolExecutor(bench.jobs) as pool:
             todo = [pool.submit(one, "seed%d" % s, *made[s]) for s in seeds]
@@ -388,7 +395,7 @@ def keys(bench, a):
                 f.write(text_of(lines, end))
             command = list(bench.command)
             command[where] = out
-            print("seed %d: %d of its %d keys are enough: %s" % (s, len(lines), before, shlex.join(command + ["--expect", "run.resets == 0"])))
+            print("seed %d: %d of its %d lines are enough: %s" % (s, len(lines), before, shlex.join(command + ["--expect", "run.resets == 0"])))
     return 7 if bad else 0
 
 
@@ -423,6 +430,8 @@ def main():
     s.add_argument("--time", default="60s", help="how long keys are pressed, in emulated time (default 60s)")
     s.add_argument("--keys", default="right,up,left,down,function,play,b,a", help="which (default: all but power)")
     s.add_argument("--no-alive", dest="alive", action="store_false", help="don't turn the wheel at the end to see whether the picture still changes")
+    s.add_argument("--plugs", action="store_true", help="also headphones, USB power and the microSD card in and out")
+    s.add_argument("--faults", action="store_true", help="also the hardware faults of `faults`")
     s.add_argument("--off-ok", action="store_true", help="the player may switch itself off, as from a menu")
     s.add_argument("--shrink", type=int, default=60, metavar="RUNS", help="runs to spend on shortening a failing script (default 60)")
     s.add_argument("--out", default=".", metavar="DIR", help="where failing scripts go, as keys-SEED.txt (default: here)")

@@ -3258,7 +3258,7 @@ class Experiment(unittest.TestCase):
             self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
             self.assertIn("the player switched itself off", p.stdout)
             self.assertEqual(go("--seeds", "3", "--off-ok").returncode, 0)
-            self.assertRegex(p.stdout, r"seed 3: 1 of its \d+ keys are enough")
+            self.assertRegex(p.stdout, r"seed 3: 1 of its \d+ lines are enough")
             with open(out) as f:
                 lines = f.read().split("\n")
             self.assertRegex(lines[0], r"^\d+ms tap right \d+ms$")
@@ -3266,6 +3266,13 @@ class Experiment(unittest.TestCase):
             self.assertEqual(subprocess.run([*EMU, img, "--headless", "--input", out], capture_output=True, timeout=60).returncode, 6)
             p = go("--seeds", "3-4", "--keys", "up,down,left")
             self.assertEqual((p.returncode, p.stdout.count(" ok ")), (0, 2), p.stdout + p.stderr)
+            # with plugs and faults, all of which the emulator has to understand; the whole script is saved
+            p = go("--seeds", "5", "--time", "60s", "--plugs", "--faults", "--shrink", "0")
+            self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
+            with open(os.path.join(d, "keys-5.txt")) as f:
+                mixed = f.read()
+            for word in "vbus", "microsd o", "headphone_", "irq ", "tap ", "wheel ":
+                self.assertIn(word, mixed)
             for bad in (("--seeds", "x"), ("--seeds", "4-3"), ("--time", "5")):
                 self.assertEqual(go(*bad).returncode, 1, bad)
             with open(sc, "a") as f:
