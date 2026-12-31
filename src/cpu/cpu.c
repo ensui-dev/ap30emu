@@ -729,15 +729,66 @@ void cpu_set_pending(core_t *c, unsigned exc)
     }
 }
 
+/* the next late interrupt of either core */
+static void irq_late_sched(emu_t *e)
+{
+    emu_time_t next = 0;
+    for (int k = 0; k < 2; k++)
+        for (unsigned i = 0; i < IRQ_LINES; i++) {
+            emu_time_t t = e->core[k].irq_due[i];
+            if (t && (!next || t < next)) next = t;
+        }
+    if (next) event_schedule(e, &e->irq_event, next);
+    else event_cancel(e, &e->irq_event);
+}
+
+/* it arrives even if the line has fallen since: an interrupt the NVIC has taken note of does, too */
+static void irq_late_fire(emu_t *e, void *arg)
+{
+    (void)arg;
+    emu_time_t now = e->irq_event.when;
+    for (int k = 0; k < 2; k++)
+        for (unsigned i = 0; i < IRQ_LINES; i++) {
+            core_t *c = &e->core[k];
+            if (!c->irq_due[i] || c->irq_due[i] > now) continue;
+            c->irq_due[i] = 0;
+            c->irq_level[i] = c->irq_in[i];
+            emu_log(e, LOG_INFO, "%s: the late interrupt %u arrives%s", c->name, i, c->irq_in[i] ? "" : ", its cause is gone");
+            if (!c->active[EXC_IRQ0 + i] || !c->irq_in[i]) cpu_set_pending(c, EXC_IRQ0 + i);
+        }
+    irq_late_sched(e);
+}
+
+void cpu_irq_init(emu_t *e) { event_init(&e->irq_event, irq_late_fire, 0); }
+
+/* a late interrupt doesn't arrive any more: the firmware cleared what is pending, or a reset */
+static void irq_late_drop(core_t *c, unsigned line)
+{
+    if (!c->irq_due[line]) return;
+    c->irq_due[line] = 0;
+    c->irq_level[line] = c->irq_in[line];
+    irq_late_sched(c->emu);
+}
+
 void cpu_set_irq(core_t *c, unsigned line, bool level)
 {
     if (line >= IRQ_LINES) return;
+    if (c->irq_due[line]) { c->irq_in[line] = level; return; }
     if (!level) c->irq_lost[line] = false;
     else if (c->irq_lost[line]) return;
     else if (c->emu && !c->irq_level[line] && c->enabled[EXC_IRQ0 + line] && c->emu->core[0].irq_lose[line]) {
         c->emu->core[0].irq_lose[line]--;
         c->irq_lost[line] = true;
         emu_log(c->emu, LOG_INFO, "%s: interrupt %u lost, as the script asked", c->name, line);
+        return;
+    } else if (c->emu && !c->irq_level[line] && c->enabled[EXC_IRQ0 + line] && c->emu->core[0].irq_late[line]) {
+        emu_t *e = c->emu;
+        e->core[0].irq_late[line]--;
+        c->irq_in[line] = true;
+        c->irq_due[line] = (e->cur_core ? core_now(e->cur_core) : e->now) + e->core[0].irq_late_by[line];
+        irq_late_sched(e);
+        emu_log(e, LOG_INFO, "%s: interrupt %u arrives %.3f ms late, as the script asked", c->name, line,
+                (double)e->core[0].irq_late_by[line] / (double)PS_PER_MS);
         return;
     }
     c->irq_level[line] = level;
@@ -1020,7 +1071,11 @@ static void scs_write32(core_t *c, uint32_t off, uint32_t v)
     if (off >= 0x100 && off < 0x140) { bits_apply(c, c->enabled, 0x100, off, v, true); goto upd; }
     if (off >= 0x180 && off < 0x1C0) { bits_apply(c, c->enabled, 0x180, off, v, false); goto upd; }
     if (off >= 0x200 && off < 0x240) { bits_apply(c, c->pending, 0x200, off, v, true); goto upd; }
-    if (off >= 0x280 && off < 0x2C0) { bits_apply(c, c->pending, 0x280, off, v, false); goto upd; }
+    if (off >= 0x280 && off < 0x2C0) {
+        for (unsigned i = 0, base = (off - 0x280) * 8; i < 32 && base + i < IRQ_LINES; i++) if (v >> i & 1) irq_late_drop(c, base + i);
+        bits_apply(c, c->pending, 0x280, off, v, false);
+        goto upd;
+    }
     if (off >= 0x400 && off < 0x400 + IRQ_LINES) {
         for (unsigned i = 0; i < 4; i++) c->pri[EXC_IRQ0 + off - 0x400 + i] = (uint8_t)(v >> (8 * i)) & pri_mask(c);
         goto upd;
@@ -1154,6 +1209,7 @@ void cpu_reset(core_t *c, uint32_t vtor)
 {
     emu_time_t now = core_now(c);
     event_cancel(c->emu, &c->syst_event);
+    for (unsigned i = 0; i < IRQ_LINES; i++) irq_late_drop(c, i);
     memset(c->r, 0, sizeof c->r);
     memset(c->pri, 0, sizeof c->pri);
     memset(c->pending, 0, sizeof c->pending);

@@ -447,12 +447,14 @@ script_t *script_load(const char *path, char *err, int errlen)
             add(sc, it);
         } else if (!strcmp(cmd, "irq") || (!strncmp(cmd, "i2c", 3) && cmd[3] >= '0' && cmd[3] <= '2' && !cmd[4])) {
             bool irq = cmd[1] == 'r', raise = irq && !strcmp(a2, "raise");
-            char count[16] = "", more[2] = "", *e;
+            char count[16] = "", len[24] = "", more[2] = "", *e;
+            bool late = irq && !strcmp(a2, "late");
             if (irq && (it.action = irq_from_name(a1)) < 0) goto bad;
             if (!irq) it.action = cmd[3] - '0';
-            if (strcmp(irq ? a2 : a1, irq ? raise ? "raise" : "lose" : "nak")) goto bad;
-            int k = irq ? sscanf(line, "%*s %*s %*s %*s %15s %1s", count, more) : sscanf(line, "%*s %*s %*s %15s %1s", count, more);
+            if (strcmp(irq ? a2 : a1, irq ? raise ? "raise" : late ? "late" : "lose" : "nak")) goto bad;
+            int k = late ? sscanf(line, "%*s %*s %*s %*s %23s %15s %1s", len, count, more) - 1 : irq ? sscanf(line, "%*s %*s %*s %*s %15s %1s", count, more) : sscanf(line, "%*s %*s %*s %15s %1s", count, more);
             if (k > 1 || (raise && k == 1)) goto bad;
+            if (late && (!parse_time(len, &it.dur) || !it.dur || it.dur > 1000 * PS_PER_S)) goto bad;
             long n = k == 1 ? strtol(count, &e, 10) : 1;
             if ((k == 1 && (e == count || *e)) || n < 0 || n > 1000000) goto bad;
             it.kind = irq ? S_IRQ : S_DEAF;
@@ -608,6 +610,12 @@ static void run_item(script_t *sc, const sitem_t *it)
     case S_IRQ: {
         core_t *c = s->emu->core;
         unsigned e = EXC_IRQ0 + (unsigned)it->action;
+        if (it->dur) {
+            c[0].irq_late[it->action] = (uint32_t)it->arg;
+            c[0].irq_late_by[it->action] = it->dur;
+            emu_log(s->emu, LOG_INFO, "script: the next %d interrupts %d arrive %.3f ms late", it->arg, it->action, (double)it->dur / (double)PS_PER_MS);
+            break;
+        }
         if (it->arg >= 0) {
             c[0].irq_lose[it->action] = (uint32_t)it->arg;
             emu_log(s->emu, LOG_INFO, "script: the next %d interrupts %d get lost", it->arg, it->action);
@@ -928,8 +936,9 @@ bool script_verdict(const script_t *sc, emu_t *e, unsigned figures, unsigned fai
     /* a fault that never came true: the run says nothing about it */
     for (int i = 0; i < IRQ_LINES; i++) {
         const core_t *c = e->core;
-        if (c[0].irq_lose[i])
-            emu_log(e, LOG_WARN, "script: %u of the interrupts %d to lose never came%s", c[0].irq_lose[i], i,
+        for (int late = 0; late < 2; late++)
+            if (late ? c[0].irq_late[i] : c[0].irq_lose[i])
+                emu_log(e, LOG_WARN, "script: %u of the interrupts %d to %s never came%s", late ? c[0].irq_late[i] : c[0].irq_lose[i], i, late ? "delay" : "lose",
                     c[0].enabled[EXC_IRQ0 + i] || c[1].enabled[EXC_IRQ0 + i] ? "" : ": no core has it enabled now");
     }
     for (unsigned n = 0; n < 3; n++)

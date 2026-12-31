@@ -51,6 +51,7 @@ struct emu {
     bool rom_stop;                               /* --rom-write stop: it ends the run */
     uint8_t bus_hang;                            /* --bus-hang: does the watchdog end a hung bus access? BUS_HANG_* */
     bool bus_hung;                               /* one hangs that the watchdog doesn't end: until a reset */
+    event_t irq_event;                           /* the next late interrupt (core_t.irq_due) */
     bool no_dwt;                                 /* --dwt off: a core without watchpoints */
     bool no_jit;                                 /* --no-jit: interpreter only */
     uint8_t jit_hot;                             /* arrivals before compiling (0 = default; tests use 1) */

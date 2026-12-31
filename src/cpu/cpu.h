@@ -70,6 +70,10 @@ struct core {
     bool pending[EXC_COUNT], active[EXC_COUNT], enabled[EXC_COUNT];
     bool irq_level[IRQ_LINES];
     bool irq_lost[IRQ_LINES];                    /* a script's fault: this rise of the line never arrived; until it falls */
+    emu_time_t irq_due[IRQ_LINES];               /* a script's fault: a rise of the line that arrives only then (0 = none) */
+    bool irq_in[IRQ_LINES];                      /* the line meanwhile */
+    uint32_t irq_late[IRQ_LINES];                /* how many more to delay, for both cores (core A's copy counts), and by how long */
+    emu_time_t irq_late_by[IRQ_LINES];
     uint32_t irq_lose[IRQ_LINES];                /* how many more to lose, for both cores (core A's copy counts) */
     uint32_t vtor, aircr_prigroup, scr, ccr, shcsr, cfsr, hfsr, mmfar, bfar, actlr;
     uint32_t dfsr, demcr;
@@ -198,6 +202,7 @@ int cpu_watch_hit(const core_t *c, const struct ram *ram, uint32_t off, int size
 unsigned cpu_step(core_t *c);
 void cpu_set_hz(core_t *c, uint64_t hz);
 void cpu_set_irq(core_t *c, unsigned line, bool level);
+void cpu_irq_init(emu_t *e);
 void cpu_set_pending(core_t *c, unsigned exc);
 void cpu_sev(core_t *c);
 /* Re-evaluate whether a sleeping core should wake. */

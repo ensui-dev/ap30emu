@@ -262,6 +262,7 @@ emu_t *emu_new(void)
      * reacts; with 1 us the stock core B overwrote its own unread message in some runs (docs/architecture.md) */
     e->quantum = PS_PER_US / 4;
     timing_defaults(e->tm);
+    cpu_irq_init(e);
     e->log_level = LOG_INFO;
     return e;
 }

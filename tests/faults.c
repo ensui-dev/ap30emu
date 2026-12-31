@@ -43,6 +43,19 @@ static int copy(void)                            /* did its interrupt arrive? */
     return came;
 }
 
+/* starts a copy whose interrupt comes 3 ms late: 0 if it is there at `us` but wasn't 1 ms before */
+static int copy_late(uint32_t us, int clear)
+{
+    ICPR = DMA_IRQ;                              /* what earlier steps left */
+    start();
+    while (CHEN & 1) { }
+    if (clear) R(0x60000338u) = 1;
+    until_us(us - 1000);
+    CHECK(!(ISPR & DMA_IRQ));
+    until_us(us + 1000);
+    return !(ISPR & DMA_IRQ);
+}
+
 static uint32_t ask_rtc(void)
 {
     R(I2C0) = 1;
@@ -100,6 +113,20 @@ int main(void)
     CHECK(ask_rtc() == NAK);
     CHECK(ask_rtc() == NAK);
     CHECK(ask_rtc() == DONE);
+    until_us(41000);                             /* 40 ms: the next three arrive 3 ms late */
+    CHECK(!copy_late(44000, 0) && (RAW_TFR & 1));   /* the cause still there */
+    R(0x60000338u) = 1;
+    ICPR = DMA_IRQ;
+    until_us(45500);
+    CHECK(!copy_late(48500, 1) && !RAW_TFR);     /* the cause cleared meanwhile: it arrives all the same */
+    ICPR = DMA_IRQ;
+    start();
+    while (CHEN & 1) { }
+    R(0x60000338u) = 1;
+    ICPR = DMA_IRQ;                              /* cleared in the NVIC as well: it doesn't */
+    until_us(54000);
+    CHECK(!(ISPR & DMA_IRQ));
+    CHECK(copy());
     RESULT = 1;
     for (;;) { }
 }
