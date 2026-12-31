@@ -62,6 +62,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * `tools/experiment.py keys` presses random keys for as long as you like and looks for resets, a player that switched off and a picture that no longer changes. The same
   number gives the same keys. `--plugs` and `--faults` mix in headphones, USB power, the card and hardware faults. A script that fails
   is shortened to the lines it needs.
+* `tools/testlibrary.py DIR` makes a music library that is hard on a player: 300 healthy songs and over 700 other files with odd names, damaged tags, songs that end
+  too early, wrong contents and deep folders. All generated, the same every time.
 
 ### Changed
 

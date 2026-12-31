@@ -3503,6 +3503,49 @@ PAD  subs r0, #1
             self.assertIn("unknown action", p.stderr)
 
 
+class TestLibrary(unittest.TestCase):
+    """tools/testlibrary.py: the same files every time, healthy ones that are healthy, and a card can hold them"""
+    TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "testlibrary.py")
+
+    def make(self, d, *args):
+        p = subprocess.run([sys.executable, self.TOOL, d, "--songs", "12", "--seconds", "0.5", *args], capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return host_tree(d)
+
+    def test_same_again(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = (self.make(os.path.join(d, n)) for n in "ab")
+            self.assertEqual(a, b)
+            other = self.make(os.path.join(d, "c"), "--seed", "2", "--only", "good")
+            self.assertNotEqual({k for k in a if k.startswith("Music")}, set(other))
+            tags = self.make(os.path.join(d, "t"), "--only", "tags")
+            self.assertEqual(tags, {k: v for k, v in a.items() if k == "Tags" or k.startswith("Tags/")})     # a group doesn't depend on the others
+            p = subprocess.run([sys.executable, self.TOOL, os.path.join(d, "a")], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("not an empty folder", p.stderr)
+
+    @unittest.skipUnless(shutil.which("flac"), "no flac")
+    def test_healthy_flac(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.make(d, "--only", "good", "--songs", "30")
+            songs = [os.path.join(b, f) for b, _, fs in os.walk(d) for f in fs if f.endswith(".flac")]
+            self.assertTrue(songs)
+            p = subprocess.run(["flac", "-t", "-s", "-w", *songs], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_on_a_card(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, img, card = (os.path.join(d, n) for n in ("lib", "t.img", "card.img"))
+            tree = self.make(src)
+            with open(img, "wb") as f:
+                f.write(mkfw.image("b ."))
+            p = subprocess.run([*EMU, img, "--headless", "--until", "0.01s", "--sd-dir", src, "--sd-fs", "exfat", "--export-sd", card],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertNotIn("skipped", p.stderr)
+            self.assertEqual(exfat_tree(card, 8192), tree)
+
+
 class BlinkTrace(unittest.TestCase):
     def test_decode(self):
         import tempfile
