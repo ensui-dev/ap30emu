@@ -387,6 +387,15 @@ int main(void)
     cmd(17, 30, RESP | DATA);
     for (int i = 0; i < 1000 && !(rd(0x44) & 8); i++) run_us(10);
     CHECK(rd(0x44) & (1u << 9), "unreadable: it stays so");
+    card.nbad = 0;
+    card.read_fails = 2;
+    for (int k = 0; k < 3; k++) {
+        wr(0x44, 0xFFFF);
+        cmd(17, 30, RESP | DATA);
+        for (int i = 0; i < 1000 && !(rd(0x44) & 8) && k < 2; i++) run_us(10);
+        CHECK(k < 2 ? (rd(0x44) & (1u << 9)) && (rd(0x30) & (1u << 19)) : !read_words(buf, 128) && buf[127] == 0xD000007Fu, "read_fails: twice, then the data comes");
+    }
+    CHECK(sdcard_spoil(&card, 30, 30) && card.nbad == 1, "read_fails: the sector itself is good");
     CHECK(sdcard_spoil(&card, 100, 100 + SDCARD_BAD - 2) && !sdcard_spoil(&card, 1000, 1000), "unreadable: as many as there is room for");
     card.nbad = 0;
     for (int ro = 0; ro < 2; ro++) {

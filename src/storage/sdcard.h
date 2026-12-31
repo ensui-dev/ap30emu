@@ -68,6 +68,7 @@ typedef struct sdcard {
 #define SDCARD_BAD 256
     uint64_t bad[SDCARD_BAD];                    /* sectors that read back as uncorrectable: torn (SDCARD_TORN_ECC), or a script's */
     unsigned bad_next;                           /* so many of the next sectors read turn out to be such */
+    unsigned read_fails;                         /* so many of the next attempts to read a sector fail, then it works again */
     unsigned write_fails;                        /* so many of the next sectors written are lost: the data is taken, R1 bit 19 follows */
     bool read_only;                              /* the card protects itself for good: writes are lost, R1 bit 26, CSD bit 13 */
     uint64_t lost, lost_lba;                     /* sectors lost that way, and the last one */

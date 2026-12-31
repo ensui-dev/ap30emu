@@ -1425,9 +1425,12 @@ class SdFaults(unittest.TestCase):
         rc, log = run_script(SD_READS, "0s microsd unreadable next\n", "0.2s", ["--microsd"])
         self.assertIn("sdmmc: sector 0 can't be read", log)
         self.assertNotIn("never came", log)
+        rc, log = run_script(SD_READS, "0s microsd read_fails\n0s internal read_fails 3\n", "0.2s", ["--microsd"])
+        self.assertIn("sdmmc: sector 0 can't be read", log)
+        self.assertIn("3 of the reads from the internal flash to fail never came", log)
         self.assertEqual(self.reads("0s microsd unreadable 0-9\n0s microsd unreadable next 5\n0s microsd unreadable none\n"), self.reads(""))
         for bad in ("unreadable", "unreadable 5-4", "unreadable 0-256", "unreadable x", "unreadable -1", "unreadable next x", "unreadable next 1 2",
-                    "unreadable 5 6", "write_fails x", "write_fails 1 2", "read_only on", "read_only off 1"):
+                    "unreadable 5 6", "write_fails x", "write_fails 1 2", "read_fails x", "read_fails 1 2", "read_only on", "read_only off 1"):
             rc, log = run_script(SD_READS, "0s microsd %s\n" % bad, "0.01s", ["--microsd"])
             self.assertNotEqual(rc, 0, bad)
             self.assertIn("not understood", log)

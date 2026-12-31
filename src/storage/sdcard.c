@@ -202,7 +202,9 @@ static bool load_block(sdcard_t *c)
         c->bad_next--;
         (void)sdcard_spoil(c, c->lba, c->lba);
     }
-    if (bad_index(c, c->lba) >= 0) {             /* uncorrectable: no data, the error in the next R1 */
+    bool passing = c->read_fails > 0;
+    if (passing) c->read_fails--;
+    if (passing || bad_index(c, c->lba) >= 0) {  /* uncorrectable: no data, the error in the next R1 */
         c->ecc_fail = true;
         c->status_err |= R1_ERROR;
         c->blk_len = c->blk_pos = 0;
