@@ -65,7 +65,12 @@ typedef struct sdcard {
     uint8_t torn_mode;                           /* SDCARD_TORN_*: what the sector in progress holds after a cut */
     bool ecc_fail;                               /* the last block load hit an unreadable sector */
     unsigned nbad;
-    uint64_t bad[16];                            /* torn sectors that read back as uncorrectable (SDCARD_TORN_ECC) */
+#define SDCARD_BAD 256
+    uint64_t bad[SDCARD_BAD];                    /* sectors that read back as uncorrectable: torn (SDCARD_TORN_ECC), or a script's */
+    unsigned bad_next;                           /* so many of the next sectors read turn out to be such */
+    unsigned write_fails;                        /* so many of the next sectors written are lost: the data is taken, R1 bit 19 follows */
+    bool read_only;                              /* the card protects itself for good: writes are lost, R1 bit 26, CSD bit 13 */
+    uint64_t lost, lost_lba;                     /* sectors lost that way, and the last one */
     void (*on_cut)(void *ctx, struct sdcard *c, bool torn);
     /* each sector written (--write-log) */
     void (*on_write)(void *ctx, struct sdcard *c, uint64_t lba);
@@ -78,6 +83,8 @@ void sdcard_power_cycle(sdcard_t *c);
 void sdcard_swap(sdcard_t *c);
 /* one of these sectors cannot be read (torn by a power cut, SDCARD_TORN_ECC) */
 bool sdcard_unreadable(const sdcard_t *c, uint64_t lba, uint64_t n);
+/* sectors `lba` to `last` can't be read until they are written again; false = no room for so many */
+bool sdcard_spoil(sdcard_t *c, uint64_t lba, uint64_t last);
 /* the card stops answering (no response, no data, no CRC status) or comes back as after power-up */
 void sdcard_hang(sdcard_t *c, bool on);
 /* the AP30's internal chip as measured (MUNIX M6a): SD 2.0 standard capacity, byte addressing */

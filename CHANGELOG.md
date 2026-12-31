@@ -54,8 +54,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   internal flash stay, so an update over a used player (`--persist`, `--emmc`) can be tested.
 * `tools/compare_sound.py A.wav B.wav` says whether two recorded runs sound the same, sample by sample, or where they first differ.
 * `--dwt-delay` and `--late-bus-faults` set how many cycles behind a buffered store its watchpoint and its bus fault come.
-* `tools/experiment.py faults` tries 33 hardware faults one after another at a chosen moment of a run (lost, late and false interrupts, stalled DMA channels,
+* `tools/experiment.py faults` tries 38 hardware faults one after another at a chosen moment of a run (lost, late and false interrupts, stalled DMA channels,
   chips that don't answer, damaged card data) and shows in a table what still works.
+* Input scripts, storage faults for the microSD card and the internal flash: `microsd unreadable next` (or sector numbers), `microsd write_fails` (the write is lost and
+  the card reports it afterwards), `microsd read_only` (the card protects itself).
 
 ### Changed
 

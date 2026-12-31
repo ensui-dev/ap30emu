@@ -1418,6 +1418,20 @@ class SdFaults(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertIn("not understood", log)
 
+    def test_unreadable_lost_and_read_only(self):
+        rc, log = run_script(SD_READS, "0s microsd unreadable 1\n0s internal write_fails 2\n0s microsd read_only\n0s microsd read_only off\n", "0.2s", ["--microsd"])
+        self.assertIn("sdmmc: sector 1 can't be read", log)
+        self.assertIn("2 of the writes to the internal flash to fail never came", log)
+        rc, log = run_script(SD_READS, "0s microsd unreadable next\n", "0.2s", ["--microsd"])
+        self.assertIn("sdmmc: sector 0 can't be read", log)
+        self.assertNotIn("never came", log)
+        self.assertEqual(self.reads("0s microsd unreadable 0-9\n0s microsd unreadable next 5\n0s microsd unreadable none\n"), self.reads(""))
+        for bad in ("unreadable", "unreadable 5-4", "unreadable 0-256", "unreadable x", "unreadable -1", "unreadable next x", "unreadable next 1 2",
+                    "unreadable 5 6", "write_fails x", "write_fails 1 2", "read_only on", "read_only off 1"):
+            rc, log = run_script(SD_READS, "0s microsd %s\n" % bad, "0.01s", ["--microsd"])
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn("not understood", log)
+
     def test_bad_counts_are_refused(self):
         for word in ("x", "-1", "3x"):
             rc, log = run_script(SD_READS, "0s microsd bad_crc %s\n" % word, "0.01s", ["--microsd"])

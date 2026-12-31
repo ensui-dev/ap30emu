@@ -11,6 +11,7 @@ enum { ST_IDLE, ST_READY, ST_IDENT, ST_STBY, ST_TRAN, ST_DATA, ST_RCV, ST_PRG, S
 #define R1_APP_CMD          (1u << 5)
 #define R1_READY_FOR_DATA   (1u << 8)
 #define R1_ERROR            (1u << 19)
+#define R1_WP_VIOLATION     (1u << 26)
 
 void sdcard_init(sdcard_t *c, const char *name, disk_t *d)
 {
@@ -42,6 +43,7 @@ void sdcard_swap(sdcard_t *c)
     c->rca_seed ^= 0x5bd1e995u;
     c->buffer_page = 0;
     c->nbad = 0;
+    c->read_only = false;
 }
 
 /* MUNIX M6a on an AP30 (munix tests/results/2026-11-30-m6a-ap30.toml; AP30 storage.md § Internal storage): OCR
@@ -137,6 +139,7 @@ static void csd(sdcard_t *c, uint32_t resp[4])
         memcpy(r, c->csd_v1, 16);
         set_bits(r, 73, 62, (uint32_t)(disk_sectors(c->disk) / 1024) - 1);   /* READ_BL_LEN 10, C_SIZE_MULT 7 */
         set_bits(r, 103, 96, c->hs ? 0x5A : 0x32);
+        if (c->read_only) set_bits(r, 13, 13, 1);
         long_resp(r, resp);
         return;
     }
@@ -151,6 +154,7 @@ static void csd(sdcard_t *c, uint32_t resp[4])
     set_bits(r, 45, 39, 0x7F);                   /* SECTOR_SIZE */
     set_bits(r, 28, 26, 2);                      /* R2W_FACTOR */
     set_bits(r, 25, 22, 9);                      /* WRITE_BL_LEN 512 */
+    if (c->read_only) set_bits(r, 13, 13, 1);    /* PERM_WRITE_PROTECT */
     long_resp(r, resp);
 }
 
@@ -177,6 +181,16 @@ bool sdcard_unreadable(const sdcard_t *c, uint64_t lba, uint64_t n)
     return false;
 }
 
+bool sdcard_spoil(sdcard_t *c, uint64_t lba, uint64_t last)
+{
+    for (; lba <= last; lba++) {
+        if (bad_index(c, lba) >= 0) continue;
+        if (c->nbad == SDCARD_BAD) return false;
+        c->bad[c->nbad++] = lba;
+    }
+    return true;
+}
+
 static bool load_block(sdcard_t *c)
 {
     if (c->lba >= disk_sectors(c->disk)) {
@@ -184,6 +198,10 @@ static bool load_block(sdcard_t *c)
         return false;
     }
     c->ecc_fail = false;
+    if (c->bad_next) {
+        c->bad_next--;
+        (void)sdcard_spoil(c, c->lba, c->lba);
+    }
     if (bad_index(c, c->lba) >= 0) {             /* uncorrectable: no data, the error in the next R1 */
         c->ecc_fail = true;
         c->status_err |= R1_ERROR;
@@ -399,7 +417,13 @@ bool sdcard_write_byte(sdcard_t *c, uint8_t b)
     c->blk[c->blk_pos++] = b;
     c->bytes_in++;
     if (c->blk_pos == 512) {
-        if (c->lba < disk_sectors(c->disk)) {
+        if (c->lba < disk_sectors(c->disk) && (c->read_only || c->write_fails)) {
+            /* the old contents stay; the host learns it from the next R1 (CMD12, CMD13) */
+            if (!c->read_only) c->write_fails--;
+            c->status_err |= c->read_only ? R1_WP_VIOLATION : R1_ERROR;
+            c->lost++;
+            c->lost_lba = c->lba;
+        } else if (c->lba < disk_sectors(c->disk)) {
             disk_write(c->disk, c->lba, c->blk, 1);
             c->writes++;
             c->buffer_page = 0;
@@ -414,13 +438,13 @@ bool sdcard_write_byte(sdcard_t *c, uint8_t b)
     }
     if (c->cut_at && c->bytes_in >= c->cut_at) {
         bool torn = c->blk_pos != 0;
-        if (torn && c->lba < disk_sectors(c->disk) && c->torn_mode != SDCARD_TORN_OLD) {
+        if (torn && c->lba < disk_sectors(c->disk) && c->torn_mode != SDCARD_TORN_OLD && !c->read_only) {
             uint8_t old[512];                    /* the bytes received so far over the old contents */
             disk_read(c->disk, c->lba, old, 1);
             memcpy(old, c->blk, c->blk_pos);
             disk_write(c->disk, c->lba, old, 1);
             if (c->on_write) c->on_write(c->cb_ctx, c, c->lba);
-            if (c->torn_mode == SDCARD_TORN_ECC && bad_index(c, c->lba) < 0 && c->nbad < 16) c->bad[c->nbad++] = c->lba;
+            if (c->torn_mode == SDCARD_TORN_ECC && bad_index(c, c->lba) < 0 && c->nbad < SDCARD_BAD) c->bad[c->nbad++] = c->lba;
         }
         c->cut_at = 0;
         c->dead = true;

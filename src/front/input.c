@@ -11,6 +11,10 @@
  *   4s   microsd hang   the card stops answering though still inserted; `microsd ok`: answers again (after an init)
  *   4s   microsd bad_crc 3     the next 3 data blocks read from the card arrive damaged (CRC error; default 1)
  *   4s   microsd no_start 3    ... do not arrive: no start bit, the transfer ends there
+ *   4s   microsd unreadable next 3   the next 3 sectors the firmware reads can't be read any more, until it writes them (default 1);
+ *                             `unreadable 8192-8199`: these; `unreadable none`: all can again. `internal`: the internal flash
+ *   4s   microsd write_fails 3  the next 3 sectors written are lost (default 1): the card takes the data, then reports an error
+ *   4s   microsd read_only  the card protects itself: every write is lost, with an error; `read_only off`
  *   4s   dmac1 3 stuck disable 20ms   DMA channel 3 runs on when it is disabled, for 20 ms (none: until the controller is
  *                             reset); `suspend`: it ignores being suspended; `both` (default)
  *   4s   dmac1 3 stall 20ms    DMA channel 3 moves nothing for 20 ms (none: until the controller is reset)
@@ -45,6 +49,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include "../storage/sdcard.h"
 #include "input.h"
 #include "../board/board.h"
 #include "../board/btmodule.h"
@@ -220,7 +225,8 @@ static int irq_from_name(const char *n)
     return *n >= '0' && *n <= '9' && !*e && v < IRQ_LINES ? (int)v : -1;
 }
 
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_IRQ, S_DEAF, S_WAIT };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_IRQ, S_DEAF, S_CARD, S_WAIT };
+enum { C_NEXT, C_RANGE, C_NONE, C_WRITES, C_READ_ONLY };
 enum { W_UART, W_SCREEN, W_CHANGE, W_STILL, W_LIT, W_DARK, W_SOUND, W_SILENCE, W_COUNT };
 static const char *const wait_name[W_COUNT] = { "uart", "screen", "change", "still", "lit", "dark", "sound", "silence" };
 #define PIXELS (SCREEN_W * SCREEN_H)
@@ -460,6 +466,39 @@ script_t *script_load(const char *path, char *err, int errlen)
             it.kind = irq ? S_IRQ : S_DEAF;
             it.arg = raise ? -1 : (int)n;
             add(sc, it);
+        } else if ((!strcmp(cmd, "microsd") || !strcmp(cmd, "internal")) &&
+                   (!strcmp(a1, "unreadable") || !strcmp(a1, "write_fails") || !strcmp(a1, "read_only"))) {
+            char count[24] = "", more[2] = "", *e = "";
+            unsigned long long a = 1, z = 0;
+            int k = sscanf(line, "%*s %*s %*s %*s %23s %1s", count, more);
+            const char *num = count;
+            if (k > 1) goto bad;
+            if (a1[0] == 'r') {
+                if (*count || (*a2 && strcmp(a2, "off"))) goto bad;
+                it.arg = C_READ_ONLY;
+                a = !*a2;
+            } else if (a1[0] == 'w' || !strcmp(a2, "next")) {
+                if (a1[0] == 'w') { if (*count) goto bad; num = a2; }
+                it.arg = a1[0] == 'w' ? C_WRITES : C_NEXT;
+                if (*num && (*num < '0' || *num > '9')) goto bad;
+                if (*num) a = strtoull(num, &e, 10);
+                if (*e || a > 1000000) goto bad;
+            } else {
+                if (*count) goto bad;
+                it.arg = C_RANGE;
+                if (!strcmp(a2, "none")) it.arg = C_NONE;
+                else {
+                    if (*a2 < '0' || *a2 > '9') goto bad;
+                    a = z = strtoull(a2, &e, 10);
+                    if (*e == '-' && e[1] >= '0' && e[1] <= '9') z = strtoull(e + 1, &e, 10);
+                    if (*e || z < a || z - a >= SDCARD_BAD) goto bad;
+                }
+            }
+            it.kind = S_CARD;
+            it.action = cmd[0] == 'i';
+            it.dur = a;                          /* a count, or the first sector and in hold the last */
+            it.hold = z;
+            add(sc, it);
         } else if ((!strcmp(cmd, "microsd") || !strcmp(cmd, "internal")) && !strcmp(a1, "write_pause")) {
             emu_time_t d = 0;
             if (nf < 4 || !parse_time(a2, &d) || d < PS_PER_US || d > 10 * PS_PER_S) goto bad;
@@ -623,6 +662,30 @@ static void run_item(script_t *sc, const sitem_t *it)
         }
         for (int k = 0; k < 2; k++) if (c[k].enabled[e]) cpu_set_pending(&c[k], e);
         emu_log(s->emu, LOG_INFO, "script: interrupt %d without a cause%s", it->action, c[0].enabled[e] || c[1].enabled[e] ? "" : ": no core has it enabled");
+        break;
+    }
+    case S_CARD: {
+        sdcard_t *c = s->card[it->action];
+        const char *name = it->action ? "internal flash" : "microSD card";
+        unsigned n = (unsigned)it->dur;
+        if (!c) { emu_log(s->emu, LOG_WARN, "script: there is no %s", name); break; }
+        if (it->arg == C_NEXT) {
+            c->bad_next = n;
+            emu_log(s->emu, LOG_INFO, "script: the next %u sectors read from the %s can't be read any more", n, name);
+        } else if (it->arg == C_RANGE) {
+            bool ok = sdcard_spoil(c, it->dur, it->hold);
+            emu_log(s->emu, ok ? LOG_INFO : LOG_WARN, "script: sectors %llu to %llu of the %s can't be read any more%s", (unsigned long long)it->dur,
+                    (unsigned long long)it->hold, name, ok ? "" : ", but not all: there are too many");
+        } else if (it->arg == C_NONE) {
+            c->nbad = c->bad_next = 0;
+            emu_log(s->emu, LOG_INFO, "script: every sector of the %s can be read again", name);
+        } else if (it->arg == C_WRITES) {
+            c->write_fails = n;
+            emu_log(s->emu, LOG_INFO, "script: the next %u sectors written to the %s are lost", n, name);
+        } else {
+            c->read_only = n;
+            emu_log(s->emu, LOG_INFO, "script: the %s %s", name, n ? "is read-only now" : "can be written again");
+        }
         break;
     }
     case S_DEAF:
@@ -940,6 +1003,12 @@ bool script_verdict(const script_t *sc, emu_t *e, unsigned figures, unsigned fai
             if (late ? c[0].irq_late[i] : c[0].irq_lose[i])
                 emu_log(e, LOG_WARN, "script: %u of the interrupts %d to %s never came%s", late ? c[0].irq_late[i] : c[0].irq_lose[i], i, late ? "delay" : "lose",
                     c[0].enabled[EXC_IRQ0 + i] || c[1].enabled[EXC_IRQ0 + i] ? "" : ": no core has it enabled now");
+    }
+    for (int k = 0; k < 2; k++) {
+        const sdcard_t *c = e->soc->card[k];
+        const char *name = k ? "internal flash" : "microSD card";
+        if (c && c->bad_next) emu_log(e, LOG_WARN, "script: %u of the reads from the %s to fail never came", c->bad_next, name);
+        if (c && c->write_fails) emu_log(e, LOG_WARN, "script: %u of the writes to the %s to fail never came", c->write_fails, name);
     }
     for (unsigned n = 0; n < 3; n++)
         if (i2c_deaf_left(n)) emu_log(e, LOG_WARN, "script: %u of the addresses on I2C%u to leave unanswered never came", i2c_deaf_left(n), n);

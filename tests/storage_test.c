@@ -376,6 +376,41 @@ int main(void)
     cmd(17, 31, RESP | DATA);
     CHECK(!(rd(0x30) & (1u << 19)) && read_words(buf, 128) == 0 && buf[0] == 0xE1000000u,
           "ECC: written again, the sector reads back");
+
+    /* a script's faults: a sector that goes bad when it is read, writes that are lost, a card that turned read-only */
+    card.bad_next = 1;
+    wr(0x44, 0xFFFF);
+    cmd(17, 30, RESP | DATA);
+    for (int i = 0; i < 1000 && !(rd(0x44) & 8); i++) run_us(10);
+    CHECK((rd(0x30) & (1u << 19)) && (rd(0x44) & (1u << 9)) && !card.bad_next && sdcard_unreadable(&card, 30, 1), "unreadable: the next sector read");
+    wr(0x44, 0xFFFF);
+    cmd(17, 30, RESP | DATA);
+    for (int i = 0; i < 1000 && !(rd(0x44) & 8); i++) run_us(10);
+    CHECK(rd(0x44) & (1u << 9), "unreadable: it stays so");
+    CHECK(sdcard_spoil(&card, 100, 100 + SDCARD_BAD - 2) && !sdcard_spoil(&card, 1000, 1000), "unreadable: as many as there is room for");
+    card.nbad = 0;
+    for (int ro = 0; ro < 2; ro++) {
+        if (ro) card.read_only = true; else card.write_fails = 1;
+        wr(0x44, 0xFFFF);
+        cmd(24, 31, RESP | DATA | WRITE);
+        push_words(128, 0xE2000000u);
+        for (int i = 0; i < 10000 && !(rd(0x44) & 8); i++) run_us(10);
+        CHECK((rd(0x44) & 8) && !(rd(0x44) & ((1u << 9) | (1u << 7) | (1u << 15))), "lost write: the controller sees no error");
+        wr(0x44, 0xFFFF);
+        cmd(13, rca << 16, RESP);
+        CHECK((rd(0x30) & (1u << 19 | 1u << 26)) == 1u << (ro ? 26 : 19), "lost write: CMD13 has the error");
+        cmd(13, rca << 16, RESP);
+        CHECK(!(rd(0x30) & (1u << 19 | 1u << 26)), "lost write: once");
+        wr(0x44, 0xFFFF);
+        cmd(17, 31, RESP | DATA);
+        CHECK(read_words(buf, 128) == 0 && buf[0] == 0xE1000000u, "lost write: the old contents stay");
+    }
+    card.read_only = false;
+    wr(0x44, 0xFFFF);
+    cmd(24, 31, RESP | DATA | WRITE);
+    push_words(128, 0xE1000000u);
+    for (int i = 0; i < 10000 && !(rd(0x44) & 8); i++) run_us(10);
+    CHECK(card.lost == 2, "lost writes: counted, and over");
     wr(0x14, 0xFFFFFF40u);
 
     /* a card that stops answering: a running read times out, commands get no response, a write no CRC status */

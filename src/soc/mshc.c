@@ -57,6 +57,11 @@ static mshc_t g_mshc[2];
 
 static sdcard_t *card(mshc_t *m) { return soc_card(m->soc, m->which); }
 
+static void log_unreadable(mshc_t *m, const sdcard_t *c)
+{
+    if (!c->hung) emu_log(m->soc->emu, LOG_INFO, "%s: sector %llu can't be read: no data (a torn sector, or as the script asked)", m->name, (unsigned long long)c->lba);
+}
+
 static void update_irq(mshc_t *m)
 {
     bool on = (m->ctrl & (1u << 4)) && (m->rintsts & m->intmask);
@@ -257,6 +262,7 @@ static void data_tick(emu_t *e, void *arg)
         /* an unreadable block (--power-cut-torn ecc) or a card that stopped answering: no start bit on DAT, the controller's data timeout runs:
          * TMOUT[31:8] card clocks (TRM ch. 10 TMOUT) */
         m->drto_wait = true;
+        log_unreadable(m, c);
         data_schedule(m, e->now + cycles_ps(m, m->tmout >> 8));
         return;
     }
@@ -285,6 +291,7 @@ static void data_tick(emu_t *e, void *arg)
                 if (!sdcard_read_byte(c, &b)) {
                     if (c->ecc_fail || c->hung) {   /* the next block of a CMD18 is unreadable: wait for the timeout */
                         m->drto_wait = true;
+                        log_unreadable(m, c);
                         data_schedule(m, e->now + cycles_ps(m, m->tmout >> 8));
                         fifo_flags(m);
                         update_irq(m);
@@ -322,6 +329,7 @@ static void data_tick(emu_t *e, void *arg)
                                   (unsigned long long)c->lba);
             once = true;
         }
+        uint64_t lost = c->lost;
         while (words < 8 && m->data_left && m->fcount) {
             uint32_t w = m->fifo[m->fhead];
             m->fhead = (m->fhead + 1) % FIFO_WORDS;
@@ -334,6 +342,9 @@ static void data_tick(emu_t *e, void *arg)
             bits += 8u * n;
             if (m->data_left % m->blksiz == 0) bits += 17 * width + 2 + 8;   /* + CRC status */
         }
+        if (c->lost != lost)
+            emu_log(e, LOG_INFO, "%s: the write to sector %llu is lost, %s", m->name, (unsigned long long)c->lost_lba,
+                    c->read_only ? "the card is read-only, as the script asked" : "as the script asked");
     }
     emu_time_t dt = cycles_ps(m, (bits + width - 1) / width) + gap;
     if (m->data_left == 0) {
