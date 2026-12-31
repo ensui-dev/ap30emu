@@ -66,7 +66,8 @@ static void watch(unsigned n, uint32_t base, unsigned bits, uint32_t fn)
     __asm__ volatile("dsb\n isb");
     MONS = 0;
 }
-__attribute__((noinline)) static uint32_t literal(void) { uint32_t v; __asm__ volatile("ldr.n %0, 1f\n b 2f\n .balign 4\n1: .word 0x1234567\n2:" : "=l"(v)); return v; }
+/* aligned: the constant must lie in the 32 bytes watched from the function's start, whatever the compiler puts before it */
+__attribute__((noinline, aligned(32))) static uint32_t literal(void) { uint32_t v; __asm__ volatile("ldr.n %0, 1f\n b 2f\n .balign 4\n1: .word 0x1234567\n2:" : "=l"(v)); return v; }
 __attribute__((noinline)) static uint32_t fill(uint32_t n)      /* loops the JIT compiles: single, pair and block stores */
 {
     uint32_t t = 0;
