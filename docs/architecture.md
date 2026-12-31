@@ -1034,3 +1034,9 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   a millisecond after it was noticed: the script's line has that time. Events of the same picosecond had no fixed order (it followed from the heap's
   shape, which a script's own events change); now it is the order of their creation, the host's last. The reference run stayed the same.
   Checked with random keys in real windows on the MUNIX player, with sound, on a computer too slow for it. Test: Recorded (tests/window_keys.c).
+* 2026-12-31, a DMA channel that doesn't stop (dmac_stick, src/soc/dmac.c): a fault for tests, not measured on a device. The state is part of the
+  channel, so saved states carry it (format 14). It ends by its time or with a reset of the controller. Test: DmaStuck.
+* 2026-12-31, a run in figures (src/front/report.c, counters in src/figures.h). The counters are the host's: nothing in the machine reads them and saved
+  states leave them out. A core's idle time is what emu_run and emu_core_woken add to a core that isn't executing. A key is timed from its event
+  to the end of the first panel refresh with another picture; one that the next key overtakes is left out, since the change can't be assigned.
+  Checked: the loads against --profile samples at each core's clock, the gaps against the I2S log. Test: Report.

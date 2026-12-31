@@ -215,6 +215,10 @@ void accel_reset(soc_t *s);
 void accel_block_reset(soc_t *s, unsigned which);   /* registers only: 0 IMDCT36, 1 SYNTH, 2 HIFIACC */
 void dmac_init(soc_t *s, device_t *d, unsigned which);
 void dmac_reset(soc_t *s, unsigned which);
+/* a fault: for `dur` (0: until the controller is reset) channel `ch` ignores CFG.CH_SUSP and / or being disabled in
+ * ChEnReg and goes on moving data; false: no such channel */
+enum { DMAC_NO_SUSPEND = 1, DMAC_NO_DISABLE = 2 };
+bool dmac_stick(soc_t *s, unsigned which, unsigned ch, unsigned what, emu_time_t dur);
 /* hardware handshaking interface (TRM ch. 8, CFGx.HS_SEL_SRC / HS_SEL_DST = 0): the peripheral on `line` answers
  * whether it requests now; a channel without a request waits until the peripheral calls dmac_hs_request */
 enum { DMA_REQ_NONE, DMA_REQ_SINGLE, DMA_REQ_BURST,

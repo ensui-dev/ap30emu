@@ -46,6 +46,9 @@ typedef struct dmach {
     bool active;
     bool waiting;                                /* parked until its handshake interface requests */
     bool ending;                                 /* the last items are on their way: done at the event */
+    uint8_t stuck;                               /* a fault from a script: DMAC_NO_SUSPEND, DMAC_NO_DISABLE */
+    bool off_asked;                              /* disabled meanwhile: stops when the fault is over */
+    emu_time_t stuck_until;                      /* UINT64_MAX: until the controller is reset */
     bool contend;                                /* the transaction shares a RAM with core B's code */
     uint64_t insns;                              /* core B's instruction count at that transaction's start */
     unsigned line;
@@ -199,9 +202,37 @@ static void finish(dmach_t *c, bool error)
     dmac_t *d = c->d;
     c->active = false;
     d->chen &= ~(1u << c->n);
+    c->off_asked = false;
     if (error) d->raw[I_ERR] |= 1u << c->n;
     else if (c->ctl_lo & 1) d->raw[I_TFR] |= 1u << c->n;
     update_irq(d);
+}
+
+static void stop(dmach_t *c)
+{
+    c->active = c->off_asked = false;
+    c->d->chen &= ~(1u << c->n);
+    event_cancel(c->d->soc->emu, &c->ev);
+}
+
+/* is this fault on now? Its end also carries out a disable asked for meanwhile */
+static bool stuck(dmach_t *c, unsigned what, emu_time_t now)
+{
+    if (!c->stuck) return false;
+    if (now < c->stuck_until) return c->stuck & what;
+    c->stuck = 0;
+    emu_log(c->d->soc->emu, LOG_INFO, "%s ch%u: can be stopped again", c->d->name, c->n);
+    if (c->off_asked) stop(c);
+    return false;
+}
+
+bool dmac_stick(soc_t *s, unsigned which, unsigned ch, unsigned what, emu_time_t dur)
+{
+    dmac_t *d = &g_dmac[which];
+    if (ch >= d->nch) return false;
+    d->ch[ch].stuck = (uint8_t)what;
+    d->ch[ch].stuck_until = dur ? emu_now(s->emu) + dur : UINT64_MAX;
+    return true;
 }
 
 static bool outranks(const dmach_t *a, const dmach_t *b)
@@ -216,6 +247,7 @@ static void step(emu_t *e, void *arg)
     dmac_t *d = c->d;
     emu_time_t t = c->ev.when;
     (void)e;
+    bool runs_on = stuck(c, DMAC_NO_SUSPEND, t);
     if (!c->active) return;
     if (c->contend) {
         const core_t *b = &d->soc->emu->core[1];
@@ -228,7 +260,7 @@ static void step(emu_t *e, void *arg)
         }
     }
     if (c->ending) { c->ending = false; finish(c, false); return; }
-    if ((c->cfg_lo & (1u << 8)) || soc_gated(d->soc, d == &g_dmac[0] ? 0x7D : 0x4B)) {   /* suspended or no clock: later */
+    if (((c->cfg_lo & (1u << 8)) && !runs_on) || soc_gated(d->soc, d == &g_dmac[0] ? 0x7D : 0x4B)) {   /* suspended or no clock: later */
         event_schedule(d->soc->emu, &c->ev, t + 10 * PS_PER_US);
         return;
     }
@@ -348,8 +380,9 @@ static void enable(dmac_t *d, unsigned n, emu_time_t now)
 static uint32_t dmac_read(void *ctx, core_t *cpu, uint32_t off, int size)
 {
     dmac_t *d = ctx;
-    (void)cpu; (void)size;
+    (void)size;
     off &= ~3u;
+    for (unsigned n = 0; n < d->nch; n++) stuck(&d->ch[n], 0, core_now(cpu));
     if (off < 0x58u * d->nch) {
         dmach_t *c = &d->ch[off / 0x58];
         switch (off % 0x58) {
@@ -358,7 +391,8 @@ static uint32_t dmac_read(void *ctx, core_t *cpu, uint32_t off, int size)
         case 0x10: return c->llp;
         case 0x18: return c->ctl_lo;
         case 0x1C: return (c->ctl_hi & 0xFFF) | (c->active ? 0 : (1u << 12));
-        case 0x40: return c->cfg_lo | (1u << 9);    /* FIFO_EMPTY: the model has no channel FIFO */
+        case 0x40:                /* FIFO_EMPTY: the model has no channel FIFO; one that doesn't suspend has data on the way */
+            return c->cfg_lo | (c->active && (c->cfg_lo & (1u << 8)) && stuck(c, DMAC_NO_SUSPEND, core_now(cpu)) ? 0 : 1u << 9);
         case 0x44: return c->cfg_hi;
         default: return 0;
         }
@@ -383,6 +417,7 @@ static void dmac_write(void *ctx, core_t *cpu, uint32_t off, uint32_t v, int siz
     (void)size;
     off &= ~3u;
     emu_time_t now = core_now(cpu);
+    for (unsigned n = 0; n < d->nch; n++) stuck(&d->ch[n], 0, now);
     if (off < 0x58u * d->nch) {
         dmach_t *c = &d->ch[off / 0x58];
         if (c->active && (off % 0x58) != 0x40)
@@ -415,9 +450,10 @@ static void dmac_write(void *ctx, core_t *cpu, uint32_t off, uint32_t v, int siz
             bool on = v & (1u << n);
             if (on && !(d->chen & (1u << n))) { d->chen |= 1u << n; enable(d, n, now); }
             else if (!on && (d->chen & (1u << n))) {
-                d->chen &= ~(1u << n);
-                d->ch[n].active = false;
-                event_cancel(d->soc->emu, &d->ch[n].ev);
+                if (d->ch[n].active && stuck(&d->ch[n], DMAC_NO_DISABLE, now)) {
+                    if (!d->ch[n].off_asked) emu_log(d->soc->emu, LOG_INFO, "%s ch%u: disabled, but it is stuck and runs on", d->name, n);
+                    d->ch[n].off_asked = true;
+                } else stop(&d->ch[n]);
             }
         }
         return;
@@ -454,7 +490,8 @@ void dmac_reset(soc_t *s, unsigned which)
         event_cancel(s->emu, &d->ch[n].ev);
         dmach_t *c = &d->ch[n];
         c->sar = c->dar = c->llp = c->ctl_lo = c->cfg_hi = 0;
-        c->ctl_hi = 0; c->active = false;
+        c->ctl_hi = 0; c->active = c->off_asked = false;
+        c->stuck = 0;
         c->cfg_lo = (3u << 10) | (n << 5);       /* 0xE00 | n << 5 with FIFO_EMPTY (read as 1): software handshaking,
                                                   * CH_PRIOR = the channel number [TRM ch8 CFGx] */
     }

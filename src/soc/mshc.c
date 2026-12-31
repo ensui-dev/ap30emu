@@ -63,6 +63,16 @@ static void update_irq(mshc_t *m)
     irq_set(m->soc->emu, m->irq, on);
 }
 
+/* --report: how long something was under way */
+static void count_active(mshc_t *m, emu_time_t t)
+{
+    figures_t *g = &m->soc->emu->fig;
+    bool on = m->cmd_busy || m->data_active || m->data_busy, was = g->store[m->which].on;
+    if (on && !was) g->store[m->which].since = t;
+    if (!on && was && t > g->store[m->which].since) g->store[m->which].active += t - g->store[m->which].since;
+    g->store[m->which].on = on;
+}
+
 static void warn_once(mshc_t *m, unsigned slot, const char *key, const char *msg)
 {
     if (m->warned[slot]) return;
@@ -209,8 +219,11 @@ static void data_schedule(mshc_t *m, emu_time_t when)
 static void busy_end(emu_t *e, void *arg)
 {
     mshc_t *m = arg;
-    (void)e;
+    figures_t *g = &e->fig;
     m->data_busy = false;
+    if (g->store[m->which].prog && e->now > g->store[m->which].prog_since && e->now - g->store[m->which].prog_since > g->store[m->which].slowest_prog)
+        g->store[m->which].slowest_prog = e->now - g->store[m->which].prog_since;
+    g->store[m->which].prog = false;
     if (m->data_dir == DATA_WRITE && m->data_left == 0 && m->data_active) data_done(m);
     sdcard_t *c = card(m);
     if (c) sdcard_prog_done(c);                  /* DAT0 high: the card is back in tran */
@@ -332,6 +345,8 @@ static void data_tick(emu_t *e, void *arg)
         if (m->data_dir == DATA_WRITE) {
             m->data_busy = true;                 /* programming: DAT0 low */
             event_schedule(e, &m->busy_ev, e->now + dt + sdcard_prog_ps(c));
+            e->fig.store[m->which].prog = true;
+            e->fig.store[m->which].prog_since = e->now + dt;
         } else if (dma_mode(m) && m->fcount) {
             m->dto_wait = true;                  /* DMA mode: data transfer over once the DMAC emptied the FIFO */
         } else {
@@ -444,6 +459,7 @@ static void start_cmd(mshc_t *m, core_t *core)
     if (!(m->pwren & 1))
         emu_log(e, LOG_DEBUG, "%s: CMD%u with card power off", m->name, cmd & 63);
     m->cmd_busy = true;
+    e->fig.store[m->which].commands++;
     m->cmd_index = cmd & 63;
     check_speed(m);
     if (!card_hz(m)) {
@@ -500,6 +516,7 @@ static void busy_cancel(mshc_t *m)
 {
     event_cancel(m->soc->emu, &m->busy_ev);
     m->data_busy = false;
+    m->soc->emu->fig.store[m->which].prog = false;
 }
 
 /* the controller's state machines; a card that is programming goes on and holds DAT0 low */
@@ -555,7 +572,12 @@ static void mshc_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     default: break;
     }
     update_irq(m);
+    count_active(m, core_now(c));
 }
+
+static void cmd_event(emu_t *e, void *arg) { cmd_done(e, arg); count_active(arg, e->now); }
+static void data_event(emu_t *e, void *arg) { data_tick(e, arg); count_active(arg, e->now); }
+static void busy_event(emu_t *e, void *arg) { busy_end(e, arg); count_active(arg, e->now); }
 
 void mshc_init(soc_t *s, device_t *d, unsigned which)
 {
@@ -565,9 +587,9 @@ void mshc_init(soc_t *s, device_t *d, unsigned which)
     m->which = which;
     m->irq = which ? 3 : 4;
     m->name = which ? "emmc" : "sdmmc";
-    event_init(&m->cmd_ev, cmd_done, m);
-    event_init(&m->data_ev, data_tick, m);
-    event_init(&m->busy_ev, busy_end, m);
+    event_init(&m->cmd_ev, cmd_event, m);
+    event_init(&m->data_ev, data_event, m);
+    event_init(&m->busy_ev, busy_event, m);
     d->name = m->name; d->base = which ? 0x60030000u : 0x60020000u; d->size = 0x10000; d->ctx = m;
     d->read = mshc_read; d->write = mshc_write;
     dmac_hs_connect(0, which ? 13 : 12, dma_req, m);   /* DMAC1 hardware handshake interfaces (TRM ch. 8) */
@@ -589,6 +611,7 @@ void mshc_reset(soc_t *s, unsigned which)
     sdcard_t *k = soc_card(s, which);
     if (k) sdcard_power_cycle(k);
     update_irq(m);
+    count_active(m, emu_now(s->emu));
 }
 
 void mshc_state(st_t *st)

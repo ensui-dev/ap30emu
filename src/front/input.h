@@ -54,7 +54,7 @@ bool script_expect(script_t *sc, const char *text, bool never);
 bool script_decides_end(const script_t *sc);     /* it has waits or a quit */
 void script_end_quits(script_t *sc);             /* the run ends with the script's last line */
 /* at the end: log what the waits and expectations gave; false = failed */
-bool script_verdict(const script_t *sc, emu_t *e);
+bool script_verdict(const script_t *sc, emu_t *e, unsigned figures, unsigned failed);   /* of --expect */
 /* schedule the script's events on the emulator's clock (relative to now) */
 void script_start(script_t *sc, soc_t *s);
 bool script_quit_requested(const script_t *sc);

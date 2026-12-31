@@ -30,6 +30,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * A session in the window can be repeated exactly: `S` saves everything pressed so far as an input script, `--record FILE` writes it as you
   go. Its first lines hold the command that plays it back, with the clock and settings of the run. Same instructions, same sound,
   also when the computer was too slow while recording.
+* A run in figures: `--report FILE` writes gaps in the sound, the time from a key to the changed picture, both cores' load, storage
+  use and more as JSON. `--expect "key.slowest < 100ms"` makes a run fail (exit status 7) when a figure is worse; `--expect list` shows them all.
+* Input scripts: `dmac1 3 stuck [suspend|disable|both] [TIME]` makes a DMA channel run on when the firmware suspends or disables it, to test
+  what a driver does then.
 * `--expect-text TEXT` and `--fail-text TEXT` make a run fail (exit status 7) when a UART never sends a text, or does.
 * The log says so when a picture is taken, or a script presses a key, while the screen is dark.
 * Is the computer fast enough? `C` in the window opens a panel: speed now and at its lowest, how fast it could go, how often it fell

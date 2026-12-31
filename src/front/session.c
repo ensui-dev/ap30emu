@@ -5,6 +5,7 @@
 #include <string.h>
 #include "session.h"
 #include "../board/board.h"
+#include "../emu_int.h"
 
 typedef struct { action_t a; bool down; } key_ev_t;
 struct session {
@@ -48,6 +49,7 @@ static void deliver(emu_t *e, void *arg)
         action_t a = q->wait[i].a;
         bool down = q->wait[i].down;
         char what[64], line[100];
+        if ((a <= A_POWER && down) || a == A_WHEEL_UP || a == A_WHEEL_DOWN) if (e->fig.key) e->fig.key(e->fig.key_arg);
         input_apply(q->soc, a, down);
         if (a <= A_POWER) snprintf(what, sizeof what, "%s %s", down ? "press" : "release", action_name(a));
         else if (a == A_WHEEL_UP || a == A_WHEEL_DOWN) snprintf(what, sizeof what, "wheel %s", a == A_WHEEL_UP ? "+1" : "-1");

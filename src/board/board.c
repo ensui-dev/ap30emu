@@ -342,6 +342,14 @@ void board_set_audio_sink(board_t *b, audio_sink_fn fn, void *ctx) { b->sink = f
 
 void board_set_i2s_sink(board_t *b, i2s_sink_fn fn, void *ctx) { b->i2s_sink = fn; b->i2s_ctx = ctx; }
 
+static void heard(board_t *b, emu_time_t t, double fs)
+{
+    figures_t *g = &b->soc->emu->fig;
+    b->audible_frames++;
+    if (!g->sounded) { g->sounded = true; g->first_sound = t; }
+    g->sound_ps += (uint64_t)((double)PS_PER_S / fs);
+}
+
 void board_audio_frame(board_t *b, emu_time_t t, double fs, int32_t l, int32_t r)
 {
     if (b->i2s_sink) b->i2s_sink(b->i2s_ctx, fs, l, r);
@@ -352,7 +360,7 @@ void board_audio_frame(board_t *b, emu_time_t t, double fs, int32_t l, int32_t r
     muted |= !amp || gpio_output_level(b->soc, 0, 12, 0);              /* GPIO0_12: 1 = source away (M7b) */
     bool on = cs43198_output(&b->dac, t, fs, l, r, &ol, &orr) && !muted;
     b->frames++;
-    if (on && (ol != 0 || orr != 0)) b->audible_frames++;
+    if (on && (ol != 0 || orr != 0)) heard(b, t, fs);
     if (!on) ol = orr = 0;
     if (b->usbaudio.playing && gpio_output_level(b->soc, 0, 12, 0)) return;   /* the USB audio chip's frames go out */
     if (b->sink) b->sink(b->sink_ctx, fs, ol, orr);
@@ -367,7 +375,7 @@ bool board_usb_audio_frame(board_t *b, double fs, float l, float r)
     on &= !(gpio_output_level(b->soc, 2, 1, &is_out) && is_out);
     if (!on) l = r = 0;
     b->frames++;
-    if (l != 0 || r != 0) b->audible_frames++;
+    if (l != 0 || r != 0) heard(b, emu_now(b->soc->emu), fs);
     if (b->sink) b->sink(b->sink_ctx, fs, l, r);
     return on;
 }

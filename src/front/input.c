@@ -11,6 +11,8 @@
  *   4s   microsd hang   the card stops answering though still inserted; `microsd ok`: answers again (after an init)
  *   4s   microsd bad_crc 3     the next 3 data blocks read from the card arrive damaged (CRC error; default 1)
  *   4s   microsd no_start 3    ... do not arrive: no start bit, the transfer ends there
+ *   4s   dmac1 3 stuck disable 20ms   DMA channel 3 runs on when it is disabled, for 20 ms (none: until the controller is
+ *                             reset); `suspend`: it ignores being suspended; `both` (default)
  *   4s   set storage.microsd.read x5   change a timing from here on (--list-timings; xN = N times the AP30's; `default`)
  *   4s   microsd write_pause 95ms   the next write command to the card keeps it busy for so long (`internal write_pause`:
  *                             the internal flash); at most 10 s
@@ -202,7 +204,7 @@ void config_write(const config_t *c, FILE *f)
 }
 
 /* ---- input scripts ------------------------------------------------------------------------- */
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_WAIT };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_WAIT };
 enum { W_UART, W_SCREEN, W_CHANGE, W_STILL, W_LIT, W_DARK, W_SOUND, W_SILENCE, W_COUNT };
 static const char *const wait_name[W_COUNT] = { "uart", "screen", "change", "still", "lit", "dark", "sound", "silence" };
 #define PIXELS (SCREEN_W * SCREEN_H)
@@ -410,6 +412,20 @@ script_t *script_load(const char *path, char *err, int errlen)
             strcpy(it.path, a1);
             strcpy(it.path + strlen(a1) + 1, a2);
             add(sc, it);
+        } else if (!strcmp(cmd, "dmac1") || !strcmp(cmd, "dmac2")) {
+            char what[12] = "both", len[24] = "", more[2] = "";
+            bool two = cmd[4] == '2';
+            if (sscanf(line, "%*s %*s %*s %*s %11s %23s %1s", what, len, more) == 3 || strcmp(a2, "stuck")) goto bad;
+            if (a1[0] < '0' || a1[0] > (two ? '1' : '5') || a1[1]) goto bad;
+            emu_time_t d = 0;
+            if (*len && (!parse_time(len, &d) || !d)) goto bad;
+            it.arg = !strcmp(what, "suspend") ? DMAC_NO_SUSPEND : !strcmp(what, "disable") ? DMAC_NO_DISABLE :
+                     !strcmp(what, "both") ? DMAC_NO_SUSPEND | DMAC_NO_DISABLE : 0;
+            if (!it.arg) goto bad;
+            it.kind = S_STICK;
+            it.action = two << 4 | (a1[0] - '0');
+            it.dur = d;
+            add(sc, it);
         } else if ((!strcmp(cmd, "microsd") || !strcmp(cmd, "internal")) && !strcmp(a1, "write_pause")) {
             emu_time_t d = 0;
             if (nf < 4 || !parse_time(a2, &d) || d < PS_PER_US || d > 10 * PS_PER_S) goto bad;
@@ -510,10 +526,13 @@ static void run_item(script_t *sc, const sitem_t *it)
             emu_log(s->emu, LOG_INFO, "script: %s pressed while the screen is dark", action_name((action_t)it->action));
             sc->dark_said = true;
         }
+        if (s->emu->fig.key) s->emu->fig.key(s->emu->fig.key_arg);
         board_key(b, (ap30_key_t)it->action, true);
         break;
     case S_RELEASE: board_key(b, (ap30_key_t)it->action, false); break;
-    case S_WHEEL: board_wheel_timed(b, it->arg, it->dur); break;
+    case S_WHEEL:
+        if (s->emu->fig.key) s->emu->fig.key(s->emu->fig.key_arg);
+        board_wheel_timed(b, it->arg, it->dur); break;
     case S_SET:
         if (it->action == A_VBUS) board_set_vbus(b, it->arg);
         else if (it->action == A_HP35) board_set_headphone(b, 0, it->arg);
@@ -543,6 +562,14 @@ static void run_item(script_t *sc, const sitem_t *it)
         (void)timing_set(s->emu->tm, it->path, it->path + strlen(it->path) + 1, msg, sizeof msg);   /* checked when read */
         timing_apply(s->emu);
         timing_log(s->emu, before, "script");
+        break;
+    }
+    case S_STICK: {
+        char t[40] = "until the controller is reset";
+        if (it->dur) snprintf(t, sizeof t, "for %.3f ms", (double)it->dur / PS_PER_MS);
+        dmac_stick(s, (unsigned)it->action >> 4, (unsigned)it->action & 15, (unsigned)it->arg, it->dur);
+        emu_log(s->emu, LOG_INFO, "script: DMAC%d channel %d ignores being %s, %s", (it->action >> 4) + 1, it->action & 15,
+                it->arg == DMAC_NO_SUSPEND ? "suspended" : it->arg == DMAC_NO_DISABLE ? "disabled" : "suspended or disabled", t);
         break;
     }
     case S_SDFAULT:
@@ -846,12 +873,16 @@ bool script_expect(script_t *sc, const char *text, bool never)
     return true;
 }
 
-bool script_verdict(const script_t *sc, emu_t *e)
+bool script_verdict(const script_t *sc, emu_t *e, unsigned figures, unsigned failed)
 {
-    if (!sc || (!sc->waits && !sc->nex)) return true;
-    bool ok = !sc->failed[0];
+    static const script_t none;
+    if (!sc) sc = &none;
+    if (!sc->waits && !sc->nex && !figures) return true;
+    bool ok = !sc->failed[0] && !failed;
     unsigned texts = 0;
-    if (ok && sc->waited < sc->waits) {
+    char fig[60] = "";
+    if (figures) snprintf(fig, sizeof fig, ", %u of %u figures", figures - failed, figures);
+    if (!sc->failed[0] && sc->waited < sc->waits) {
         const sitem_t *w = sc->w;
         char t[300];
         emu_log(e, LOG_ERR, "script: the run ended before the wait in line %u (%s) was over", w ? w->line : 0, w ? wait_text(w, t, sizeof t) : "?");
@@ -864,8 +895,8 @@ bool script_verdict(const script_t *sc, emu_t *e)
         emu_log(e, LOG_ERR, "expectation: no UART sent \"%s\" (--expect-text)", sc->ex[i].text);
         ok = false;
     }
-    emu_log(e, ok ? LOG_INFO : LOG_ERR, "verdict: %s (%u of %u waits, %u expected texts%s)", ok ? "passed" : "FAILED", sc->waited, sc->waits,
-            texts, sc->failed[0] ? "; the reason is above" : "");
+    emu_log(e, ok ? LOG_INFO : LOG_ERR, "verdict: %s (%u of %u waits, %u expected texts%s%s)", ok ? "passed" : "FAILED", sc->waited, sc->waits,
+            texts, fig, sc->failed[0] ? "; the reason is above" : "");
     return ok;
 }
 

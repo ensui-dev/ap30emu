@@ -4,6 +4,7 @@
 arm-none-eabi binutils and run on the interpreter alone, plus host-side tool tests.
 Run with `make test`. CPU program tests are skipped when binutils are missing."""
 import collections
+import json
 import math
 import os
 import shlex
@@ -1616,6 +1617,33 @@ class SoftResets(unittest.TestCase):
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class DmaStuck(unittest.TestCase):
+    def run_emu(self, d, script, *args):
+        img, sc = os.path.join(d, "t.img"), os.path.join(d, "s.txt")
+        with open(img, "wb") as f:
+            f.write(mkfw.image(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dmastuck.c"))))
+        with open(sc, "w") as f:
+            f.write(script)
+        return subprocess.run([*EMU, img, "--headless", "--watch", "0x03080000", "--input", sc, *args], capture_output=True, text=True, timeout=60)
+
+    def test_a_channel_that_does_not_stop(self):
+        lines = "5ms dmac1 3 stuck suspend 5ms\n15ms dmac1 3 stuck disable 5ms\n25ms dmac1 3 stuck\n"
+        with tempfile.TemporaryDirectory() as d:
+            st = os.path.join(d, "s.state")
+            for args in ["--until", "60ms", "--save-state", "17ms:" + st], ["--until", "43ms", "--load-state", st]:
+                # after loading, script times count from the state's
+                p = self.run_emu(d, lines if "--save-state" in args else "8ms dmac1 3 stuck both\n", *args)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                self.assertEqual(re.findall(r"watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)[-1:], ["0x00000001"], p.stderr[-3000:])
+                self.assertIn("dmac1 ch3: disabled, but it is stuck and runs on", p.stderr)
+
+    def test_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            for bad in "dmac1 6 stuck", "dmac2 2 stuck", "dmac1 3", "dmac1 3 stuck hard", "dmac1 3 stuck both 0ms", "dmac1 3 stuck both 5ms now", "dmac1 33 stuck":
+                self.assertEqual(self.run_emu(d, "5ms " + bad + "\n", "--until", "1ms").returncode, 1, bad)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class ClockGates(unittest.TestCase):
     def test_a_block_without_its_clock(self):
         # CRU CLKGATE: stores to a block without its bus clock are lost, with a hardware warning; timer, watchdog and
@@ -2289,7 +2317,7 @@ class GdbServer(unittest.TestCase):
     """
     NAMES = "down down2 skipped last halt after work store ret spin".split()
 
-    def start(self, d, *extra, gdb=True):
+    def start(self, d, *extra, gdb=True, until="20ms"):
         img = os.path.join(d, "t.img")
         with open(img, "wb") as f:
             f.write(mkfw.image(self.CODE))
@@ -2297,7 +2325,7 @@ class GdbServer(unittest.TestCase):
             data = f.read()
         at = data.index(struct.pack("<I", 0x5AFEC0DE)) + 4
         self.at = dict(zip(self.NAMES, (v & ~1 for v in struct.unpack_from("<10I", data, at))))
-        self.p = subprocess.Popen([*EMU, img, "--headless", "--until", "20ms", *(["--gdb", "0", "--gdb-wait"] if gdb else []), *extra],
+        self.p = subprocess.Popen([*EMU, img, "--headless", "--until", until, *(["--gdb", "0", "--gdb-wait"] if gdb else []), *extra],
                                   stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.p.stderr.close)
         self.addCleanup(self.p.wait)
@@ -2320,7 +2348,7 @@ class GdbServer(unittest.TestCase):
     def test_stops(self):
         for mode in ("--no-jit",), ("--jit-hot", "1"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
-                c = self.start(d, *mode)
+                c = self.start(d, *mode, until="1000000s")   # the closing loop is skipped: it must still run at the Ctrl-C
                 at = self.at
                 self.assertEqual(c.cmd("qC"), "QC1")
                 self.assertIn("core B", c.cmd("qXfer:threads:read::0,800"))
@@ -2945,6 +2973,67 @@ class Waits(unittest.TestCase):
     def test_same_moment_in_file_order(self):
         rc, log = run_script(WHEEL_DECODER, "0.5s wheel +1\n0.6s battery 3000\n0.6s battery 3500\n0.6s battery 3700\n0.7s quit\n")
         self.assertEqual(re.findall(r"battery (\d+) mV", log), ["3000", "3500", "3700"])
+
+
+class Report(unittest.TestCase):
+    """--report and --expect (src/front/report.c)"""
+    def run_emu(self, body, *extra, script=None):
+        with tempfile.TemporaryDirectory() as d:
+            img, out, sc = (os.path.join(d, n) for n in ("t.img", "r.json", "s"))
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            if script:
+                with open(sc, "w") as f:
+                    f.write(script)
+            p = subprocess.run([*EMU, img, "--headless", "--until", "100ms", "--report", out, *(["--input", sc] if script else []), *extra],
+                               capture_output=True, text=True, timeout=60)
+            rep = None
+            if os.path.exists(out):
+                with open(out) as f:
+                    rep = json.load(f)
+        return p.returncode, p.stderr, rep
+
+    def test_figures(self):
+        rc, log, rep = self.run_emu("b .", script="50ms tap a\n")
+        f = rep["figures"]
+        self.assertEqual((rc, rep["exit_status"], rep["image"], rep["ap30_timing"]), (0, 0, "t.img", True))
+        self.assertAlmostEqual(f["run.time"], 0.1, 6)
+        self.assertGreater(f["core_a.load"], 99.9)
+        self.assertEqual(f["core_b.load"], 0)
+        # nothing of this happened; a key with the screen dark isn't counted
+        self.assertEqual([f[k] for k in ("screen.first_light", "key.median", "sound.first", "sound.longest_gap", "microsd.slowest_write")], [None] * 5)
+        self.assertEqual((f["key.count"], f["sound.gaps"], f["microsd.commands"]), (0, 0, 0))
+        rc, log, rep = self.run_emu("cpsid i\n1:\nwfi\nb 1b", "--set", "storage=x2")
+        self.assertLess(rep["figures"]["core_a.load"], 0.1)
+        self.assertFalse(rep["ap30_timing"])
+
+    def test_expectations(self):
+        rc, log, rep = self.run_emu("b .", "--expect", "sound.gaps == 0", "--expect", "core_a.load>=99%", "--expect", "run.time < 100001us")
+        self.assertEqual(rc, 0, log)
+        self.assertIn("verdict: passed (0 of 0 waits, 0 expected texts, 3 of 3 figures)", log)
+        # not so; and what never happened meets nothing
+        for bad in "core_a.load < 50", "sound.first < 5s", "sound.first != 5s", "key.slowest > 0s":
+            rc, log, rep = self.run_emu("b .", "--expect", bad, "--expect", "run.resets==0")
+            self.assertEqual((rc, rep["exit_status"]), (7, 7), bad)
+            self.assertIn("NOT met", log)
+            self.assertIn("1 of 2 figures", log)
+
+    @unittest.skipUnless(HAVE_GCC, "arm-none-eabi-gcc missing")
+    def test_sound_gaps(self):
+        rc, log, rep = self.run_emu(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "soundgap.c")), "--log-level", "3")
+        f = rep["figures"]
+        self.assertEqual((f["sound.gaps"], f["sound.underruns"]), (2, 3), log[-3000:])
+        self.assertAlmostEqual(f["sound.longest_gap"], 0.005, 4)
+        at = [float(x) for x in re.findall(r"underrun (?:starts|ends) at ([\d.]+)", log)]
+        self.assertAlmostEqual(f["sound.longest_gap"], at[3] - at[2], 5)
+
+    def test_refused(self):
+        for bad, say in (("speed < 3", "no figure"), ("run.time < 3", "give s, ms or us"), ("run.time 3s", "not understood"), ("run.resets < 3 ms", "not understood"),
+                         ("run.resets =! 3", "not understood"), ("run.resets < 3 or so", "not understood"), ("run.time < nan s", "not understood")):
+            rc, log, _ = self.run_emu("b .", "--expect", bad)
+            self.assertEqual(rc, 1, bad)
+            self.assertIn(say, log)
+        self.assertIn("key.slowest", subprocess.run([*EMU, "--expect", "list"], capture_output=True, text=True).stdout)
 
 
 class Recorded(unittest.TestCase):

@@ -103,7 +103,8 @@ wait uart "ready" 5s      # a text on a UART; also: wait lit 2s, wait dark 90s, 
 wait change 1s            # the picture changes; wait still 500ms 5s: it stays the same for 500 ms
 wait screen menu.png 5s   # it is this one (transparent pixels don't count)
 ```
-`--expect-text TEXT` and `--fail-text TEXT` judge a run by what the UARTs send (also exit status 7).
+`--expect-text TEXT` and `--fail-text TEXT` judge a run by what the UARTs send, `--expect "sound.gaps == 0"` by its
+figures (also exit status 7; `--expect list`), and `--report FILE` writes all figures as JSON.
 A run ends (exit status 6) when the firmware powers the player off, unless the script presses Power or connects USB power
 later: that starts the player again, as on the device.
 

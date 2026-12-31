@@ -9,6 +9,7 @@
 #include "emu.h"
 #include "bus.h"
 #include "cpu/cpu.h"
+#include "figures.h"
 
 #define MAX_EVENTS   512
 #define MAX_HWWARN   64
@@ -62,6 +63,7 @@ struct emu {
     unsigned nbp, nwp;
     void (*uart_text)(void *arg, unsigned port, const char *s);   /* what the UARTs send, as the log shows it; "\n" ends a line */
     void *uart_text_arg;
+    figures_t fig;                               /* counted for --report */
     struct symbols *symbols;                     /* --symbols: names for the addresses in the log (0 = none) */
     bool dbg_reset_halt;                         /* stop core A before its first instruction after the next reset */
 

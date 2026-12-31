@@ -23,6 +23,7 @@
 #include "front/front.h"
 #include "front/input.h"
 #include "front/session.h"
+#include "front/report.h"
 #include "front/audio.h"
 #include "storage/disk.h"
 #include "storage/layout.h"
@@ -63,6 +64,9 @@ static const char USAGE[] =
         "                      `wait uart \"ready\" 5s`, `wait screen menu.png 5s`, `wait still 500ms 10s` ... wait instead of a time;\n"
         "                      one that doesn't come true ends the run with exit status 7\n"
         "  --expect-text TEXT  exit status 7 unless a UART sends TEXT during the run; --fail-text TEXT: as soon as one does; repeatable\n"
+        "  --report FILE       write the run in figures as JSON: sound gaps, time from a key to the picture, load, storage ... (- = output)\n"
+        "  --expect \"F < V\"    exit status 7 unless figure F of the report is so, such as \"key.slowest < 100ms\"; repeatable;\n"
+        "                      --expect list shows them\n"
         "  --record FILE       write what is pressed in the window to FILE, as an input script that repeats the run exactly (S in the\n"
         "                      window saves it at any time, also without this option)\n"
         "  --config FILE       configuration (default ./ap30emu.toml, then ~/.config/ap30emu/config.toml)\n"
@@ -469,7 +473,8 @@ int main(int argc, char **argv)
     const char *profile_path = 0, *gdb_addr = 0;
     bool gdb_hold = false;
     symbols_t *symbols = 0;
-    const char *record_path = 0;
+    const char *record_path = 0, *report_path = 0;
+    report_t *report = 0;
     struct { const char *text; bool never; } expect[32];
     unsigned nexpect = 0;
     const char *trace_pcs = 0, *watch_addrs = 0, *wav_path = 0, *i2s_wav_path = 0, *export_path[2] = { 0, 0 };
@@ -585,6 +590,14 @@ int main(int argc, char **argv)
             if (nexpect == sizeof expect / sizeof expect[0]) return fail("%s: at most %d texts", a, (int)nexpect);
             expect[nexpect].never = a[2] == 'f';
             expect[nexpect++].text = v;
+            i++;
+        }
+        else if (!strcmp(a, "--report") && v) { report_path = v; i++; }
+        else if (!strcmp(a, "--expect") && v) {
+            char xerr[200];
+            if (!strcmp(v, "list")) { report_list(stdout); return 0; }
+            if (!report && !(report = report_new())) return fail("no memory");
+            if (!report_expect(report, v, xerr, sizeof xerr)) return fail("%s", xerr);
             i++;
         }
         else if (!strcmp(a, "--record") && v) { record_path = v; i++; }
@@ -1027,6 +1040,8 @@ bad:
         if (save_at.path) save_at.t += t0;
         seq_next += t0;
     }
+    if (report_path && !report && !(report = report_new())) return fail("no memory");
+    if (report) report_start(report, s, cards);
     if (script) script_start(script, s);
     gdb_t *gdb = 0;
     if (gdb_addr) {
@@ -1053,7 +1068,12 @@ bad:
         session_free(go.session);
         gdb_free(gdb);
         emu_report(e);
-        if (!script_verdict(script, e) && !grc) grc = 7;
+        unsigned nfig, nbad;
+        report_judge(report, &nfig, &nbad);
+        if (!script_verdict(script, e, nfig, nbad) && !grc) grc = 7;
+        const char *rbad = report_path ? report_write(report, report_path, AP30EMU_VERSION, image, grc) : 0;
+        if (rbad) fprintf(stderr, "ap30emu: --report: %s: %s\n", report_path, rbad);
+        report_free(report);
         symbols_report(symbols, e);
         hostmon_report(&mon, e, true, host_report);
         i2s_report(s);
@@ -1161,7 +1181,15 @@ bad:
     }
     if (e->exit_code == 0 && e->stop && !e->strict && e->now < until && !script_quit_requested(script) && !gdb_wants_quit(gdb))
         e->exit_code = 2;
-    if (!script_verdict(script, e) && !e->exit_code) e->exit_code = 7;
+    unsigned nfig, nbad;
+    report_judge(report, &nfig, &nbad);
+    if (!script_verdict(script, e, nfig, nbad) && !e->exit_code) e->exit_code = 7;
+    const char *rbad = report_path ? report_write(report, report_path, AP30EMU_VERSION, image, e->exit_code) : 0;
+    if (rbad) {
+        fprintf(stderr, "ap30emu: --report: %s: %s\n", report_path, rbad);
+        if (!e->exit_code) e->exit_code = 1;
+    }
+    report_free(report);
     gdb_free(gdb);
     hostmon_tick(&mon, compat_monotonic_ns(), e->now, 0);
     if (gif) {

@@ -106,6 +106,7 @@ void emu_core_woken(emu_t *e, core_t *c)
 {
     emu_time_t t = e->cur_core && e->cur_core != c ? core_now(e->cur_core) : e->now;
     if (core_now(c) < t) {
+        e->fig.idle[c == &e->core[1]] += t - core_now(c);
         c->time_base = t;
         c->cycles_base = c->cycles;
     }
@@ -316,6 +317,7 @@ void emu_run(emu_t *e, emu_time_t until)
         for (int i = 0; i < 2; i++) {
             core_t *c = &e->core[i];
             if (c->state != CORE_RUN && core_now(c) < step) {
+                e->fig.idle[i] += step - core_now(c);
                 c->time_base = step;
                 c->cycles_base = c->cycles;
             }

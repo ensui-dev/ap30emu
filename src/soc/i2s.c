@@ -145,6 +145,13 @@ static void schedule(i2s_t *i, emu_time_t now)
     event_schedule(i->soc->emu, &i->ev, when > now ? when : now + 1);
 }
 
+static void gap_ends(i2s_t *i, emu_time_t t)     /* --report */
+{
+    figures_t *g = &i->soc->emu->fig;
+    if (g->in_gap && t > g->gap_t0 && t - g->gap_t0 > g->longest_gap) g->longest_gap = t - g->gap_t0;
+    g->in_gap = false;
+}
+
 /* move the FIFO forward to time `now` */
 static void advance(i2s_t *i, emu_time_t now)
 {
@@ -163,6 +170,7 @@ static void advance(i2s_t *i, emu_time_t now)
                     continue;
                 }
                 i->in_underrun = false;
+                gap_ends(i, i->t_next);
                 emu_log(i->soc->emu, LOG_DEBUG, "I2S1: underrun ends at %.6f s, %llu silent slots", (double)i->t_next / PS_PER_S,
                         (unsigned long long)i->run_words);
             }
@@ -179,7 +187,13 @@ static void advance(i2s_t *i, emu_time_t now)
             if (!i->in_underrun) {
                 bool sound = i->last_word[0] || i->last_word[1];
                 i->underruns++; i->in_underrun = true; i->run_words = 0;
-                if (sound) i->audible_underruns++;
+                i->soc->emu->fig.underruns++;
+                if (sound) {
+                    i->audible_underruns++;
+                    i->soc->emu->fig.gaps++;
+                    i->soc->emu->fig.in_gap = true;
+                    i->soc->emu->fig.gap_t0 = i->t_next;
+                }
                 emu_log(i->soc->emu, LOG_DEBUG, "I2S1: underrun starts at %.6f s%s", (double)i->t_next / PS_PER_S,
                         sound ? ", cutting off sound" : ", after silence");
             }
@@ -266,6 +280,7 @@ static void stop_tx(i2s_t *i, emu_time_t now)
     emu_log(i->soc->emu, LOG_DEBUG, "I2S1: TX stop at %.6f s%s", (double)now / PS_PER_S,
             i->in_underrun ? " (in an underrun)" : "");
     i->in_underrun = false;
+    gap_ends(i, now);
     i->last_word[0] = i->last_word[1] = 0;
 }
 
