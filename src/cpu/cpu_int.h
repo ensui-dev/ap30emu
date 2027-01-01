@@ -15,6 +15,7 @@ struct dc_entry {
     uint16_t h1, h2;
     uint8_t wide;
     uint8_t kind;                                /* DC_COMPLEX, DC_SIMPLE or DC_BRANCH: see dc_kind() */
+    uint8_t agu;                                 /* 1: the load or store after it waits for its result (agu_wait) */
     uint8_t hits;                                /* run-loop arrivals here without a compiled block (JIT) */
 };
 enum { DC_COMPLEX, DC_SIMPLE, DC_BRANCH };
@@ -38,9 +39,12 @@ bool dc_stops(const struct dc_entry *e);         /* a debugger's breakpoint: com
 /* core_t.ls_kind, the last access: a store that is done, a multiple load, a store whose bus hand-over the next access
  * still has to wait for, a single load, one that also updates its base. A single load directly after one of the first
  * three takes 2 + the value (ld_cost in exec.c, and the JITs) */
+static inline unsigned ld_nop(const uint8_t *code, uint32_t next, uint32_t size)   /* a NOP comes after the load? (ld_cost) */
+{
+    return next < size && code[next] == 0x00 && code[next + 1] == 0xBF;
+}
 enum { LS_STORE = 0, LS_MULTI = 1, LS_STORE_PEND = 2, LS_LOAD = 3, LS_LOAD_WB = 4 };
 /* a long multiply's cycles with both operands within 16 bits, + 1 for each that isn't (lmul_cycles in exec.c) */
-#define LMUL_BASE(sgn, acc) ((acc) ? 4u + ((sgn) ? 1u : 0u) : 3u)
 #define LMUL_VAR 0xFF                            /* the JITs' emit_dp32: its cycles are in a register */
 uint32_t dc_expand_imm(uint32_t h1, uint32_t h2);
 unsigned dc_it_step(core_t *c, uint32_t h1, uint32_t h2);   /* an instruction inside an IT block */          /* Thumb-2 modified immediate (no carry) */
@@ -156,8 +160,8 @@ void cpu_bx_write_pc(core_t *c, uint32_t v);
 enum { FE_PLAIN, FE_DATA, FE_LOAD, FE_LOADM, FE_STORE, FE_STOREM, FE_NOTTAKEN,
        FE_TAKEN, FE_RESET = FE_TAKEN + 2, FE_COUNT = FE_RESET + 2 };   /* TAKEN, RESET: + the new PC's halfword */
 #define FE_CYC 16                                /* the prefetch is idle well before */
-#define FS_MAX 256                               /* states between instructions (229 / 110 at 1 / 0 wait states) */
-#define FS_IN 256                                /* and within one (134 / 71) */
+#define FS_MAX 256                               /* states between instructions (148 / 47 at 1 / 0 wait states) */
+#define FS_IN 256                                /* and within one (90 / 35) */
 struct fs_step { uint8_t fs, add; };             /* the next state, the cycles it adds */
 extern struct fetch_tab {
     struct fs_step start[2][FS_MAX];             /* [32-bit instruction] waits for its words */

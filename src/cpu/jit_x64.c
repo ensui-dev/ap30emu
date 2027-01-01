@@ -757,14 +757,15 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
     check_start(p, sl);
     const bool known = p->kind != LSK_ANY;       /* the hand-over is known: one step in the fetch unit's tables */
     const unsigned k0 = p->k;
+    const unsigned alone = 3 - ld_nop(cx.ptr, next - cx.fbase, cx.fsz);   /* a load that isn't pipelined */
     const struct fs_step *last = 0;
     if (known && cx.plain && d->load && d->mode == 2 && d->size == 4 && !(d->imm & 3) && d->imm - cx.fbase < cx.fsz) {
         /* a literal: a word of the RAM the code runs from, its place and its cycles known here */
         b1(0xA1); b8((uint64_t)(uintptr_t)(cx.ptr + (d->imm - cx.fbase)));   /* mov eax, [moffs64] */
         st_eax(d->t);
-        unsigned n = p->kind == LSK_NONE ? 3 : p->kind < LS_LOAD ? 2 + (unsigned)p->kind : p->kind == LS_LOAD_WB ? 2 : 1;
+        unsigned n = p->kind == LSK_NONE ? alone : p->kind < LS_LOAD ? 2 + (unsigned)p->kind : p->kind == LS_LOAD_WB ? 2 : 1;
         const uint16_t ev = FLAST(FE_LOAD, n + (cx.fw != 0)), v[4] = { ev, ev, ev, ev };
-        last = fetch_run_last(cx.fw, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : 3 - (int)n);
+        last = fetch_run_last(cx.fw, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : (int)alone - (int)n);
         emit_frun(last);
         goto timed;
     }
@@ -795,19 +796,20 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         if (d->wbmode) { b1(0x44); op1(0x89, 3, R(d->n)); }   /* mov [r n], r11d: before r t (t wins) */
         st_eax(d->t);
         if (known) {
-            unsigned n = 3;                      /* ld_cost */
+            unsigned n = alone;                  /* ld_cost */
             if (p->kind != LSK_NONE) {
                 if (p->kind < LS_LOAD) n = 2 + (unsigned)p->kind;
                 else if ((d->mode == 2 || p->rt != (int)d->n) && (d->mode != 1 || p->rt != (int)d->m))
                     n = d->wbmode || p->kind == LS_LOAD_WB ? 2 : 1;
+                else n = 3;
             }
             const uint16_t v[4] = { FLAST(FE_DATA, n), FLAST(FE_DATA, n + 1), FLAST(FE_LOAD, n), FLAST(FE_LOAD, n + 1) };
-            last = fetch_run_last(cx.fw, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : 3 - (int)n);
+            last = fetch_run_last(cx.fw, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : (int)alone - (int)n);
             emit_flast(last, false);
             goto timed;
         }
         emit_fstart(wide);
-        b1(0xB8); b4(3);                         /* mov eax, 3 */
+        b1(0xB8); b4(alone);                     /* mov eax, alone */
         b1(0x4C); op1(0x3B, 4, OFF(ls_end));     /* cmp r12, [ls_end]: directly after a load / store */
         uint8_t *nd = j8(J_NE);
         op2(0x0F, 0xB6, 0, OFF(ls_kind));        /* movzx eax, byte [ls_kind] */
@@ -1082,7 +1084,8 @@ static unsigned emit_dp32(unsigned jop, uint32_t h1, uint32_t h2)
         b1(0x0F); b1(0x95); b1(0xC2); b1(0x0F); b1(0xB6); b1(0xD2);                 /* setne dl; movzx edx, dl */
         b1(0x0F); b1(ext); b1(0xF9); b1(0x39); b1(0xCF);                            /* movsx / movzx edi, cx; cmp edi, ecx */
         b1(0x40); b1(0x0F); b1(0x95); b1(0xC7); b1(0x40); b1(0x0F); b1(0xB6); b1(0xFF);   /* setne dil; movzx edi, dil */
-        b1(0x8D); b1(0x7C); b1(0x3A); b1(LMUL_BASE(sgn, op & 0x40));                /* lea edi, [rdx + rdi + base] */
+        if (op & 0x40) { b1(0x01); b1(0xFA); b1(0x8D); b1(0x7C); b1(0x12); b1(3); } /* add edx, edi; lea edi, [rdx + rdx + 3] */
+        else { b1(0x8D); b1(0x7C); b1(0x3A); b1(3); }                               /* lea edi, [rdx + rdi + 3] */
         b1(0x48); b1(0x0F); b1(0xAF); b1(0xC1);                                     /* imul rax, rcx */
         if (op & 0x40) {                                                            /* + RdHi:RdLo */
             op1(0x8B, 2, R(d));                                                     /* mov edx, [hi] */
@@ -1385,17 +1388,18 @@ static bool reg_only(core_t *c, struct dc_entry *base, uint32_t o, uint32_t fsz,
 {
     struct dc_entry *e = base + (o >> 1);
     if (!e->fn) dc_fill(c, e, o);
-    *cyc = 1;
+    *cyc = 1 + e->agu;
     if (e->kind == DC_SIMPLE) return true;
     if (e->kind == DC_BRANCH) return false;
     unsigned jop = dc_jop(e->fn);
     if (jop == JOP_ADDSUB3) return !is_countdown(c, base, o, fsz, e->h1);
     if (jop >= JOP_DPSH && jop <= JOP_DPPLAIN) { /* emitted to see its cycles, then dropped */
         uint8_t *at = bp;
-        *cyc = emit_dp32(jop, e->h1, e->h2);
+        unsigned own = *cyc = emit_dp32(jop, e->h1, e->h2);
         bp = at;
         host_at = 0;
-        return *cyc && *cyc != LMUL_VAR;
+        if (own && own != LMUL_VAR) *cyc += e->agu;
+        return own && own != LMUL_VAR;
     }
     return false;
 }

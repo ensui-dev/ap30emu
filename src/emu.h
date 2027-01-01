@@ -34,6 +34,7 @@ typedef struct device {
     unsigned trace_id;                           /* index into the trace filter */
     bool in_reset;                               /* held by its CRU software reset: stores are lost (soc_soft_resets) */
     bool lost_noted;                             /* a lost store was logged since the reset */
+    uint8_t clock_gate;                          /* that gate: 16 * CLKGATE register + bit */
     bool clock_off;                              /* its bus clock is off (CRU CLKGATE): stores are lost (soc_clock_gates) */
 } device_t;
 

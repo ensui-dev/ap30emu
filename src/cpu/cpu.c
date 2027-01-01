@@ -131,12 +131,18 @@ static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, boo
     case REG_ROM: {
         if (!ram_reachable(r->ram, r->ram_off + (addr - r->base)) && c->emu->ram_sync)
             c->emu->ram_sync(c->emu, core_now(c));
+        if (!r->ram->powered && c->id == 0 && !c->emu->unpowered_hang) {   /* measured (MUNIX T35), clocks on or off */
+            emu_hwwarn(c->emu, "highram-no-power", "%s: %s 0x%08x with PD_HIGH powered down (pc 0x%08x): %s", c->name,
+                       write ? "write" : "read", addr, c->insn_pc, write ? "the store is lost" : "it gives 0");
+            if (!write) *v = 0;
+            return BUS_OK;
+        }
         if (!ram_reachable(r->ram, r->ram_off + (addr - r->base))) {
             stall(c, addr, write ? "write" : "read");
             return BUS_STALL;
         }
         if (!write)                              /* stores go through the write buffer without waiting */
-            c->stall += r->ram->wait + r->xload;
+            { c->stall += r->ram->wait + r->xload; if (r->xload) c->far_at = c->cycles; }
         else
             c->stall += r->xstore;               /* across the bridge: the store waits for it */
         if (r->ram->gated_banks || c->nwatch) c->data_size = c->data2_size = 0;  /* bank gating / watchpoints */
@@ -260,8 +266,11 @@ static bool bus_access(core_t *c, uint32_t addr, int size, uint32_t *v, bool wri
 /* Exception timing, fitted to MUNIX T10 on the device (an SVC with a BX LR handler: 26 cycles in all at 0 wait
  * states, 29 at 1; a tail-chained second interrupt 9 / 11 more): entry 12 cycles (ARM DDI 0337 ch5) + the vector
  * read and the handler's refill, a wait each; return 11 + the refill of the code returned to; a tail-chain 7 + the
- * vector and the refill. Synchronous entries (SVC, faults) cost the same as interrupts. */
+ * vector and the refill. Faults cost what an SVC does [inferred]. */
 static unsigned exc_entry_cycles(const core_t *c) { return 12 + 2 * c->fetch_wait; }
+/* An interrupt's is 2 less: pended by a store, entry and return with a BX LR take 23 / 26 cycles against an SVC's 26 / 29
+ * with its own [measured: MUNIX T22 P1, P2, P5; that the 2 are saved on the way in is inferred] */
+static unsigned exc_irq_cycles(const core_t *c) { return 10 + 2 * c->fetch_wait; }
 static unsigned exc_tailchain_cycles(const core_t *c) { return 7 + 2 * c->fetch_wait; }
 static unsigned exc_exit_cycles(const core_t *c) { return 11 + c->fetch_wait; }
 
@@ -950,7 +959,13 @@ static void systick_event(emu_t *e, void *arg)
     if (c->syst_csr & 2)
         cpu_set_pending(c, EXC_SYSTICK);
     /* next zero: one full period later */
-    uint64_t hz = systick_hz(c);
+    uint64_t hz = systick_hz(c), set = c->syst_set_hz;
+    if ((c->syst_csr & 7) == 7 && c->syst_rvr && set && (hz > set ? hz - set : set - hz) * 50 > set) {
+        if (c->syst_stale < 4 && ++c->syst_stale == 3)
+            emu_hwwarn(c->emu, c->id ? "systick-old-reload-b" : "systick-old-reload-a", "core %c: SysTick runs on with the reload value "
+                       "for another core clock (%.1f MHz, now %.1f MHz): its period is %.3f ms instead of %.3f ms", 'A' + c->id,
+                       (double)set / 1e6, (double)hz / 1e6, (c->syst_rvr + 1.0) * 1e3 / (double)hz, (c->syst_rvr + 1.0) * 1e3 / (double)set);
+    } else c->syst_stale = 0;
     if ((c->syst_csr & 1) && hz && c->syst_rvr) {
         emu_time_t dt = (emu_time_t)(((unsigned __int128)((uint64_t)c->syst_rvr + 1) * PS_PER_S - c->syst_frac + hz
                                       - 1) / hz);
@@ -1091,7 +1106,11 @@ static void scs_write32(core_t *c, uint32_t off, uint32_t v)
         c->syst_csr = (c->syst_csr & (1u << 16)) | (v & 7);
         systick_resched(c);
         return;
-    case 0x014: systick_rebase(c, core_now(c)); c->syst_rvr = v & 0xFFFFFF; systick_resched(c); return;
+    case 0x014: systick_rebase(c, core_now(c)); c->syst_rvr = v & 0xFFFFFF;
+        c->syst_set_hz = c->hz;
+        c->syst_stale = 0;
+        systick_resched(c);
+        return;
     case 0x018:
         c->syst_cvr = 0;
         c->syst_base_time = core_now(c);
@@ -1205,6 +1224,13 @@ void cpu_init(core_t *c, emu_t *e, unsigned id, const char *name, bus_map_t *map
     c->state = CORE_HELD;
 }
 
+void cpu_hold(core_t *c)
+{
+    c->state = CORE_HELD;
+    event_cancel(c->emu, &c->syst_event);
+    c->syst_csr = 0;
+}
+
 void cpu_reset(core_t *c, uint32_t vtor)
 {
     emu_time_t now = core_now(c);
@@ -1222,7 +1248,7 @@ void cpu_reset(core_t *c, uint32_t vtor)
     c->cfsr = c->hfsr = c->mmfar = c->bfar = c->actlr = 0;
     dwt_reset(c);
     fpb_reset(c);
-    c->syst_csr = 0; c->syst_rvr = 0; c->syst_cvr = 0; c->syst_base_time = now; c->syst_frac = 0;
+    c->syst_csr = 0; c->syst_rvr = 0; c->syst_cvr = 0; c->syst_base_time = now; c->syst_frac = 0; c->syst_set_hz = 0; c->syst_stale = 0;
     c->ls_end = UINT64_MAX; c->ls_kind = LS_STORE; c->ls_rt = 0xFF; c->apb_busy = 0;
     c->excl_valid = false;
     c->event_reg = false;
@@ -1281,7 +1307,7 @@ unsigned cpu_step(core_t *c)
 {
     if (c->late) late_deliver(c, c->cycles);
     if (c->arb && take_pending(c)) {
-        unsigned k = c->exit_pending ? exc_tailchain_cycles(c) : exc_entry_cycles(c);
+        unsigned k = c->exit_pending ? exc_tailchain_cycles(c) : exc_irq_cycles(c);
         c->exit_pending = 0;
         return k;
     }
@@ -1339,7 +1365,7 @@ void cpu_run(core_t *c, emu_time_t until)
         if (c->dbg & DBG_HALT) { dbg_before(c); continue; }
         if (c->late) late_deliver(c, c->cycles);
         if (c->arb && take_pending(c)) {
-            c->cycles += c->exit_pending ? exc_tailchain_cycles(c) : exc_entry_cycles(c);
+            c->cycles += c->exit_pending ? exc_tailchain_cycles(c) : exc_irq_cycles(c);
             c->exit_pending = 0;
             if (c->dbg & DBG_ONE) c->dbg = DBG_HALT;
             continue;

@@ -12,7 +12,7 @@
 
 typedef struct ct {
     emu_t *e;
-    ram_t *ram;
+    ram_t *ram, *data;                           /* two banks: code (and data), data alone */
 } ct_t;
 
 ct_t *ct_new(void)
@@ -24,6 +24,8 @@ ct_t *ct_new(void)
     t->e->map[1] = bus_new();
     t->ram = ram_new("ram", 0x20000);
     bus_map_ram(t->e->map[0], 0, t->ram, 0, 0x20000, false, true);
+    t->data = ram_new("data", 0x8000);
+    bus_map_ram(t->e->map[0], 0x02000000u, t->data, 0, 0x8000, false, true);
     cpu_init(&t->e->core[0], t->e, 0, "core", t->e->map[0]);
     bus_map_dev(t->e->map[0], scs_device(&t->e->core[0]));
     core_t *c = &t->e->core[0];
@@ -38,6 +40,7 @@ ct_t *ct_new(void)
 void ct_free(ct_t *t)
 {
     ram_free(t->ram);
+    ram_free(t->data);
     bus_free(t->e->map[0]);
     bus_free(t->e->map[1]);
     free(t->e);

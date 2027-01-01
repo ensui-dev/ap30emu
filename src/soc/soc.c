@@ -136,6 +136,7 @@ soc_t *soc_new(emu_t *e)
     d = new_dev(s); usbotg_init(s, d); map_all(s, d);
     d = new_dev(s); i2s_init(s, d); map_all(s, d);
     d = new_dev(s); i2s0_init(s, d); map_all(s, d);
+    d = new_dev(s); sfc_init(s, d); map_all(s, d);
     d = new_dev(s); acodec_init(s, d); map_all(s, d);
     for (unsigned n = 0; n < 3; n++) { d = new_dev(s); i2c_init(s, d, n); map_all(s, d); }
     d = new_dev(s); mshc_init(s, d, 0); map_all(s, d);
@@ -151,7 +152,7 @@ soc_t *soc_new(emu_t *e)
     static const struct { const char *n; uint32_t base, size; } stubs[] = {
         { "spi0", 0x40070000u, 0x10000 },
         { "spi1", 0x40080000u, 0x10000 },
-        { "ebc", 0x60040000u, 0x10000 }, { "sfc", 0x60060000u, 0x10000 },
+        { "ebc", 0x60040000u, 0x10000 },
     };
     for (unsigned i = 0; i < sizeof stubs / sizeof stubs[0]; i++) {
         d = new_dev(s);
@@ -265,6 +266,10 @@ void soc_cross_costs(soc_t *s)
     static const struct xfit hr0_ld = { 424, 413 }, hr0_st = { 377, 399 }, hr1_ld = { 424, 513 }, hr1_st = { 374, 501 },
                              sys_ld = { 511, 430 }, sys_st = { 287, 578 };
     uint64_t a = s->cru.sys_hz, b = s->cru.coreb_hz;
+    /* core B's single loads from the system RAMs, when they aren't pipelined or follow one that updates its base: 1 cycle
+     * more, and one of core A's for the SRAM's response cycle [fitted: MUNIX T22 B13-B15, B17; T10 G1]. Not for registers
+     * [T10 G3]; core A's loads from the high RAMs were only measured pipelined */
+    s->emu->core[1].far_alone = (uint8_t)(1 + (a ? s->sysram1->wait * b / a : 0));
     for (int k = 0; k < 2; k++) {
         bus_map_t *m = s->emu->map[k];
         for (unsigned i = 0; i < m->nregions; i++) {
@@ -318,9 +323,10 @@ static void rst_i2s1(soc_t *s, unsigned n)  { (void)n; i2s_reset(s); }
 static void rst_i2s0(soc_t *s, unsigned n)  { (void)n; i2s0_reset(s); }
 static void rst_mbox(soc_t *s, unsigned n)  { (void)n; mailbox_reset(s); }
 static void rst_acodec(soc_t *s, unsigned n) { (void)n; acodec_reset(s); }
+static void rst_sfc(soc_t *s, unsigned n)   { (void)n; sfc_reset(s); }
 static void rst_stub(soc_t *s, unsigned n)
 {
-    static const char *const names[] = { "spi0", "spi1", "ebc", "sfc" };
+    static const char *const names[] = { "spi0", "spi1", "ebc" };
     for (unsigned i = 0; i < s->nstubs; i++)
         if (!strcmp(s->stubs[i].name, names[n])) memset(s->stubs[i].reg, 0, sizeof s->stubs[i].reg);
 }
@@ -334,7 +340,7 @@ static const struct { uint8_t id; const char *dev; void (*fn)(soc_t *, unsigned)
     { 0x10, "dmac1", dmac_reset, 0 }, { 0x11, "sdmmc", mshc_reset, 0 },
     { 0x14, 0, timer_ch_reset, 0 }, { 0x15, 0, timer_ch_reset, 1 },   /* stores: timer.c, per channel */
     { 0x16, "saradc", rst_saradc, 0 }, { 0x17, "pwm0", pwm_block_reset, 0 }, { 0x18, "pwm1", pwm_block_reset, 1 },
-    { 0x19, "sfc", rst_stub, 3 },
+    { 0x19, "sfc", rst_sfc, 0 },
     { 0x1A, "i2c0", rst_i2c, 0 }, { 0x1B, "i2c1", rst_i2c, 1 }, { 0x1C, "i2c2", rst_i2c, 2 },
     { 0x1D, "ebc", rst_stub, 2 }, { 0x1E, "mailbox", rst_mbox, 0 }, { 0x1F, "wdt", rst_wdt, 0 },
     { 0x23, "hifiacc", accel_block_reset, 2 },
@@ -355,8 +361,8 @@ static void soft_reset_holds(soc_t *s)
 }
 
 /* ---- the blocks' clock gates (CRU CLKGATE0-9, TRM ch3) ---------------------------------------------- */
-/* With its bus clock off a block takes no store [TRM: the clock stops]; that such a store does not hang the bus is what the
- * official firmware shows for the watchdog and I2S0, both held in reset as well. The clocks a block runs on: the timers
+/* With its bus clock off a block takes no store, a load gives the register's old value, and the bus doesn't hang [measured
+ * for I2C0: MUNIX T22; the other blocks inferred from it]. The clocks a block runs on: the timers
  * and the watchdog stand still, a DMA controller too, I2S1 and the card hosts have no output clock, the SAR-ADC does
  * not convert. Not here: the high RAMs (soc_highram_access), core B's hclk (mailbox.c); not modelled: the gates of
  * whole branches (hclk_logic, pclk_logic, the bus matrix and bridges), of the RAM banks in PD_LOGIC, of core A, and the
@@ -374,7 +380,10 @@ static void bus_clocks(soc_t *s)
 {
     for (unsigned d = 0; d < s->ndevs; d++)
         for (unsigned i = 0; i < sizeof bus_clk / sizeof bus_clk[0]; i++)
-            if (!strcmp(s->devs[d].name, bus_clk[i].dev)) s->devs[d].clock_off = soc_gated(s, bus_clk[i].id);
+            if (!strcmp(s->devs[d].name, bus_clk[i].dev)) {
+                s->devs[d].clock_off = soc_gated(s, bus_clk[i].id);
+                s->devs[d].clock_gate = bus_clk[i].id;
+            }
 }
 
 void soc_clock_gates(soc_t *s, unsigned reg, uint32_t old, uint32_t now, emu_time_t t)
@@ -409,7 +418,7 @@ void soc_coreb_reset(soc_t *s, bool hold)
     if (hold) {
         if (b->state != CORE_HELD)
             emu_log(s->emu, LOG_INFO, "coreB: held in reset");
-        b->state = CORE_HELD;
+        cpu_hold(b);
         return;
     }
     if (b->state != CORE_HELD) return;
@@ -526,6 +535,7 @@ static void reset_devices(soc_t *s, bool power_on)
     usbotg_reset(s);
     i2s_reset(s);
     i2s0_reset(s);
+    sfc_reset(s);
     acodec_reset(s);
     for (unsigned n = 0; n < 3; n++) i2c_reset(s, n);
     mshc_reset(s, 0);
@@ -534,7 +544,7 @@ static void reset_devices(soc_t *s, bool power_on)
     dmac_reset(s, 1);
     accel_reset(s);
     for (unsigned i = 0; i < s->nstubs; i++) memset(s->stubs[i].reg, 0, sizeof s->stubs[i].reg);
-    e->core[1].state = CORE_HELD;
+    cpu_hold(&e->core[1]);
     board_reset(s->board);
     if (power_on) board_supply_lost(s->board);
     soc_clocks_changed(s);
@@ -549,10 +559,7 @@ void soc_reset(soc_t *s, bool power_on)
 void soc_power_off(soc_t *s)
 {
     reset_devices(s, true);
-    for (int i = 0; i < 2; i++) {
-        event_cancel(s->emu, &s->emu->core[i].syst_event);
-        s->emu->core[i].state = CORE_HELD;
-    }
+    for (int i = 0; i < 2; i++) cpu_hold(&s->emu->core[i]);
     board_stay_off(s->board);
 }
 

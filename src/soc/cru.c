@@ -72,6 +72,16 @@ static void cru_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         timing_use(s->emu, TM_PLL_LOCK, lock);
         r->lock_at = core_now(c) + lock;
     }
+    /* TRM 3.5: "when power on or changing PLL setting, we must force PLL into slow mode"; 3.10.1: bit 10 says it has locked.
+     * The fraction (CON2) is left out: a small step, which the PLL follows */
+    if (off <= 0x10 && (r->mode_con & 1) && !(r->apll_con[0] & (1u << 15))) {
+        if (off <= 0x04 && old != nv)
+            emu_hwwarn(s->emu, "pll-changed-in-use", "PLL changed (APLL_CON%u 0x%08x -> 0x%08x) while the system runs from it: the "
+                       "TRM wants slow mode first (CRU_MODE_CON bit 0)", off / 4, old, nv);
+        else if (off == 0x10 && !(old & 1) && ((r->apll_con[1] & (1u << 14)) || core_now(c) < r->lock_at))
+            emu_hwwarn(s->emu, "pll-not-locked", "the system switched to the PLL %s: wait for the lock bit (APLL_CON1 bit 10)",
+                       r->apll_con[1] & (1u << 14) ? "while it is powered down" : "before it has locked");
+    }
     if (off == 0xC0 + 4 * 3 && ((old ^ nv) & (1u << 2)))
         soc_coreb_reset(s, nv & (1u << 2));
     if (off >= 0xC0 && off <= 0xCC)
@@ -101,8 +111,8 @@ void cru_reset(soc_t *s)
     cru_t *r = &s->cru;
     memset(r, 0, sizeof *r);
     /* system core /1, APB /2: the core runs at the PLL's 48 MHz after the loader (measured by T0); the PLL: loader_handoff */
-    r->clksel[0] = 0x330;
-    r->clksel[1] = 0x100;
+    static const uint16_t clksel[13] = { 0x330, 0x100, 0, 7, 7, 0xF, 0x1F, 0x707, 0x707, 0x707, 0x307, 0x700, 0x707 };
+    for (unsigned k = 0; k < 13; k++) r->clksel[k] = clksel[k];   /* the others' reset values: TRM ch. 3 [7 and 10 measured: MUNIX T38] */
     r->fracdiv[0] = r->fracdiv[1] = 0x0BB8EA60u;
     r->softrst[3] = 0x4;                         /* core B held */
     r->stclk[0] = r->stclk[1] = 1;

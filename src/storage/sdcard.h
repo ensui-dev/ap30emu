@@ -47,11 +47,28 @@ typedef struct sdcard {
     uint64_t buffer_ps;
 #define SDCARD_PAGE 8                            /* sectors */
     uint64_t buffer_page;                        /* page number + 1, 0 = empty */
+    /* the card loads its address table in parts of SDCARD_REGION and keeps the last few: a read command in a part that
+     * isn't loaded takes region_ps more [fitted: MUNIX T38; that it is the address table is inferred]. After
+     * wake_after without data the next read command takes wake_ps more, once [measured: T38] */
+#define SDCARD_REGION 4096                       /* sectors: 2 MiB [measured: reads 1 MiB apart, every second one slow] */
+#define SDCARD_REGIONS 4                         /* kept [assumed] */
+    uint64_t region_ps, wake_ps, wake_after;
+    uint64_t region[SDCARD_REGIONS];             /* number + 1, the last used first */
+    uint64_t last_use;                           /* when data was last moved or programmed */
     bool buffer_hit;                             /* the read command in progress started in the buffer */
     /* programming after a write command's last block, D0 held low: busy_ps + busy_sector_ps for each sector, or long_ps:
      * every long_every-th write command (0 = never), or with a seed at random, once in long_every on average */
     uint64_t busy_ps, busy_sector_ps, long_ps;
     uint32_t long_every, long_seed;
+    /* A flash that takes a write which doesn't go on where the last one in its 256 KiB block ended into a log, and
+     * tidies the block up when the log is full: tidy_ps for that write, rest_ps more for the next one in the block
+     * [measured: MUNIX T28; that it is a log is inferred]. tidy_after: single sectors the log takes, 0 = no such flash */
+    uint64_t tidy_ps, rest_ps;
+    uint32_t tidy_after;
+#define SDCARD_BLOCK 512                         /* sectors */
+#define SDCARD_LOGS 16                           /* blocks it keeps track of; the one unused longest is forgotten [assumed] */
+    struct { uint64_t block, next, used; uint32_t log; bool rest; } logs[SDCARD_LOGS];   /* block: number + 1; log: thirds of a sector */
+    uint64_t last_lba, last_n;                   /* the last write command: the same again costs no log */
     uint64_t pause_ps;                           /* the next write command takes this long, once (script `write_pause`) */
     uint64_t write_cmds;                         /* write commands that programmed something */
     /* the last write command's sectors and when they are programmed: CMD0 or a power-off before that may destroy them */
@@ -101,6 +118,8 @@ bool sdcard_write_byte(sdcard_t *c, uint8_t b);
 /* the host ended the data phase (block count reached / stop command) */
 void sdcard_data_end(sdcard_t *c);
 /* how long the card programs after the write command that just ended; how: 0 the usual time, 1 one of its own pauses, 2 a script's */
+/* a read command starts at lba now: what the address table and waking up add to its access time */
+uint64_t sdcard_read_more_ps(sdcard_t *c, uint64_t now, bool *region, bool *wake);
 uint64_t sdcard_prog_ps(sdcard_t *c, int *how);
 /* the card's busy phase after a write / erase ended (DAT0 high again): prg -> tran */
 void sdcard_prog_done(sdcard_t *c);

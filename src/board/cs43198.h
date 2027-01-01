@@ -44,7 +44,7 @@ typedef struct cs43198 {
     bool rate_bad;
     emu_time_t rate_bad_t0, rate_bad_t1, rate_bad_longest;   /* current stretch: first / last frame */
     uint64_t rate_bad_frames;
-    unsigned rate_bad_runs;
+    unsigned rate_bad_runs, rate_bad_loud;       /* stretches; frames with sound in the current one */
 } cs43198_t;
 
 void cs43198_init(cs43198_t *d, soc_t *s);

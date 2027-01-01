@@ -101,6 +101,8 @@ struct core {
     uint64_t syst_frac;                          /* the tick in progress at syst_base_time, in ps x Hz (< 1 s x Hz
                                                   * / Hz = PS_PER_S): re-basing keeps it, so reads lose nothing */
     event_t syst_event;
+    uint64_t syst_set_hz;                        /* the core clock when the reload value was written */
+    uint8_t syst_stale;                          /* periods since the core clock changed from that; a warning after 3 */
 
     /* exclusive monitor (local only: the SoC has no global monitor) */
     bool excl_valid;
@@ -147,6 +149,8 @@ struct core {
     /* the last load / store (T10's rules, exec.c): the cycle it ended at (= the next instruction's start when that
      * follows it directly), what it was (LS_*), the register a single load loaded */
     uint64_t ls_end;
+    uint64_t far_at;                             /* the last load across the bridge: when its instruction started */
+    uint8_t far_alone;                           /* such a load costs so much more when it isn't pipelined (soc_cross_costs) */
     uint8_t ls_kind, ls_rt;
     uint8_t fs, fev;                             /* the fetch unit's state, what the instruction did (cpu_int.h) */
     uint32_t *prof_pc;                           /* --profile: PC samples every ~1000 cycles */
@@ -193,6 +197,7 @@ static inline void apsr_set(core_t *c, uint32_t v)
 
 void cpu_init(core_t *c, emu_t *e, unsigned id, const char *name, bus_map_t *map);
 /* Power-on reset: registers, NVIC, SCB; SP/PC from the vector table at `vtor`. */
+void cpu_hold(core_t *c);                        /* its reset is asserted: nothing runs or counts */
 void cpu_reset(core_t *c, uint32_t vtor);
 /* Run until local time reaches `until` (or the core sleeps / stops). */
 void cpu_run(core_t *c, emu_time_t until);

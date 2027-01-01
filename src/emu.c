@@ -200,11 +200,11 @@ bool emu_clock_off(emu_t *e, const device_t *d, uint32_t off, uint32_t v, bool w
     if (d->in_reset) return write;
     snprintf(key, sizeof key, "clock-off-%s", d->name);
     if (write)
-        emu_hwwarn(e, key, "%s: its bus clock is off (CRU CLKGATE): the store of 0x%08x to +0x%03x is lost (pc 0x%08x)", d->name,
-                   v, off, pc);
+        emu_hwwarn(e, key, "%s: its bus clock is off (CRU CLKGATE%u bit %u): the store of 0x%08x to +0x%03x is lost (pc 0x%08x)",
+                   d->name, d->clock_gate >> 4, d->clock_gate & 15, v, off, pc);
     else
-        emu_hwwarn(e, key, "%s: its bus clock is off (CRU CLKGATE): what a load from +0x%03x gives is not known (pc 0x%08x)",
-                   d->name, off, pc);
+        emu_hwwarn(e, key, "%s: its bus clock is off (CRU CLKGATE%u bit %u): a load from +0x%03x gives the old value (pc 0x%08x)",
+                   d->name, d->clock_gate >> 4, d->clock_gate & 15, off, pc);
     return write;
 }
 

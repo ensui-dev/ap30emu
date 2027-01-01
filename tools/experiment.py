@@ -61,15 +61,20 @@ def number(text):
     return (float(m[2]), "x") if m[1] else (float(m[2]) * UNITS[m[3]], "s") if m[3] else (float(m[2]), "")
 
 
+def digits(v):
+    """four digits, never with an exponent: the emulator doesn't read 1e+04"""
+    return "%.0f" % v if abs(v) >= 9999.5 else "%.4g" % v if abs(v) >= 1e-4 or not v else ("%.9f" % v).rstrip("0")
+
+
 def text(value, kind):
     if kind == "x":
-        return "x%.4g" % value
+        return "x" + digits(value)
     if kind == "":
         return "%d" % round(value)
     for unit, size in ("s", 1.0), ("ms", 1e-3), ("us", 1e-6):
         if value >= size:
-            return "%.4g%s" % (value / size, unit)
-    return "%.4gns" % (value / 1e-9)
+            return digits(value / size) + unit
+    return digits(value / 1e-9) + "ns"
 
 
 class Bench:
@@ -217,7 +222,7 @@ def suspects(bench, a):
     base = bench.run([])
     own = ap30(bench)
     zero = {n for n in base.timings if own.get(n, "0") in ("0", "off")}
-    tries = ["%s=x%g" % (n, a.factor) for n in base.timings if n not in zero and not n.endswith(("_every", "_seed"))]
+    tries = ["%s=x%s" % (n, digits(a.factor)) for n in base.timings if n not in zero and not n.endswith(("_every", "_seed"))]
     return one_by_one(bench, a, base, tries, "the run uses none of the timings in the table")
 
 

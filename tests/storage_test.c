@@ -592,6 +592,48 @@ int main(void)
         CHECK(n > 200 && bad == 0, "FAT geometry: the FAT covers every cluster at 64 MiB .. 256 GiB (FAT16: 2 GiB)");
     }
 
+    {   /* the internal flash's tidy-ups: MUNIX T28's write orders, the writes its pauses over 80 ms came at; and the card's read times, T38 */
+        static const struct { int order, size, n; int first[3][2]; int count; } T[] = {   /* order 0: in sequence, 1: five places, 2: jumps, 3: the same */
+            { 0, 1, 512, { { 0, 0 } }, 0 }, { 0, 128, 8, { { 0, 0 } }, 0 }, { 3, 1, 256, { { 0, 0 } }, 0 },
+            { 1, 1, 512, { { 53, 4 }, { 84, 4 }, { 108, 5 } }, 15 }, { 1, 8, 125, { { 12, 3 }, { 14, 3 }, { 22, 3 } }, 21 },
+            { 2, 1, 512, { { 70, 4 }, { 100, 36 }, { 142, 4 } }, 14 } };
+        for (unsigned t = 0; t < sizeof T / sizeof T[0]; t++) {
+            sdcard_t *c = calloc(1, sizeof *c);
+            c->busy_ps = 395; c->busy_sector_ps = 36; c->tidy_after = 34; c->tidy_ps = 1000000; c->rest_ps = 100000;
+            int got = 0, near = 0;
+            for (int i = 0; i < T[t].n; i++) {
+                int at = T[t].order == 1 ? (i % 5) * 200 + i / 5 * T[t].size : T[t].order == 2 ? i * 1109 % 1024 : T[t].order == 3 ? 0 : i * T[t].size, how;
+                c->blocks_done = (uint64_t)T[t].size;
+                c->lba = 512000u + (unsigned)at + c->blocks_done;
+                uint64_t ps = sdcard_prog_ps(c, &how);
+                CHECK(ps % 100000 == 395u + 36u * (unsigned)T[t].size, "flash: the base time of a write");
+                if (ps < 1000000) continue;
+                got++;
+                for (int k = 0; k < 3; k++) near += abs(i + 1 - T[t].first[k][0]) <= T[t].first[k][1];
+            }
+            if (getenv("TIDY")) printf("order %d size %d: %d tidy-ups, %d near the measured ones\n", T[t].order, T[t].size, got, near);
+            CHECK(abs(got - T[t].count) <= T[t].count / 5 && near >= (T[t].count ? 3 : 0), "flash: tidy-ups as often and about when the AP30 has them");
+            free(c);
+        }
+        sdcard_t *c = calloc(1, sizeof *c);
+        c->region_ps = 255; c->wake_ps = 365; c->wake_after = 5000;
+        bool region, wake;
+        uint64_t now = 100000, sum = 0;
+        for (int i = 0; i < 16; i++) {           /* 1 MiB apart, no pause: every second one 255 more */
+            c->last_use = now;
+            c->lba = 2048u * (unsigned)i;
+            uint64_t ps = sdcard_read_more_ps(c, now + 10, &region, &wake);
+            CHECK(ps == (i & 1 ? 0u : 255u) && region == !(i & 1) && !wake, "card: a part of 2 MiB is loaded once");
+            sum += ps;
+        }
+        CHECK(sum == 8 * 255u, "card: 8 of 16");
+        c->lba = 2048 * 12;
+        CHECK(sdcard_read_more_ps(c, now + 5000, &region, &wake) == 365 && wake && !region, "card: waking up after a pause, its last parts still there");
+        c->lba = 0;
+        CHECK(sdcard_read_more_ps(c, now + 10, &region, &wake) == 255, "card: a part read long ago is loaded again");
+        free(c);
+    }
+
     printf("all storage checks passed\n");
     return 0;
 }

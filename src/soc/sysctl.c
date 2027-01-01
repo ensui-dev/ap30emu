@@ -59,13 +59,16 @@ void grf_init(soc_t *s, device_t *d)
     d->read = grf_read; d->write = grf_write;
 }
 
+/* GRF_USBPHY_CON0-8 [TRM ch4; the others are 0]. CON6 bit 2: turn_off_diff_receiver (active low) */
+static const uint16_t grf_usbphy_reset[9] = { 0x8518, 0xE001, 0x82A7, 0x0200, 0x0002, 0, 0x0004, 0x68C0, 0x0020 };
+
 void grf_reset(soc_t *s)
 {
     memset(&s->grf, 0, sizeof s->grf);
     s->grf.reg[0xC4 / 4] = 0x1;                  /* force_jtag = 1 */
     s->sysram0->wait = s->sysram1->wait = s->highram0->wait = s->highram1->wait = s->pmusram->wait = 0;
     s->grf.reg[0xF8 / 4] = 0xDDDDDDDDu;
-    s->grf.reg[0x98 / 4] = 0x4;                  /* USBPHY_CON6: turn_off_diff_receiver (active low) = 1 [TRM ch4] */
+    for (unsigned i = 0; i < 9; i++) s->grf.reg[0x80 / 4 + i] = grf_usbphy_reset[i];
 }
 
 /* ---- PMU ------------------------------------------------------------------------------ */

@@ -60,6 +60,7 @@ void dmac_state(st_t *st);
 void i2c_state(st_t *st);
 void i2s_state(st_t *st);
 void i2s0_state(st_t *st);
+void sfc_state(st_t *st);
 void mshc_state(st_t *st);
 void mailbox_state(st_t *st);
 void usbotg_state(st_t *st);

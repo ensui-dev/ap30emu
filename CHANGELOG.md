@@ -14,16 +14,51 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   the firmware slot, its restarts and its USB mode (Right held at the start, with USB power) come from its code. `flash` uses the one already there
   (`--emmc`, `--persist`), `[boot] loader` in the configuration sets it for every run. No loader comes with the emulator; without one nothing changes.
 
+* Script line `hifiacc stall N [always]`: the N-th run of the audio accelerator HIFIACC since power-on gives no output and never ends.
+* The serial flash controller (SFC), with no flash connected, as on the AP30. A boot loader that looks for one no longer waits in vain.
+
+* Hardware warnings for clock changes: `pll-changed-in-use` (the PLL changed while the system runs from it), `pll-not-locked` (switched to it before it has locked) and
+  `systick-old-reload-a` / `-b` (a core's SysTick still has the reload value for its old clock, three periods after the change).
+
+* `--no-power hang`: core A's access to core B's memory or the mailbox hangs the bus while their power is off, as the emulator assumed until now.
+
 ### Changed
 
+* **Processor times as measured on an AP30** (MUNIX T22): divides take 5 to 12 cycles by the length of the result, 32 x 32 multiply-accumulates 3, 5 or 7, a NOP
+  right after a load nothing, an interrupt 2 cycles less than a system call, core B's single loads from the system memory 1 or 2 cycles more; loads and
+  stores in the bank the code runs from share it more as the player's do.
+* **The DAC's volume moves by 1 dB in 1 ms**, in 1.09 ms at 44.1 kHz, and goes on 35 ms after a stopped clock is back (MUNIX T22). It was 1.08 dB per ms at every rate.
+  New timings `sound.dac_ramp` and `sound.dac_resume`.
+* **Core B's memory and the mailbox without power** read as 0 and lose what is stored, and nothing hangs (MUNIX T35). An access with the power on and core B's clock off still hangs.
+* The warning about a block without its bus clock names the clock gate. A load from such a block gives the old value, as measured.
 * USB: the player learns that a packet was sent when it has left the cable, not as soon as it is written. Firmware that wasn't done with its own bookkeeping by then could
   send a packet twice.
 * The built-in PC goes on when a device has no names to give, as a real one does.
 * The built-in hand-off leaves the internal flash's clock on the crystal (CRU_CLKSEL7), as measured on an AP30 (MUNIX M6a).
+* The Bluetooth module answers as measured on an AP30 (MUNIX T27, T37): ready after 1.3 s instead of 0.5 s, answers after 108 ms instead of 5 ms, in the real module's
+  words (`CV13`, `CKKKCPOK`, `CKKKCYOK`, `CQSOK`), connected after 0.59 s, a search of 25.7 s. The headphones' play key sends `CPOK` and `CCOK` in turns, next `CBOK` and
+  previous `CAOK` (they were the other way round).
+  New timings `bluetooth.first` and `bluetooth.reconnect`; `bluetooth.scan` now counts from the start of the search.
+* The internal flash is busy for 395 µs after a write command and 36 µs more for each sector, as measured (MUNIX T28). It was 755 µs whatever the length;
+  `--internal-write-busy 755` gives that back.
+* The internal flash pauses when it is written out of order: it tidies up a block of 256 KiB after about 34 sectors written there that didn't follow
+  each other, for 125 ms and 52 ms more (MUNIX T28). `storage.internal.tidy_after=0` switches it off, and so does `--internal-write-busy`.
+* microSD reads as measured on one card (MUNIX T38): 0.13 ms for a single sector instead of 0.7 ms, 255 µs more in a 2 MiB part not read lately and 365 µs more after
+  a pause of 5 ms. New timings `storage.microsd.read_region`, `read_wake` and `read_wake_after`; `--sd-read-latency US` still sets one time for every read.
+* A load or store right after the instruction that computed its address waits a cycle, on both cores (MUNIX T22, T38).
+* The clock selectors have the manual's reset values, and the SAR-ADC shows its interrupt flag only with the interrupt enabled (MUNIX T38).
+* The audio accelerator HIFIACC needs a core-B clock for each filter coefficient and sample (MUNIX M12a: core B's share with a 192 kHz FLAC of order 32 was 54 % on an AP30,
+  42 % here before, 52 % now). It answered at once. New timing `accel.hifiacc`.
+* `tools/experiment.py` stopped with an error for factors of 10000 and more.
+* I2S1's master clock divider CKR.MDIV 0 divides by 1, as the TRM's table says. It divided by 2, so a firmware that wrote 0 by mistake
+  at 176.4 kHz played at the right speed here. New hardware warning `dac-wrong-rate`: 100 ms of sound while the DAC's sample-rate setting differs from LRCK.
+* The USB PHY's control registers (GRF_USBPHY_CON0-8) have the TRM's reset values (they were 0).
+* Watchdog: restarting the counter also clears a pending interrupt (TRM ch20); only reading WDT_EOI did.
 * Save states from 0.4.0 don't load.
 
 ### Fixed
 
+* Core B's SysTick went on counting while the core was held in reset.
 * The UART's shadow registers (such as SFE, which switches the FIFOs on) had no effect.
 
 ## [0.4.0] - 2027-01-01

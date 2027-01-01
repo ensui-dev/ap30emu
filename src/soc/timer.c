@@ -11,8 +11,8 @@
  *
  * WDT: DesignWare. Counts pclk; period 2^(16+TORR) cycles, TORR applies at the
  * next restart (CRR = 0x76). Response mode 1: interrupt on the first timeout,
- * system reset on the second unless the interrupt was cleared (EOI read) and
- * the counter restarted. TRM ch20.
+ * system reset on the second unless the counter was restarted. Reading EOI or a
+ * restart clears the interrupt. TRM ch20, fig. 20-2.
  */
 #include <string.h>
 #include "soc.h"
@@ -254,7 +254,9 @@ static void wdt_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         if ((v & 0xFF) == 0x76) {
             w->start = core_now(c);
             w->torr_active = w->torr;
-            w->irq_raised = false;               /* a restart after the interrupt avoids the reset */
+            w->irq_raised = false;               /* a restart after the interrupt avoids the reset, and clears it */
+            w->stat = 0;
+            irq_set(s->emu, 8, false);
             wdt_sched(w);
         }
         break;

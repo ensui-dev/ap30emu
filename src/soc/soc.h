@@ -215,6 +215,9 @@ void mailbox_reset(soc_t *s);
 void soc_highram_access(soc_t *s);
 void accel_init(soc_t *s, device_t *imdct, device_t *synth, device_t *hifi);   /* accel.c */
 void accel_reset(soc_t *s);
+/* a script's fault: HIFIACC's run number `run` (1 = the first since power-on) stalls, or every run from it on; runs so far */
+void hifiacc_stall(uint32_t run, bool always);
+uint32_t hifiacc_runs(uint32_t *stall, bool *came);
 void accel_block_reset(soc_t *s, unsigned which);   /* registers only: 0 IMDCT36, 1 SYNTH, 2 HIFIACC */
 void dmac_init(soc_t *s, device_t *d, unsigned which);
 void dmac_reset(soc_t *s, unsigned which);
@@ -242,6 +245,8 @@ double acodec_pll_hz(soc_t *s, emu_time_t now, bool *locked);
 void i2s_init(soc_t *s, device_t *d);
 void i2s0_init(soc_t *s, device_t *d);
 void i2s0_reset(soc_t *s);
+void sfc_init(soc_t *s, device_t *d);
+void sfc_reset(soc_t *s);
 void i2s0_report(soc_t *s);
 void i2s_reset(soc_t *s);
 void i2s_report(soc_t *s);

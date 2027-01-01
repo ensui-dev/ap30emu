@@ -104,15 +104,15 @@ static const char USAGE[] =
         "  --timing NAME[,..]  a preset: ideal, slow-card, flash-pauses, ap30\n"
         "  --timing-report     log at the end which timings the run used, how much time they took, and which of them are guesses\n"
         "  --list-timings      all of them with the AP30's value, this command line's, and how well it is known\n"
-        "  --sd-read-latency US  microSD read access time before a command's first block, in microseconds (default:\n"
-        "                      fitted to a card MUNIX M6a and T11 measured, ~0.9 / 0.73 ms per single-block read at 24 /\n"
-        "                      48 MHz; 'm6a' names the default)\n"
+        "  --sd-read-latency US  microSD read access time before a command's first block, in microseconds, for every read\n"
+        "                      alike (default: measured on one card, longer for a part not read lately and after a pause;\n"
+        "                      'm6a' names the default, too)\n"
         "  --sd-write-busy US[+PER][:LONG:EVERY[:SEED]]  how long the microSD programs after a write command, in\n"
         "                      microseconds: US and PER for each sector; LONG instead for every EVERY-th write command\n"
         "                      from the start of the run, with SEED at random, once in EVERY on average (default\n"
         "                      950:26200:5000, fitted to a card MUNIX T25 measured; 250 = as up to v0.3.0)\n"
-        "  --internal-write-busy ...  the same for the internal flash (default 755, fitted to one AP30, MUNIX M12b,\n"
-        "                      where saves in the same place also paused: 755:94600:18; 250 = as up to v0.3.0)\n"
+        "  --internal-write-busy ...  the same for the internal flash (default 395+36, fitted to one AP30, MUNIX T28;\n"
+        "                      755:94600:18 = its saves in one place with their pauses, M12b; 250 = as up to v0.3.0)\n"
         "  --sd-fs FS          file system of the built card (--sd-dir, --microsd): fat32[:CLUSTER] (default) or\n"
         "                      exfat[:CLUSTER] (cluster size such as 32K or 128K; default by card size; exFAT: files\n"
         "                      contiguous, NoFatChain)\n"
@@ -152,7 +152,9 @@ static const char USAGE[] =
         "  --no-tearing        show panel memory directly (default: rows appear as the 59.9 Hz scan reaches them)\n"
         "  --log-level N       0 error, 1 warn, 2 info (default), 3 debug\n"
         "  --log FILE          write the log to FILE instead of stderr\n"
-        "  --bus-hang WHAT     does the watchdog end an access that hangs the bus (a block without power or clock)?\n"
+        "  --no-power WHAT     what core A's access to core B's memory or the mailbox does while their power (PD_HIGH) is off:\n"
+        "                      empty (default, as on the AP30: reads give 0, stores are lost) or hang (the bus hangs)\n"
+        "  --bus-hang WHAT     does the watchdog end an access that hangs the bus (core B's memory without its clock)?\n"
         "                      watchdog (default: it does, as the AP30's did in the one case measured) or hold (it\n"
         "                      doesn't: the player hangs until a reset from outside)\n"
         "  --rom-write WHAT    what a store to the boot ROM (core A, 0 to 0x3FFF) does: ignore (default, as on the AP30;\n"
@@ -240,6 +242,7 @@ static bool parse_write_busy(const char *p, const char *card)
     if (*p) return false;
     for (int k = 0; k < 5; k++)
         if ((k != 2 || pause) && add_set("storage.%s.%s=%u%s", card, name[k], n[k], k < 3 ? "us" : "")) return false;
+    if (!strcmp(card, "internal") && add_set("storage.internal.tidy_after=0")) return false;   /* these times and no others */
     return true;
 }
 
@@ -470,6 +473,7 @@ int main(int argc, char **argv)
     int log_level = LOG_INFO;
     const char *fw2_image = 0, *install = 0;
     uint8_t bus_hang = BUS_HANG_WATCHDOG;
+    bool unpowered_hang = false;
     int warm_reset = WARM_DEVICE;
     const char *loader = 0;
     bool strict = false, rom_fault = false, rom_stop = false, no_dwt = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
@@ -547,7 +551,8 @@ int main(int argc, char **argv)
                 unsigned long us = strtoul(v, &end, 10);
                 if (!us || *end || us > 1000000) return fail("--sd-read-latency: m6a or microseconds (1 to 1000000), not \"%s\"", v);
                 if (add_set("storage.microsd.read=%luus", us) || add_set("storage.microsd.read_hs=%luus", us) ||
-                    add_set("storage.microsd.read_clocks=0") || add_set("storage.microsd.read_same_page=%luus", us < 165 ? us : 165))
+                    add_set("storage.microsd.read_clocks=0") ||
+                    add_set("storage.microsd.read_region=0") || add_set("storage.microsd.read_wake=0"))
                     return fail("%s: too many settings", a);
             }
             i++;
@@ -701,6 +706,11 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(a, "--log-level") && v) { log_level = atoi(v); i++; }
         else if (!strcmp(a, "--strict")) strict = true;
+        else if (!strcmp(a, "--no-power") && v) {
+            if (strcmp(v, "empty") && strcmp(v, "hang")) return fail("--no-power: empty or hang, not \"%s\"", v);
+            unpowered_hang = !strcmp(v, "hang");
+            i++;
+        }
         else if (!strcmp(a, "--bus-hang") && v) {
             if (!strcmp(v, "watchdog")) bus_hang = BUS_HANG_WATCHDOG;
             else if (!strcmp(v, "hold")) bus_hang = BUS_HANG_HOLD;
@@ -847,6 +857,7 @@ bad:
     e->rom_fault = rom_fault;
     e->rom_stop = rom_stop;
     e->bus_hang = bus_hang;
+    e->unpowered_hang = unpowered_hang;
     e->no_dwt = no_dwt;
     e->warm_reset = (uint8_t)warm_reset;
     memcpy(e->tm, tm, sizeof tm);
@@ -973,17 +984,13 @@ bad:
         cards[k].abort_lose = abort_lose;
         /* Where the read times in timing.c come from. The internal flash: 100 us before a command's first block (MUNIX M6a R1: CMD17 185 / 160 us at
          * 24 / 48 MHz, emulated 183 / 175) and 3.15 us between blocks (T11 at 256 sectors per command, spinning:
-         * 19696 KiB/s measured, 19697 emulated). The microSD (the 512 GB
-         * card M6a, M6b and T11 measured): 805 / 650 us + 198 card clocks before the first block in default / High Speed
-         * mode (M6a's CMD17 11190 / 905 / 730 us at 400 kHz / 24 / 48 MHz, emulated 11189 / 899 / 732) and 0.55 us
-         * between blocks, fitted to T11 (DMA, 48 MHz, KiB/s measured / emulated: 8 sectors per command 4007 / 4101,
-         * 32: 11173 / 10669, 128: 17262 / 17427, 256: 19722 / 19693, 256 spinning 19940 / 20004). M6b's single pass
-         * measured 18929 against 19954 [card variance between runs: inferred]. --sd-read-latency US replaces the
-         * microSD's first-block time. [measured fit]
-         * A read command that starts in the 4 KiB page of the last sector read takes 165 us instead: M6a (sectors 97
-         * apart) and T11 (8 sectors or more per command, so a new page each time) paid the full time, but a firmware
-         * verifying a file with ~2300 consecutive single-sector reads on the same card took 1517 ms, against 2822
-         * emulated with the full time for each and 1518 so. [inferred; not measured per command] */
+         * 19696 KiB/s measured, 19697 emulated). The microSD (one card,
+         * 512 GB, high-speed mode at 50 MHz): MUNIX T38 read 1 sector at a time, next / 1 MiB further on, 125 / 126 and 381 us by
+         * turns, 365 us more after a pause of 10 ms to 1 s and 8 sectors in 278 us; T22 the same without pauses. So 93 us + 198
+         * card clocks, 255 us for a 2 MiB part not read lately, 365 us to wake up. Default speed wasn't measured since: 155 us more,
+         * the difference in M6a [inferred]. The older M6a and T11 on the same card, from sector 0x10000 on, were slower: 730 us for
+         * one sector, 1 ms for 8, by T11's rates; not explained. 0.55 us between blocks fits T11's long reads (128 and 256 sectors per
+         * command). --sd-read-latency US replaces it all by one time. */
         s->card[k] = &cards[k];
     }
     timing_apply(e);

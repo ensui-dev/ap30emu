@@ -59,15 +59,16 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
     cycle); an instruction starts the cycle after its last word arrived. A taken branch (2 cycles) puts its target's
     address out in its first cycle, behind a fetch already accepted, and empties the buffer; a not-taken 16-bit
     conditional branch has fetched its target for nothing. A load from the bank the code runs from takes the bank for
-    1 + W cycles, a store for one (from the write buffer, whatever W); the fetch after a store waits one more, and so does
-    data after a fetch.
-    The model's distinguishable states are few (110 / 229 between instructions at W = 0 / 1), so fetch_init() walks
+    1 + W cycles, a store for one (from the write buffer, whatever W), a cycle after it was issued. A
+    pipelined load waits 2 cycles more after a fetch; one that a NOP follows goes at once at W = 0 and 3 cycles later at
+    W = 1; others wait for one fetch. Fitted to 11 loops of T10 and T22 whose data lies in the code's bank.
+    The model's distinguishable states are few (47 / 148 between instructions at W = 0 / 1), so fetch_init() walks
     them once and numbers them: the core carries a number (core_t.fs), and every instruction is a look-up when it
     starts (its wait) and one when it ends (by its cycles and what it did). The JITs keep the number in a register
     and look up a straight run (fetch_run), or a run and the branch, load or store after it (fetch_run_last), in one
     step.
   * exceptions: entry 12 + 2 x the code's response cycle (vector read, handler refill), tail-chaining 7 + 2 x, a
-    return 11 + 1 x; SVC and faults pay the entry like interrupts.
+    return 11 + 1 x. An interrupt's entry is 2 less (T22: in and out 23 / 26 with its BX LR, an SVC 26 / 29).
   * across the bridge between the system domain and core B's (core A to HIGHRAM; core B to the system RAMs and
     every peripheral but its SCS): a + b x (the core's clock / the other side's clock) cycles per access, fitted
     per row (soc_cross_costs); those regions stay off the inline load / store paths.
@@ -78,7 +79,11 @@ tests/        C unit tests, instruction tests (.S), image checks (Python harness
     offset 1 cycle: the write buffer hides its wait, and its hand-over is left open for the access directly after it
     (another store pays 1 more). A store with a register offset 3. A multiple load 2 + n + the wait once, + 1 for the
     hand-over; a multiple store 1 + n, its hand-over left open. ISB 3 + the refill, a CPSID + CPSIE pair 3.
-    "Directly" = the instruction starts at the cycle the last access ended (core_t.ls_end, ls_kind).
+    "Directly" = the instruction starts at the cycle the last access ended (core_t.ls_end, ls_kind). A single load that
+    doesn't follow directly takes 1 less when a NOP comes next (T22 K1, K3). Core B's from the system RAMs take 1 more, and one of core A's cycles more
+    with the response cycle, when they don't follow another load directly or follow one that updates its base (core_t.far_alone; T22 B13-B17).
+  * UDIV / SDIV 5 + (bits the dividend is longer than the divisor) / 4, 2 for a shorter dividend or a divisor of 0; SMULL / UMULL 3 + 1 and
+    SMLAL / UMLAL 3 + 2 for each operand over 16 bits (T22).
   * core A's APB stores: the write buffer takes a store at once, but the bridge carries one at a time for
     2 x (core clock / pclk) cycles; a later APB store or load waits for it (core_t.apb_busy; T10 H8, 8 stores to a
     UART register back to back: 3.62 / 15.49 cycles each at 48 / 200 MHz, device 3.62 / 15.50). Core B's APB
@@ -96,20 +101,22 @@ with `--strict`):
   split-mode CMD store sends an extra command cycle; 2/4-phase byte and half-word orders.
 * Panel: 59.95 Hz refresh (16.68 ms, device M4N; scans physical rows 0 -> 319 = screen columns right to left, ~0.9 of the period over the visible 296; scan-out model: the glass holds a copy of each row taken when the scan reaches it, so updates crossing the scan tear; `--no-tearing` shows GRAM directly); GRAM kept in sleep; 320×240 GRAM with columns 24..319 visible.
 * Backlight: PWM duty is the off time.
-* Mailbox access with PD_HIGH off stalls the core (assumed, not proven on the device); HIGHRAM lost across a PD_HIGH power-down.
+* Mailbox and HIGHRAM with PD_HIGH off: core A reads 0, its stores are lost, nothing hangs (device T35; --no-power hang for the old assumption); HIGHRAM lost across a PD_HIGH power-down.
 
 ## 5. Storage (official firmware)
 * SD/MMC host model (both controllers) and an SD-protocol card model for the internal SD-NAND and the microSD.
 * Writes (both controllers): CMD24 / CMD25 (+ CMD12 or auto stop) with CMD bit 10 read_write set, data from the
   TX FIFO by PIO or DMA, then the card's programming busy: STATUS bit 9 data_busy, CMD13 reporting state prg with
-  READY_FOR_DATA clear, data transfer over once DAT0 is released (250 us per write command after its last block unless
+  READY_FOR_DATA clear, data transfer over once DAT0 is released (after its last block, src/timing.c, unless
   `--internal-write-busy` says otherwise; no busy between the blocks of a CMD25 [assumption]). A CMD12 or a
   controller reset doesn't end the programming; only a card without power releases DAT0.
   Measured on one AP30's internal flash (MUNIX M12b, 2026-12-27; a commit = CMD25 of 2 sectors, CMD12, read back, core
   at 48 MHz): 1.13-1.14 ms as a rule, 94.6-95.3 ms now and then, on average 6.2-6.5 ms over 200-1370 commits. The same
   image takes 0.63 ms here with the default; `--internal-write-busy 755:94600:18` gives 1.13 / 95.0 ms, 5.8 ms on average
   over 100 commits [fit; whether the long ones come regularly or depend on the address is not known, nor how the time splits
-  between the last block and CMD12]. The microSD's write time is not measured.
+  between the last block and CMD12].
+  T28 (2027-01-01, the same device): after the transfer 430 us for 1 sector, 671 for 8, 1533 for 32, 5048 for 128: 395 + 36 per sector, the default.
+  M12b's commits come out 0.3 ms too short with it [not explained]. T28 also refutes a pause by count: 1 in 512 front to back or at two places, 37 in 512 at five.
   A data command whose bit 10 disagrees with the
   card moves no data (hardware warning `sd-cmd-direction`). The written sectors land in the overlay (`--persist`,
   `--export-sd` / `--export-emmc`); `--write-log FILE` lists each write command's sectors.
@@ -631,7 +638,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
 * 2026-11-25, step f: core B with the mailbox (4 channels per direction, DAT write = doorbell [EM], IRQ 9+ch to
   the receiving core only), HIGHRAM reachability from the CRU gates / resets and PD_HIGH (gated bank or
   interface = bus stall), and the rules measured in the M3 device run: no status bit rises while core B is held
-  in reset or hclk_cal_core is gated. Assumed: any mailbox access with PD_HIGH down hangs the bus (hwwarn, core stalls);
+  in reset or hclk_cal_core is gated. With PD_HIGH down it reads 0 and takes no store (hwwarn; device T35);
   GRF core status reads 2 for core B idling in WFI. Scheduler: a newly scheduled event or core B's release ends
   the running step early, so a single-core step no longer runs up to 1 ms past them.
   MUNIX M3 passes; probe bits, HIGHRAM retention, exclusives and core status match the device. Timing gaps:
@@ -1055,3 +1062,20 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   USB mode and the second into the firmware. Tests: class Loader; with $AP30_LOADER (a dump, never part of this repository) also a player's own.
 * USB IN packets (src/usb/host.c): the transfer-complete interrupt comes after the packet's time on the wire. It came at once, and a loader that sends 8 KiB at a time sent the
   first packet twice, which it doesn't on a player.
+* The Bluetooth module's words and times (src/board/btmodule.c) follow measurements with one module and one speaker (MUNIX docs/t27.md, docs/t37.md). Each message has the
+  earliest time it may begin; messages wait for one another. Not modelled: falling a command behind, and the two gates the sound has to pass. Save-state format 26.
+  Test: Bluetooth.
+* 2027-01-01, the processor's times after MUNIX T22 (one run on a player, 48 and 200 MHz). The load, store and fetch rules were searched for offline, with a copy of
+  fetch.c's model over 23 loops of T10 and T22, and then checked with T10, T13, T16 and T22 here. What is left, emulated (player), cycles at 48 / 200 MHz: LDR + NOP in the code's bank 3.00 / 7.00
+  (3.00 / 5.75), LDR.W there 2.62 / 4.74 (2.62 / 5.26), STR + 3 NOPs 4.00 / 5.99 (4.49 / 5.99), a pended interrupt with DSB and ISB after the store 23.50 / 26.49 (21.00 / 22.74),
+  an inverse DCT 5702 / 7568 (5675 / 8026). HIFIYF23, 20 s: 1,470,642,743 -> 1,462,652,040
+  instructions, the same frame, the three modes alike. Tests: test_cycles_by_operand_size_and_base_update, Mailbox, audio_test.
+* 2027-01-01, after MUNIX T38, T28, T14 and M12a on a player (one run each, one card):
+  a load or store waits a cycle for an address the instruction right before it computed (agu_wait in exec.c). The cycle is charged to that instruction, by looking at the next one when it is decoded, so the
+  three engines agree by construction. T22 B16 / B17 14.00 / 14.99 and 13.00 / 14.00 (player 14.00 / 15.00, 13.00 / 14.00). Index registers and 32-bit multiplies count as well [inferred]; multiple and dual accesses don't.
+  The microSD's reads (sdcard_read_more_ps): a base time, more for a 2 MiB part not read lately, more after a pause; T38's rows within 2 us, but 125 against 102 us after 1 ms.
+  The internal flash's tidy-ups (tidy() in sdcard.c): each 256 KiB block counts what is written out of order. HIFIACC: a core-B clock per coefficient and sample.
+  The serial flash controller (sfc.c) has no flash, and a player's loader now takes 361 ms until it starts a small image (player 402); the boot ROM's own time is not modelled.
+  Still off: T14's idle loop (literal load, load, ADDS, STR, B) takes 11 cycles at 0 wait states, 10 on the player. An unconditional branch or a literal load must be cheaper; making every first load
+  from the code's bank cheaper was tried and made T10's J6 and T22's K2 and IDCT worse. HIFIYF23, 20 s: 1,462,652,040 -> 1,440,098,353 instructions, the same frame, the three modes alike.
+  Tests: test_address_just_computed, storage_test, DmaStuck (`hifiacc stall`).

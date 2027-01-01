@@ -29,17 +29,17 @@
  * neither jack (HP_STATUS stayed 0x20 with either plug in, under load) [measured,
  * M7a R3]: board setting dac_hp_detect, default none.
  * Volume and mute ramp (DS 7.4.3, 7.5.5): with PCM_SZC = 2 (soft ramp, the reset value) or 3 a change moves in
- * 1/8 dB steps at about 1 dB/ms (DS); modelled as a steady 1.08 dB/ms, fitted to MUNIX M7b R1 (mute at -40 dB to
- * PDN_DONE: 81 ms for 87.5 dB). PCM_SZC = 0 / 1: at once. Mute and volume 0xFF ramp to -127.5 dB, then silence.
+ * 1/8 dB steps at about 1 dB/ms (DS). Measured (MUNIX T22): 1.00 dB/ms from -40, -20 and -14 dB at 48 kHz, the same at
+ * 88.2, 96 and 192 kHz, 48 / 44.1 as long at 44.1 kHz; 176.4 kHz took three times as long, unexplained and not modelled. PCM_SZC = 0 / 1: at once. Mute and volume 0xFF ramp to -127.5 dB, then silence.
  * PDN_DONE (0x0F0000 bit 0) when PDN_HP is set and a ramp in progress has ended, at once otherwise [inferred: M7b
  * R1 muted 30 ms before PDN_HP and saw PDN_DONE 50 ms after it, M7c R1 muted 150 ms before and saw it at once; an
  * unmuted output at PDN_HP is not measured]. With PDN_HP set the output is off.
  * The ramp steps with the serial clock: while LRCK stands still a ramp stays where it is, and a PDN_DONE waiting for
  * its end does not come [inferred from two device observations: with I2S TX stopped right after the mute, an AP30
  * running Aerogel saw no PDN_DONE within 100 ms at any rate change, and with TX left running 25 and 43 ms after
- * PDN_HP; M7b / M7c, TX running, 0-50 ms]. With no ramp in progress PDN_DONE comes at once, clocks or not [?: not measured without the clocks].
+ * PDN_HP; M7b / M7c, TX running, 0-50 ms], and it goes on 35 ms after the clock is back [T22, one run]. With no ramp in progress PDN_DONE comes at once, clocks or not [?: not measured without the clocks].
  * Data-sheet rules as warnings: OUT_FS changed while the amp is powered (DS
- * 7.5.1), reserved OUT_FS value, sample-rate code that does not match LRCK.
+ * 7.5.1), reserved OUT_FS value, sample-rate code that does not match LRCK (a hardware warning after 100 ms of sound).
  */
 #include <math.h>
 #include <string.h>
@@ -82,7 +82,12 @@ static bool read_only(uint32_t reg)
 #define PDN_ASP  0x40
 #define PDN_XTAL 0x08
 #define MUTE_DB 127.5
-#define RAMP_DB_PER_PS (1.08 / (double)PS_PER_MS)
+
+static double ramp_db_per_ps(const cs43198_t *d)
+{
+    double slow = cs43198_get(d, R_ASP_SPRATE) == 1 ? 48.0 / 44.1 : 1;   /* 44.1 kHz */
+    return 1 / (slow * (double)TM_USE(d->soc->emu, DAC_RAMP));
+}
 
 /* attenuation of channel ch at time t */
 static double att_at(const cs43198_t *d, int ch, emu_time_t t)
@@ -90,7 +95,7 @@ static double att_at(const cs43198_t *d, int ch, emu_time_t t)
     double a0 = d->att0[ch], a1 = d->att_target[ch];
     if (!d->lrck && d->ramp_soft[ch]) return a0; /* no LRCK: the ramp stands still */
     if (!d->ramp_soft[ch] || t <= d->ramp_t0[ch]) return t <= d->ramp_t0[ch] && d->ramp_soft[ch] ? a0 : a1;
-    double step = (double)(t - d->ramp_t0[ch]) * RAMP_DB_PER_PS;
+    double step = (double)(t - d->ramp_t0[ch]) * ramp_db_per_ps(d);
     return a0 < a1 ? fmin(a1, a0 + step) : fmax(a1, a0 - step);
 }
 
@@ -98,7 +103,7 @@ static double att_at(const cs43198_t *d, int ch, emu_time_t t)
 static emu_time_t ramp_end(const cs43198_t *d, int ch)
 {
     if (!d->ramp_soft[ch]) return d->ramp_t0[ch];
-    return d->ramp_t0[ch] + (emu_time_t)(fabs(d->att_target[ch] - d->att0[ch]) / RAMP_DB_PER_PS);
+    return d->ramp_t0[ch] + (emu_time_t)(fabs(d->att_target[ch] - d->att0[ch]) / ramp_db_per_ps(d));
 }
 
 /* PDN_DONE once a ramp in progress has ended; a ramp standing still without LRCK holds it back */
@@ -120,7 +125,8 @@ void cs43198_lrck(cs43198_t *d, bool on, emu_time_t t)
     if (on == d->lrck) return;
     for (int ch = 0; ch < 2; ch++) {
         if (!on) d->att0[ch] = att_at(d, ch, t); /* freeze here ... */
-        d->ramp_t0[ch] = t;                      /* ... and go on from here */
+        d->ramp_t0[ch] = t;                      /* ... and go on from here, a moment after the clock is back */
+        if (on && d->ramp_soft[ch] && d->att0[ch] != d->att_target[ch]) d->ramp_t0[ch] += TM_USE(d->soc->emu, DAC_RESUME);
     }
     d->lrck = on;
     pdn_schedule(d, t);
@@ -387,6 +393,7 @@ bool cs43198_output(cs43198_t *d, emu_time_t t, double fs, int32_t l, int32_t r,
         if (!d->rate_bad) {                      /* a stretch starts: the first three are logged as they come */
             d->rate_bad = true;
             d->rate_bad_t0 = t;
+            d->rate_bad_loud = 0;
             if (++d->rate_bad_runs <= 3)
                 emu_log(d->soc->emu, LOG_WARN, "CS43198: ASP_SPRATE says %d Hz but LRCK runs at %.0f Hz (DS: the code "
                         "must match; the DS lists 32-384 kHz only)", rate_codes[code], fs);
@@ -410,6 +417,10 @@ bool cs43198_output(cs43198_t *d, emu_time_t t, double fs, int32_t l, int32_t r,
     double sl = (double)(l >> 8) / 8388608.0, sr = (double)(r >> 8) / 8388608.0;
     *ol = (float)(sl * ga);
     *or_ = (float)(sr * gb);
+    /* the official firmware has the two apart for 0.2 s at a song's start, in silence: only sound counts */
+    if (bad && (*ol != 0 || *or_ != 0) && ++d->rate_bad_loud == (unsigned)(fs / 10))
+        emu_hwwarn(d->soc->emu, "dac-wrong-rate", "CS43198: 100 ms of sound with ASP_SPRATE at %d Hz and LRCK at %.0f Hz "
+                   "(DS: the code must match; it plays at the wrong speed if LRCK is the wrong one)", rate_codes[code], fs);
     return true;
 }
 

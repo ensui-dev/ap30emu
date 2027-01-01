@@ -194,6 +194,8 @@ static bool dp_op(core_t *c, unsigned op, uint32_t n, uint32_t m, bool sc, uint3
  *   (its address phase overlaps the data phase before it), unless its address uses the register just loaded: then as
  *   after a hand-over. T10 at W = 0 / 1: B1 (loads in a row) 1.24 / 2.26, H2 (each address the last load's result)
  *   2.99 / 3.98.
+ *   One that isn't pipelined takes 1 less when a NOP follows: the processor drops the NOP. T22, a word outside the code's
+ *   bank: LDR + NOP 2.99 / 4.01, LDR + 3 NOPs 5.00 / 6.01; STR + NOP and STR + 3 NOPs have no such gain.
  *   A load that updates its base isn't pipelined, nor is the load after it: 2 instead of the 1 (Cortex-M3 TRM; the
  *   load after it [inferred]).
  * - A store with an immediate offset: 1 cycle; the write buffer hides its wait states and its hand-over, but the
@@ -211,11 +213,13 @@ static bool in_code_bank(const core_t *c, uint32_t addr) { return addr - c->fetc
  * (ls_end by fetch_finish) */
 static unsigned ld_cost(core_t *c, unsigned t, uint32_t addr, unsigned n, unsigned m, bool wb)
 {
-    unsigned k = 3;
+    unsigned k = 3 - ld_nop(c->fetch_ptr, c->r[15] - c->fetch_base, c->fetch_size);
     if (c->cycles == c->ls_end) {
         if (c->ls_kind < LS_LOAD) k = 2 + c->ls_kind;      /* 2 / 3 / 4: LS_STORE / _MULTI / _STORE_PEND */
-        else if (c->ls_rt != n && c->ls_rt != m) k = wb || c->ls_kind == LS_LOAD_WB ? 2 : 1;
+        else if (c->ls_rt == n || c->ls_rt == m) k = 3;
+        else k = wb || c->ls_kind == LS_LOAD_WB ? 2 : 1;
     }
+    if (c->far_at == c->cycles && (c->cycles != c->ls_end || c->ls_kind != LS_LOAD)) k += c->far_alone;
     c->ls_kind = wb ? LS_LOAD_WB : LS_LOAD;
     c->ls_rt = (uint8_t)t;
     c->fev = in_code_bank(c, addr) ? FE_LOAD : FE_DATA;
@@ -1211,19 +1215,21 @@ static __attribute__((noinline)) unsigned multiply(core_t *c, uint32_t h1, uint3
     return undef(c);
 }
 
-/* SDIV / UDIV: 2-12 cycles by both operands, few when they are close in size (Cortex-M3 TRM). In between, in proportion
- * to the quotient's length [inferred; MUNIX T16's covers divide 0.03-0.22 M times each]. */
+/* SDIV / UDIV: 2-12 cycles by both operands (Cortex-M3 TRM): 5, and one more for every 4 bits the dividend is longer than
+ * the divisor [measured: MUNIX T22, twelve pairs]; 2 for a divisor of 0 [the same] and for a dividend shorter than the
+ * divisor [inferred: the TRM's minimum] */
 static unsigned div_cycles(uint32_t n, uint32_t d)
 {
-    return n < d ? 2 : 2 + ((unsigned)(__builtin_clz(d) - __builtin_clz(n) + 1) * 10 + 31) / 32;
+    int longer = __builtin_clz(d) - (n ? __builtin_clz(n) : 32);
+    return longer < 0 ? 2 : 5 + (unsigned)longer / 4;
 }
 
-/* SMULL / UMULL 3-5 cycles, UMLAL / SMLAL 4-7 by the operands' sizes, SMLAL one more than UMLAL (Cortex-M3 TRM): one for
- * each operand that doesn't fit 16 bits [inferred] */
+/* SMULL / UMULL 3 cycles and one more for each operand that doesn't fit 16 bits, SMLAL / UMLAL 3 and two more for each
+ * [measured for the signed ones: MUNIX T22, five pairs each; the unsigned ones inferred] */
 static unsigned lmul_cycles(uint32_t n, uint32_t m, bool sgn, bool acc)
 {
     unsigned wide = sgn ? (n != (uint32_t)(int16_t)n) + (m != (uint32_t)(int16_t)m) : (n >> 16 != 0) + (m >> 16 != 0);
-    return LMUL_BASE(sgn, acc) + wide;
+    return 3 + (wide << acc);
 }
 
 /* a divide of k cycles is abandoned for an exception and starts again behind it (Cortex-M3 TRM); here for the late
@@ -1568,6 +1574,48 @@ static exec_fn resolve_fast(uint32_t h1, uint32_t h2, bool wide)
     return gen;
 }
 
+/* A single load or store directly after the register instruction that computed its address waits a cycle [measured: MUNIX T38
+ * N4, N6, N7 (loads) and N8 (a store) on core A, T22 B16 and B17 on core B]. The index register of a register offset and
+ * the 32-bit multiplies count as well [inferred]; multiple and dual accesses don't, for they weren't measured. The cycle
+ * is charged to the register instruction: what comes after it is known from the code, so all engines agree. */
+static unsigned dp_dest(uint32_t h1, uint32_t h2, bool wide)   /* the register it computes, 15: none */
+{
+    if (wide) {
+        if (((h1 & 0xF800) == 0xF000 && !(h2 & 0x8000)) || (h1 & 0xFE00) == 0xEA00 || (h1 & 0xFF00) == 0xFA00 ||
+            (h1 & 0xFF80) == 0xFB00)
+            return BITS(h2, 11, 8);
+        return 15;
+    }
+    switch (h1 >> 11) {
+    case 0x00: case 0x01: case 0x02: case 0x03: return h1 & 7;
+    case 0x04: case 0x06: case 0x07: case 0x14: case 0x15: return BITS(h1, 10, 8);
+    case 0x08:
+        if (!BIT(h1, 10)) { unsigned op = BITS(h1, 9, 6); return op == 8 || op == 10 || op == 11 ? 15 : h1 & 7; }
+        return BITS(h1, 9, 8) == 0 || BITS(h1, 9, 8) == 2 ? (h1 & 7) | (BIT(h1, 7) << 3) : 15;
+    case 0x16:
+        if ((h1 & 0xFF00) == 0xB000) return 13;
+        return (h1 & 0xFF00) == 0xB200 ? h1 & 7 : 15;
+    case 0x17: return (h1 & 0xFF00) == 0xBA00 ? h1 & 7 : 15;
+    default: return 15;
+    }
+}
+
+static unsigned agu_wait(const uint8_t *code, uint32_t o, uint32_t size, uint32_t h1, uint32_t h2, bool wide)
+{
+    unsigned d = dp_dest(h1, h2, wide), n = 15, m = 15;
+    o += wide ? 4 : 2;
+    if (d == 15 || size < 4 || o > size - 4) return 0;
+    uint32_t a = code[o] | (uint32_t)code[o + 1] << 8, b = code[o + 2] | (uint32_t)code[o + 3] << 8;
+    if ((a >> 12) == 5) { n = BITS(a, 5, 3); m = BITS(a, 8, 6); }
+    else if ((a >> 12) >= 6 && (a >> 12) <= 8) n = BITS(a, 5, 3);
+    else if ((a >> 12) == 9) n = 13;
+    else if ((a & 0xFE00) == 0xF800) {
+        n = a & 15;
+        if (n != 15 && !BIT(a, 7) && !(b & 0x0FC0)) m = b & 15;
+    }
+    return d == n || d == m;
+}
+
 /* ---- decoded-instruction cache --------------------------------------------------------------------
  * One entry per halfword of each executable RAM, filled on first execution, dropped by any write that
  * overlaps it (ram_written). Entries do not depend on the address or the core: aliases and both cores
@@ -1627,7 +1675,8 @@ void ram_code_reset(ram_t *r)
 void ram_code_invalidate(ram_t *r, uint32_t off, uint32_t len)
 {
     if (!r->dc || !len) return;
-    uint32_t lo = (off >= 2 ? off - 2 : 0) / 2, hi = (off + len - 1) / 2;
+    uint32_t lo = (off >= 6 ? off - 6 : 0) / 2,   /* agu_wait looks at the instruction after */
+             hi = (off + len - 1) / 2;
     if (hi >= r->size / 2) hi = r->size / 2 - 1;
     for (uint32_t i = lo; i <= hi; i++) r->dc[i].fn = 0;
     if (r->jit) jit_invalidate(r, off, len);
@@ -1692,6 +1741,7 @@ __attribute__((noinline)) void dc_fill(core_t *c, struct dc_entry *e, uint32_t o
     uint32_t ro = (uint32_t)(e - r->dc) * 2;
     if (c->emu->nbp && dbg_code_in(c->emu, r, ro)) e->fn = f_stop;
     e->kind = (uint8_t)dc_kind(e->fn, e->h1);
+    e->agu = (uint8_t)agu_wait(c->fetch_ptr, o, c->fetch_size, e->h1, e->h2, e->wide);
     e->hits = 0;
     /* ram_written looks at the pages of off - 2 and off + len - 1: mark the pages of ro and ro + 2 */
     r->codepg[ro >> 8] = 1;
@@ -1728,6 +1778,7 @@ unsigned dc_it_step(core_t *c, uint32_t h1, uint32_t h2)
 unsigned jit_step(core_t *c, uint32_t h1, uint32_t h2, exec_fn fn)
 {
     c->cycles += fetch_start(c, (h1 >> 11) >= 0x1D);
+    c->stall += agu_wait(c->fetch_ptr, c->r[15] - c->fetch_base - ((h1 >> 11) >= 0x1D ? 4 : 2), c->fetch_size, h1, h2, (h1 >> 11) >= 0x1D);
     unsigned n = fn(c, h1, h2);
     c->stall += fetch_finish(c, (n ? n : 1) + c->stall);
     return n;
@@ -1749,6 +1800,7 @@ static inline __attribute__((always_inline)) unsigned exec_body(core_t *c)
         if (__builtin_expect(!e->fn, 0))
             dc_fill(c, e, o);
         fn = e->fn; h1 = e->h1; h2 = e->h2; wide = e->wide;
+        if (!(c->itstate & 0xF)) c->stall += e->agu;
         /* the core fetches 32-bit words: one wait per word touched */
     } else {
         int32_t f1 = mem_fetch16(c, pc);
@@ -1803,7 +1855,12 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
         uint32_t next = pc + (e->wide ? 4 : 2);
         if (e->kind == DC_SIMPLE) {
             const unsigned step = e->wide ? 2 : 1;
-            const struct fs_step s = ft->one[e->wide][c->fs];
+            struct fs_step s = ft->one[e->wide][c->fs];
+            if (e->agu) {
+                const struct fs_step a = ft->start[e->wide][c->fs];
+                s = ft->finish[FE_PLAIN][2][a.fs];
+                s.add = (uint8_t)(s.add + a.add + 2);
+            }
             e->fn(c, e->h1, e->h2);              /* fields read before the call are not reloaded after it */
             now += s.add;
             c->fs = s.fs;
@@ -1841,7 +1898,7 @@ static inline __attribute__((always_inline)) void chain_impl(core_t *c, uint64_t
         count = 0;
         c->insn_pc = pc;
         c->r[15] = next;
-        c->stall = 0;
+        c->stall = e->agu;
         unsigned n = e->fn(c, e->h1, e->h2);
         now = c->cycles + (n ? n : 1) + c->stall;
         now += fetch_finish(c, (unsigned)(now - c->cycles));

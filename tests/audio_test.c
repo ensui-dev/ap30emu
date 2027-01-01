@@ -20,6 +20,11 @@ static soc_t *s;
 #define CHECK(cond, name) do { if (!(cond)) { printf("FAIL %s (line %d)\n", name, __LINE__); exit(1); } \
                                printf("ok %s\n", name); } while (0)
 
+static bool warned(const char *key)
+{
+    for (unsigned i = 0; i < e->nhwwarn; i++) if (!strcmp(e->hwwarn[i].key, key)) return true;
+    return false;
+}
 static void wr(uint32_t a, uint32_t v) { cpu_write32(&e->core[0], a, v); }
 static uint32_t rd(uint32_t a) { uint32_t v = 0; cpu_read32(&e->core[0], a, &v); return v; }
 static void run_us(unsigned us) { emu_run(e, e->now + us * PS_PER_US); }
@@ -159,9 +164,9 @@ int main(void)
     wr(I2S1 + 0x08, (3u << 16) | (63u << 8) | 63u);
     for (int i = 0; i < 16; i++) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
     wr(I2S1 + 0x1C, 1);
-    for (int t = 0; t < 800; t++) {              /* 60 ms with LRCK: the soft ramp from the reset volume (-60 dB)
-                                                  * takes 50 ms; then 20 ms, topping the FIFO up */
-        if (t == 600) { got.n = got.audible = sent.n = 0; }
+    for (int t = 0; t < 1200; t++) {             /* 100 ms with LRCK: the soft ramp from the reset volume (-60 dB)
+                                                  * takes 35 + 59 ms; then 20 ms, topping the FIFO up */
+        if (t == 1000) { got.n = got.audible = sent.n = 0; }
         run_us(100);
         unsigned lvl = rd(I2S1 + 0x0C) & 0x3F;
         for (; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
@@ -215,6 +220,25 @@ int main(void)
               "ASP_SPRATE / LRCK mismatch: one stretch of ~5 ms, ended");
     }
 
+    /* MDIV 0 is MCLK undivided: 11.2896 MHz / 64 = 176.4 kHz; the DAC still at 44.1 kHz: a warning after 100 ms of sound */
+    wr(I2S1 + 0x1C, 0);
+    wr(I2S1 + 0x08, (63u << 8) | 63u);
+    wr(I2S1 + 0x1C, 1);
+    run_us(150000);
+    (void)rd(I2S1 + 0x0C);
+    CHECK(fabs(got.fs - 176400.0) < 2, "CKR.MDIV 0: LRCK 176.4 kHz");
+    CHECK(!warned("dac-wrong-rate"), "no dac-wrong-rate in silence");
+    for (int t = 0; t < 3000; t++) {
+        run_us(40);
+        for (unsigned lvl = rd(I2S1 + 0x0C) & 0x3F; lvl + 2 <= 32; lvl += 2) { wr(I2S1 + 0x24, 0x40000000u); wr(I2S1 + 0x24, 0xC0000000u); }
+        if (t == 2000) CHECK(!warned("dac-wrong-rate"), "no dac-wrong-rate after 80 ms of sound");
+    }
+    (void)rd(I2S1 + 0x0C);
+    CHECK(warned("dac-wrong-rate"), "dac-wrong-rate after 100 ms of sound");
+    wr(I2S1 + 0x1C, 0);
+    wr(I2S1 + 0x08, (3u << 16) | (63u << 8) | 63u);
+    wr(I2S1 + 0x1C, 1);
+
     wr(GPIO2 + 0x00, rd(GPIO2 + 0x00) | 2);      /* mute line */
     got.audible = 0;
     for (int t = 0; t < 50; t++) {
@@ -252,14 +276,14 @@ int main(void)
     wr(I2S1 + 0x14, 0);
 
     /* M7b R1's stop sequence: volume -40 dB, soft-ramped mute, 30 ms, PDN_HP: PDN_DONE (INT_STATUS1 bit 0) when the
-     * ramp to mute ends, about 50 ms after PDN_HP (81 ms after the mute on the device) */
+     * ramp to mute ends, 95 ms after the mute at 44.1 kHz (an AP30: 95.4, MUNIX T22), so 65 after PDN_HP */
     dac_write(0x090001, 80);
     dac_write(0x090002, 80);
     run_us(100000);                              /* the volume ramp ends */
     dac_write(0x090003, 0xA8 | 3);               /* PCM_SZC soft ramp (reset value), mute A and B */
     run_us(30000);
     dac_write(0x020000, 0x10);
-    run_us(40000);
+    run_us(60000);
     uint8_t rp[5] = { 0x66, 0x0F, 0x00, 0x00, 0x00 };
     i2c_tx(I2C1, rp, 5, true, false);
     wr(I2C1 + 0x08, (1u << 24) | 0x66);          /* MRXADDR: 0x66, valid */
@@ -267,12 +291,12 @@ int main(void)
     i2c_wait(I2C1, 16);
     wr(I2C1 + 0x14, 1);
     i2c_wait(I2C1, 8);
-    unsigned st40 = rd(I2C1 + 0x200) & 0xFF;
+    unsigned before = rd(I2C1 + 0x200) & 0xFF;
     wr(I2C1 + 0x00, 1 | 16);
     i2c_wait(I2C1, 32);
-    run_us(20000);
-    unsigned st60 = int_status1(rp);
-    CHECK(!(st40 & 1) && (st60 & 1), "PDN_DONE between 40 and 60 ms after PDN_HP, at the end of the mute ramp");
+    run_us(10000);
+    unsigned after = int_status1(rp);
+    CHECK(!(before & 1) && (after & 1), "PDN_DONE between 60 and 70 ms after PDN_HP, at the end of the mute ramp");
 
     /* M7c R1: muted 150 ms before PDN_HP, the ramp long over: PDN_DONE at once */
     dac_write(0x020000, 0x00);
@@ -283,7 +307,8 @@ int main(void)
     CHECK(int_status1(rp) & 1, "PDN_DONE at once when the mute ramp is already over");
 
     /* I2S TX stopped right after the mute: without LRCK the ramp stands still and PDN_DONE does not come (an AP30:
-     * not within 100 ms at any rate change); it comes once TX runs again, after the rest of the ramp */
+     * not within 100 ms at any rate change); it comes once TX runs again, 35 ms (T22)
+     * and the 90 ms left of the ramp later */
     dac_write(0x020000, 0x00);
     dac_write(0x090003, 0xA8);                   /* unmute: ramp up to -40 dB */
     run_us(150000);
@@ -295,11 +320,11 @@ int main(void)
     run_us(300000);
     CHECK(!(int_status1(rp) & 1), "no PDN_DONE while the serial clocks are stopped in the middle of the ramp");
     wr(I2S1 + 0x1C, 1);
-    run_us(50000);
-    st40 = int_status1(rp);
-    run_us(40000);
-    st60 = int_status1(rp);
-    CHECK(!(st40 & 1) && (st60 & 1), "PDN_DONE after the rest of the ramp once TX runs again");
+    run_us(115000);
+    before = int_status1(rp);
+    run_us(20000);
+    after = int_status1(rp);
+    CHECK(!(before & 1) && (after & 1), "PDN_DONE after the rest of the ramp once TX runs again");
 
     /* a script's `dac pdn_done` and `dac xtal_ready`: late, never, and as usual again */
     for (int k = 0; k < 2; k++) {

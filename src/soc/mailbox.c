@@ -9,8 +9,8 @@
  *  - with core B held in reset no write raises a status bit, in either
  *    direction (M3 device run); CMD / DAT keep their values; status is write-1-clear;
  *  - with hclk_cal_core gated no status bit rises (M3 device run);
- *  - any access with PD_HIGH powered down hangs the bus: modelled as a stall. Assumed, as for HIGHRAM; not
- *    proven on the device (emu_int.h, BUS_HANG_*).
+ *  - with PD_HIGH powered down a read gives 0 and the bus doesn't hang, clocks on or off [measured for core A's
+ *    read of A2B_STATUS: MUNIX T35]; a write is lost [inferred from the HIGHRAM's, same test].
  * Each channel holds one message: a second write before the reader takes the first overwrites it. A B->A
  * doorbell ends core B's time slice at the write, so core A reacts at once as an interrupt would on the
  * device (an A->B doorbell needs nothing: core B runs after core A in each step and sees it on catching up).
@@ -38,12 +38,14 @@ static void update(mbox_t *m)
 
 static bool pd_high_on(soc_t *s) { return !(s->pmu.reg[0x10 / 4] & 2); }
 
-static bool hang_if_off(mbox_t *m, core_t *c, uint32_t off, bool write)
+static bool no_power(mbox_t *m, core_t *c, uint32_t off, bool write)
 {
     pmu_sync(m->soc, core_now(c));
     if (pd_high_on(m->soc)) return false;
     emu_hwwarn(m->soc->emu, "mailbox-pd-high-off", "%s: mailbox %s +0x%02x with PD_HIGH powered down (pc 0x%08x): "
-               "the bus hangs", c->name, write ? "write" : "read", off, c->insn_pc);
+               "%s", c->name, write ? "write" : "read", off, c->insn_pc,
+               m->soc->emu->unpowered_hang ? "the bus hangs (--no-power)" : write ? "the store is lost" : "it gives 0");
+    if (!m->soc->emu->unpowered_hang) return true;
     c->state = CORE_STALL;
     if (m->soc->emu->bus_hang == BUS_HANG_HOLD) m->soc->emu->bus_hung = true;
     return true;
@@ -53,7 +55,7 @@ static uint32_t mbox_read(void *ctx, core_t *c, uint32_t off, int size)
 {
     mbox_t *m = ctx;
     (void)size;
-    if (hang_if_off(m, c, off, false)) return 0;
+    if (no_power(m, c, off, false)) return 0;
     off &= ~3u;
     if (off == 0x00) return m->a2b_inten;
     if (off == 0x04) return m->a2b_status;
@@ -87,7 +89,7 @@ static void mbox_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
 {
     mbox_t *m = ctx;
     (void)size;
-    if (hang_if_off(m, c, off, true)) return;
+    if (no_power(m, c, off, true)) return;
     off &= ~3u;
     if (off == 0x00) m->a2b_inten = v & 15;
     else if (off == 0x04) m->a2b_status &= ~(v & 15);

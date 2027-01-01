@@ -202,6 +202,7 @@ static void data_done(mshc_t *m)
 {
     m->data_active = false;
     sdcard_t *c = card(m);
+    if (c) c->last_use = m->soc->emu->now;
     if (m->auto_stop && c) {
         uint32_t r[4];
         bool busy;
@@ -364,7 +365,9 @@ static void data_tick(emu_t *e, void *arg)
             if (how != 2) {                      /* 2: a pause a script asked for */
                 bool in = m->which;
                 timing_use(e, in ? TM_INT_PAUSE_EVERY : TM_SD_PAUSE_EVERY, 0);   /* decided whether this one pauses */
-                if (how) timing_use(e, in ? TM_INT_PAUSE : TM_SD_PAUSE, prog);
+                if (in && c->tidy_after) timing_use(e, TM_INT_TIDY_AFTER, 0);
+                if (how == 3) timing_use(e, prog > c->tidy_ps ? TM_INT_TIDY : TM_INT_TIDY_REST, prog);
+                else if (how) timing_use(e, in ? TM_INT_PAUSE : TM_SD_PAUSE, prog);
                 else {
                     timing_use(e, in ? TM_INT_WRITE : TM_SD_WRITE, c->busy_ps);
                     timing_use(e, in ? TM_INT_WRITE_SECTOR : TM_SD_WRITE_SECTOR, prog - c->busy_ps);
@@ -403,6 +406,13 @@ static void start_data(mshc_t *m, int dir, emu_time_t now)
         else if (c) {
             timing_use(m->soc->emu, m->which ? TM_INT_READ : c->hs ? TM_SD_READ_HS : TM_SD_READ, c->access_ps[c->hs]);
             if (!m->which) timing_use(m->soc->emu, TM_SD_READ_CLOCKS, cycles_ps(m, c->access_clk));
+        }
+        if (c && !m->which) {
+            bool region, wake;
+            acc += sdcard_read_more_ps(c, now, &region, &wake);
+            if (region) timing_use(m->soc->emu, TM_SD_READ_REGION, c->region_ps);
+            timing_use(m->soc->emu, TM_SD_WAKE_AFTER, 0);
+            if (wake) timing_use(m->soc->emu, TM_SD_READ_WAKE, c->wake_ps);
         }
         data_schedule(m, now + acc);
     } else {
@@ -630,7 +640,7 @@ static void mshc_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
 
 static void cmd_event(emu_t *e, void *arg) { cmd_done(e, arg); count_active(arg, e->now); }
 static void data_event(emu_t *e, void *arg) { data_tick(e, arg); count_active(arg, e->now); }
-static void busy_event(emu_t *e, void *arg) { busy_end(e, arg); count_active(arg, e->now); }
+static void busy_event(emu_t *e, void *arg) { if (card(arg)) card(arg)->last_use = e->now; busy_end(e, arg); count_active(arg, e->now); }
 
 void mshc_init(soc_t *s, device_t *d, unsigned which)
 {

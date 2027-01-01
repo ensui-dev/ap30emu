@@ -15,7 +15,7 @@ typedef struct ram {
     const char *name;
     uint32_t size;
     uint8_t *data;
-    bool powered;                                /* false: accesses stall / fault (power domain off) */
+    bool powered;                                /* false (power domain off): core A reads 0, its stores are lost */
     bool lost;                                   /* contents lost since power-down (reads give garbage) */
     uint8_t wait;                                /* extra cycles per access (SRAM response cycle, GRF_INTER_CON0) */
     bool unclocked;                              /* interface / bus clock gated: accesses hang */

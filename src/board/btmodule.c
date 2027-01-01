@@ -7,9 +7,9 @@
  * documentation (hardware/bluetooth.md, "Protocol").
  * No sound goes over this link: the module digitises the player's analog output [inferred there], so what the
  * headphones play is what --wav records while the stream is on.
- * What the module answers follows that page. How long it takes for anything is not known: the times below are
- * plausible values [assumption, not measured], as are the CKKK answers to CP, CC and CY and the CTOK when the
- * headphones are switched off.
+ * What the module answers, and when, follows that page and runs with one module and one speaker on an AP30 (MUNIX
+ * docs/t27.md and docs/t37.md). Not seen there, so assumed: several devices found in one search, a device that isn't
+ * there, the poll's answer while connecting, and the CTOK, both after a CT and when the headphones are switched off.
  */
 #include <stdio.h>
 #include <string.h>
@@ -18,6 +18,7 @@
 #include "../state.h"
 
 #define FRAME_END   (2 * PS_PER_MS)              /* silence that ends a frame */
+#define FRAME_GAP   (5 * PS_PER_MS)              /* silence between two messages of the module [assumption] */
 #define BAUD        115200.0
 
 enum { IDLE, SCANNING, LINKING, CONNECTED };
@@ -26,16 +27,19 @@ enum { IDLE, SCANNING, LINKING, CONNECTED };
 
 static emu_time_t char_ps(void) { return (emu_time_t)(10e12 / BAUD); }
 
-static void queue(btmodule_t *m, const void *p, unsigned n, bool raw, emu_time_t t)
+/* at: when it may begin; it waits for those before it */
+static void queue(btmodule_t *m, const void *p, unsigned n, bool raw, emu_time_t at)
 {
     if (m->qn == BT_QUEUE || n > BT_FRAME) return;
     unsigned i = (m->qhead + m->qn++) % BT_QUEUE;
     memcpy(m->q[i].b, p, n);
     m->q[i].n = n & 0x7F;
     m->q[i].raw = raw;
-    if (!event_queued(&m->tx_ev)) event_schedule(m->soc->emu, &m->tx_ev, t + (raw ? 0 : TM_USE(m->soc->emu, BT_ANSWER)) + char_ps());
+    m->q[i].at = at;
+    if (!event_queued(&m->tx_ev)) event_schedule(m->soc->emu, &m->tx_ev, at + char_ps());
 }
 static void send(btmodule_t *m, const void *p, unsigned n, emu_time_t t) { queue(m, p, n, false, t); }
+static emu_time_t answer(btmodule_t *m, emu_time_t t) { return t + TM_USE(m->soc->emu, BT_ANSWER); }
 static void say(btmodule_t *m, const char *s, emu_time_t t) { send(m, s, (unsigned)strlen(s), t); }
 
 static void say_device(btmodule_t *m, const char *what, const bt_device_t *d, emu_time_t t)
@@ -60,7 +64,12 @@ static void tx_byte(emu_t *e, void *arg)
     }
     bool last = m->qpos == m->q[m->qhead].n;
     if (last) { m->qpos = 0; m->qhead = (m->qhead + 1) % BT_QUEUE; m->qn--; }
-    if (m->qn) event_schedule(e, &m->tx_ev, t + char_ps() + (last && !m->q[m->qhead].raw ? TM_USE(m->soc->emu, BT_ANSWER) : 0));
+    if (!m->qn) return;
+    if (last) {
+        if (!m->q[m->qhead].raw) t += FRAME_GAP;
+        if (t < m->q[m->qhead].at) t = m->q[m->qhead].at;
+    }
+    event_schedule(e, &m->tx_ev, t + char_ps());
 }
 
 static void later(btmodule_t *m, emu_time_t t) { event_schedule(m->soc->emu, &m->ev, t); }
@@ -73,14 +82,15 @@ static void step(emu_t *e, void *arg)
     if (!m->ready) {
         m->ready = true;
         LOGI(m, "module ready");
-        say(m, "CV1", t);
+        say(m, "CV13", t);
         return;
     }
     if (m->state == SCANNING) {
         unsigned n = m->away ? 0 : m->ndev;
-        if (m->found < n) {
+        if (m->found < n && t < m->scan_end) {
             say_device(m, "CS", &m->dev[m->found++], t);
-            later(m, t + (m->found < n ? TM_USE(m->soc->emu, BT_FOUND) : TM_USE(m->soc->emu, BT_SCAN)));
+            emu_time_t next = t + TM_USE(m->soc->emu, BT_FOUND);
+            later(m, m->found < n && next < m->scan_end ? next : m->scan_end > t ? m->scan_end : t + 1);
             return;
         }
         m->state = IDLE;
@@ -118,16 +128,18 @@ static void frame(btmodule_t *m, emu_time_t t)
         m->state = SCANNING;
         m->found = 0;
         event_cancel(m->soc->emu, &m->ev);
-        later(m, t + (m->ndev && !m->away ? TM_USE(m->soc->emu, BT_FOUND) : TM_USE(m->soc->emu, BT_SCAN)));
+        say(m, "CKKK", answer(m, t));
+        m->scan_end = t + TM_USE(m->soc->emu, BT_SCAN);
+        later(m, m->ndev && !m->away ? t + TM_USE(m->soc->emu, BT_FIRST) : m->scan_end);
         break;
     case 'P':
         if (m->state == SCANNING) { m->state = IDLE; event_cancel(m->soc->emu, &m->ev); }
-        say(m, "CKKK", t);
+        say(m, "CKKKCPOK", answer(m, t));
         break;
     case 'L': case 'H':
         if (n < 10) return;
         if (m->state == CONNECTED && !memcmp(m->dev[m->target].addr, f + 4, 6)) {
-            say(m, f[1] == 'H' ? "CHOK" : "CLOK", t);
+            say(m, f[1] == 'H' ? "CHOK" : "CLOK", answer(m, t));
             break;
         }
         link_down(m, "another connection starts");
@@ -135,24 +147,31 @@ static void frame(btmodule_t *m, emu_time_t t)
         m->again = f[1] == 'H';
         m->state = LINKING;
         LOGI(m, "connecting to %02X:%02X:%02X:%02X:%02X:%02X", f[4], f[5], f[6], f[7], f[8], f[9]);
-        later(m, t + (m->target < m->ndev && !m->away ? TM_USE(m->soc->emu, BT_LINK) : TM_USE(m->soc->emu, BT_NOLINK)));
+        bool there = m->target < m->ndev && !m->away;
+        if (there && m->again) {                 /* whom it calls, and then that they are connected */
+            say_device(m, "CKKKCH", &m->dev[m->target], answer(m, t));
+            later(m, answer(m, t) + TM_USE(m->soc->emu, BT_RELINK));
+        } else {
+            say(m, "CKKK", answer(m, t));
+            later(m, t + (there ? TM_USE(m->soc->emu, BT_LINK) : TM_USE(m->soc->emu, BT_NOLINK)));
+        }
         break;
     case 'T':
         link_down(m, "by the player");
-        say(m, "CTOK", t);
+        say(m, "CTOK", answer(m, t));
         break;
     case 'Q':
-        if (m->state == CONNECTED) say_device(m, "CQO", &m->dev[m->target], t);
-        else say(m, m->state == SCANNING ? "CQS" : m->state == LINKING ? "CQL" : "CQI", t);
+        if (m->state == CONNECTED) say_device(m, "CQO", &m->dev[m->target], answer(m, t));
+        else say(m, m->state == SCANNING ? "CQSOK" : m->state == LINKING ? "CQL" : "CQIOK", answer(m, t));
         break;
     case 'Y':
         if (n < 4) return;
         if (!m->stream != !f[3]) LOGI(m, "stream %s", f[3] ? "on" : "off");
         m->stream = f[3];
-        say(m, "CKKK", t);
+        say(m, "CKKKCYOK", answer(m, t));
         break;
     case 'C':
-        say(m, "CKKK", t);
+        say(m, "CKKK", answer(m, t));
         break;
     default:
         LOGI(m, "frame C%c not known", f[1] >= 0x20 && f[1] < 0x7F ? f[1] : '?');
@@ -186,7 +205,7 @@ void bt_power(btmodule_t *m, bool on, emu_time_t t)
     m->power = on;
     emu_t *e = m->soc->emu;
     event_cancel(e, &m->ev); event_cancel(e, &m->rx_ev); event_cancel(e, &m->tx_ev);
-    m->ready = m->again = false;
+    m->ready = m->again = m->turn = false;
     m->state = IDLE;
     m->stream = m->found = 0;
     m->nin = m->qn = m->qpos = 0;
@@ -197,9 +216,12 @@ void bt_power(btmodule_t *m, bool on, emu_time_t t)
 
 void bt_remote(btmodule_t *m, bt_remote_t key)
 {
-    static const char *const f[] = { "CP", "CA", "CB" };
+    /* for play and pause two words that take turns, whatever plays (MUNIX docs/t37.md); which comes first is assumed */
+    const char *const f[] = { m->turn ? "CCOK" : "CPOK", "CBOK", "CAOK" };   /* play, next, previous */
+    const char *word = f[key];
     if (m->state != CONNECTED) { LOGI(m, "a button on the headphones, but they are not connected"); return; }
-    say(m, f[key], emu_now(m->soc->emu));
+    if (key == BT_REMOTE_PLAY) m->turn = !m->turn;
+    say(m, word, emu_now(m->soc->emu));
 }
 
 void bt_set_away(btmodule_t *m, bool away)

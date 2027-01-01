@@ -18,8 +18,9 @@
  *   clears both histories.
  * HIFIACC (0x01060000): FLAC (function 5) and ALAC (function 3) filters, exact integer maths (bit-exact on the
  *   device for orders >= 3; orders 1-2 are wrong on the device and warn here). Input FIFO +0x40, output FIFO
- *   +0xa0 (DMAC2 requests 1 / 0): each input word is filtered at once and queued for the output; a read with
- *   nothing queued makes a DMA channel wait (bus_wait). +0x08 bit 15 = all n samples done, only while +0x04
+ *   +0xa0 (DMAC2 requests 1 / 0): the words are filtered one after the other, a core-B clock for each coefficient of the
+ *   order [fitted: MUNIX M12a on an AP30 at 100 MHz, core B's share with FLAC of order 32 (54 and 13 %) and 12 (45 %); ALAC
+ *   the same, inferred; APE: no time, not measured], and queued for the output; a read before that makes a DMA channel wait. +0x08 bit 15 = all n samples done, only while +0x04
  *   bit 15 is set; bit 0 = input room; bit 16 = 8 outputs queued. APE (functions 0 and 1, one per channel):
  *   Monkey's Audio's NN filters of compression levels 2000-5000, chosen by +0x20 (orders and shifts, bit 31 =
  *   file version 3980 or later), each channel keeping its own filter memories across blocks; a write to +0x20
@@ -69,8 +70,11 @@ typedef struct accel {
     int32_t hf_coef[0x1000];                     /* +0x9000..+0xcfff: ALAC at 0, FLAC at 0x800 words */
     int32_t hf_y[HIFI_MAXN];
     int32_t hf_q[HIFI_MAXN];
+    emu_time_t hf_rdy[HIFI_MAXN], hf_last;       /* when each queued word is done; the last one */
     unsigned hf_func, hf_n, hf_nin, hf_qhead, hf_qtail;
     bool hf_run;
+    uint32_t hf_runs, hf_stall_at;               /* runs since power-on; a script's `hifiacc stall`: that one (0 = none) */
+    bool hf_stall_always, hf_stall_came, hf_stalled;
     /* HIFIACC's APE filters: per channel (function 0 / 1), up to three NN filters run in a row */
     ape_nn_t ape[2][3];
     int ape_set;                                 /* the filter set ape[][] holds: -1 none, else an index of ape_sets */
@@ -279,7 +283,14 @@ static void hf_start(accel_t *a, uint32_t v)
     a->hf_func = v >> 29;
     a->hf_n = (v >> 15) & 0x1FFF;
     a->hf_nin = a->hf_qhead = a->hf_qtail = 0;
+    a->hf_last = 0;
     a->hf_run = true;
+    a->hf_runs++;
+    a->hf_stalled = a->hf_stall_at && (a->hf_stall_always ? a->hf_runs >= a->hf_stall_at : a->hf_runs == a->hf_stall_at);
+    if (a->hf_stalled) {
+        emu_log(e, a->hf_stall_came ? LOG_DEBUG : LOG_INFO, "hifiacc: run %u stalls, as the script asked: no output, until it is stopped or reset", a->hf_runs);
+        a->hf_stall_came = true;
+    }
     uint32_t order = (a->hf_reg[a->hf_func == 3 ? 0x28 / 4 : 0x2c / 4] >> 16) & 0xFF;
     if ((a->hf_func == 3 || a->hf_func == 5) && order && order < 3)
         emu_hwwarn(e, "hifiacc-order", "hifiacc: %s filter of order %u: the device gives wrong results below "
@@ -330,18 +341,31 @@ static int32_t hf_filter(accel_t *a, int32_t x)
     return x;
 }
 
+static emu_time_t hf_word_ps(accel_t *a)         /* the time one word takes */
+{
+    soc_t *s = a->soc;
+    uint64_t order = a->hf_func == 3 || a->hf_func == 5 ? (a->hf_reg[a->hf_func == 3 ? 0x28 / 4 : 0x2c / 4] >> 16) & 0xFF : 0;
+    uint64_t n = order * (uint64_t)TM_USE(s->emu, HIFIACC);
+    return n ? (emu_time_t)(n * PS_PER_S / (s->cru.coreb_hz ? s->cru.coreb_hz : 24000000u)) : 0;
+}
+
 static uint32_t hf_read(void *ctx, core_t *c, uint32_t off, int size)
 {
     accel_t *a = ctx;
     (void)size;
     off &= ~3u;
     if (off == 0x08) {
-        unsigned queued = a->hf_qtail - a->hf_qhead;
-        bool done = a->hf_run && a->hf_nin >= a->hf_n;
+        emu_time_t now = core_now(c);
+        unsigned queued = 0;
+        while (queued < 8 && queued < a->hf_qtail - a->hf_qhead && a->hf_rdy[(a->hf_qhead + queued) % HIFI_MAXN] <= now) queued++;
+        bool done = a->hf_run && !a->hf_stalled && a->hf_nin >= a->hf_n && a->hf_last <= now;
         return ((done && (a->hf_reg[0x04 / 4] & 0x8000)) ? 0x8000u : 0) | 1u | (queued >= 8 ? 0x10000u : 0);
     }
     if (off == 0xa0) {
-        if (a->hf_qhead == a->hf_qtail) {
+        emu_time_t now = core_now(c), at = a->hf_rdy[a->hf_qhead % HIFI_MAXN];
+        if (c->id >= 2 && a->hf_qhead != a->hf_qtail && at > now)   /* the DMA channel waits for it */
+            c->cycles += (uint64_t)((unsigned __int128)(at - now) * c->hz / PS_PER_S) + 1;
+        else if (a->hf_qhead == a->hf_qtail || at > now) {
             if (c->id >= 2) c->bus_wait = true;  /* a DMA channel waits for the next output */
             else emu_hwwarn(a->soc->emu, "hifiacc-fifo-empty", "hifiacc: output FIFO read while empty (pc 0x%08x)",
                             c->insn_pc);
@@ -357,7 +381,7 @@ static uint32_t hf_read(void *ctx, core_t *c, uint32_t off, int size)
 static void hf_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
 {
     accel_t *a = ctx;
-    (void)c; (void)size;
+    (void)size;
     off &= ~3u;
     if (off == 0x40) {
         if (!a->hf_run || a->hf_nin >= a->hf_n || a->hf_qtail - a->hf_qhead >= HIFI_MAXN) {
@@ -366,6 +390,10 @@ static void hf_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         }
         int32_t y = hf_filter(a, (int32_t)v);
         a->hf_y[a->hf_nin++] = y;
+        if (a->hf_stalled) return;               /* takes its input [assumed] and gives nothing */
+        emu_time_t now = core_now(c);
+        a->hf_last = (a->hf_last > now ? a->hf_last : now) + hf_word_ps(a);
+        a->hf_rdy[a->hf_qtail % HIFI_MAXN] = a->hf_last;
         a->hf_q[a->hf_qtail++ % HIFI_MAXN] = y;
         return;
     }
@@ -420,6 +448,21 @@ void accel_block_reset(soc_t *s, unsigned which)
         a->hf_nin = a->hf_qhead = a->hf_qtail = 0;
         a->ape_set = -1;
     }
+}
+
+void hifiacc_stall(uint32_t run, bool always)
+{
+    accel_t *a = &g_acc;
+    a->hf_stall_at = run;
+    a->hf_stall_always = always;
+    a->hf_stall_came = false;
+}
+
+uint32_t hifiacc_runs(uint32_t *stall, bool *came)
+{
+    *stall = g_acc.hf_stall_at;
+    *came = g_acc.hf_stall_came;
+    return g_acc.hf_runs;
 }
 
 void accel_reset(soc_t *s)

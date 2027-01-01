@@ -15,7 +15,6 @@ typedef struct {
     int8_t n;                                    /* words requested and not yet used up (0-3), the one PC is in first */
     int8_t arr[3];                               /* when each arrives (the last cycle of its data phase, + 1) */
     int8_t end;                                  /* when the bank is free */
-    int8_t turn;                                 /* its last access was a write: a read waits one cycle more */
     int8_t ifetch;                               /* it was a fetch: data waits one cycle more */
     int8_t sb;                                   /* when the write buffer is free */
     int8_t pos;                                  /* the next instruction's halfword in its word */
@@ -27,7 +26,6 @@ static void request(fu_t *f, int s, int w)       /* a word's data phase starts a
 {
     f->end = (int8_t)(s + 1 + w);
     f->arr[f->n++] = f->end;
-    f->turn = 0;
     f->ifetch = 1;
 }
 
@@ -37,14 +35,14 @@ static void settle(fu_t *f)
     for (int i = 0; i < 3; i++) f->arr[i] = (int8_t)(i < f->n ? max(f->arr[i], -1) : 0);
     if (f->sb <= 1) f->sb = 0;
     if (f->end <= 0) f->ifetch = 0;              /* data comes in an instruction's cycle 1 at the earliest */
-    if (f->end + f->turn <= 0) f->end = f->turn = 0;
+    if (f->end <= 0) f->end = 0;
 }
 
 /* the prefetch until cycle t: a word whenever the buffer has room and the bank is free */
 static void run(fu_t *f, int t, int w)
 {
     while (f->n < 3) {
-        int s = max(f->end + f->turn, 0);
+        int s = max(f->end, 0);
         if (s >= t) break;
         request(f, s, w);
     }
@@ -54,7 +52,7 @@ static void run(fu_t *f, int t, int w)
 static unsigned start(fu_t *f, unsigned hw, int w)
 {
     int k = (f->pos + (int)hw - 1) >> 1, done = (f->pos + (int)hw) >> 1;
-    while (f->n <= k) request(f, max(f->end + f->turn, 0), w);
+    while (f->n <= k) request(f, max(f->end, 0), w);
     int d = max(f->arr[k] + 1, 0);
     run(f, d, w);                                /* the prefetch goes on meanwhile */
     for (int i = 0; i < f->n; i++) f->arr[i] = (int8_t)(f->arr[i] - d);
@@ -75,35 +73,38 @@ static unsigned finish(fu_t *f, unsigned ev, int n, int w)
         n += max(f->sb - 1, 0);
         break;
     case FE_LOAD: case FE_LOADM: {               /* data from the code's bank: its last cycles, the next word after it */
+        /* a single load in the other two cases of ld_cost [fitted: MUNIX T10 R3's J3 / J4, T22's K1-K3]: pipelined (1 cycle
+         * + w) it waits 2 cycles more after a fetch; alone before a NOP (2 + w) it goes at once at w = 0, 3 cycles later at 1 */
+        const bool piped = ev == FE_LOAD && n == 1 + w, alone = ev == FE_LOAD && n == 2 + w;
         int occ = ev == FE_LOAD ? 1 + w : max(n - 2, 1 + w), t = max(n - occ, 1);
         if (f->sb > t) { n += f->sb - t; t = f->sb; }
         run(f, t, w);
         /* left alone, the bank serves the fetch side, for nothing when the buffer is full: a load that doesn't follow
          * data directly waits for one such access, 1 + w cycles [measured: MUNIX T10 R3 at w = 0 / 1, dependent loads
          * (J6) 4.12 / 5.90 cycles, 3 / 4 from another RAM; that it is a fetch is inferred] */
-        int s = max(f->end + f->turn + f->ifetch, t + (f->end >= t && !f->ifetch ? 0 : 1 + w));
+        int s = piped ? max(f->end + 2 * f->ifetch, t) : alone ? max(f->end, t + 3 * w)
+                      : max(f->end + f->ifetch, t + (f->end >= t && !f->ifetch ? 0 : 1 + w));
         n += s - t;
         f->end = (int8_t)(s + occ);
-        f->turn = f->ifetch = 0;
+        f->ifetch = 0;
         break;
     }
     case FE_STORE: case FE_STOREM: {             /* from the write buffer, a cycle a word whatever the wait state */
         int t = 1;
         if (f->sb > t) { n += f->sb - t; t = f->sb; }
         run(f, t, w);
-        f->end = f->sb = (int8_t)(max(f->end + f->ifetch, t) + (ev == FE_STORE ? 1 : max(n0 - 1, 1)));
-        f->turn = 1;
+        f->end = f->sb = (int8_t)(max(f->end, t + 1) + (ev == FE_STORE ? 1 : max(n0 - 1, 1)));   /* [fitted: T10's H7 and
+                                                  * J5, T22's K4-K6; a multiple store's the same, inferred] */
         f->ifetch = 0;
         break;
     }
     case FE_NOTTAKEN:                            /* its target was fetched meanwhile, for nothing */
-        f->end = (int8_t)(max(f->end + f->turn, 0) + 1 + w);
-        f->turn = 0;
+        f->end = (int8_t)(max(f->end, 0) + 1 + w);
         f->ifetch = 1;
         break;
     case FE_TAKEN: case FE_TAKEN + 1: {          /* the target's address goes out in the last cycle but one */
         run(f, n - 2, w);
-        int s = max(f->end + f->turn, n - 2);
+        int s = max(f->end, n - 2);
         f->n = 0;
         request(f, s, w);
         f->pos = (int8_t)(ev - FE_TAKEN);

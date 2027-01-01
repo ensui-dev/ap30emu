@@ -15,7 +15,7 @@ static void conv_done(emu_t *e, void *arg)
     saradc_t *a = arg;
     unsigned ch = a->ctrl & 7;
     a->data = ch == 1 ? board_key_adc(a->soc->board, a->ev.when) : a->level[ch] & 0x3FF;
-    a->ctrl |= 1u << 6;
+    if (a->ctrl & 1u << 5) a->ctrl |= 1u << 6;   /* only with the interrupt enabled [measured: MUNIX T38, after the loader's polled one] */
     irq_set(e, 20, (a->ctrl & (1u << 5)) != 0);
 }
 

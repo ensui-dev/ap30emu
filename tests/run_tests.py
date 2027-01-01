@@ -524,6 +524,7 @@ next:
 1:movs r2, #0
   movs r3, #0
   movw r5, #0x4000
+  movt r5, #0x0200
 %s
   subs r6, #1
   bne 1b
@@ -533,16 +534,55 @@ next:
             return m.lib.ct_cycles(m.h)
 
         for jit in (False, True):
-            for op, base in (("smull", 3), ("umull", 3), ("smlal", 5), ("umlal", 4)):
+            for op, each in (("smull", 1), ("umull", 1), ("smlal", 2), ("umlal", 2)):     # MUNIX T22
                 neg = 0xFFFF8000 if op[0] == "s" else 0xFFFF        # the last value of 16 bits
                 none = cycles("  mla r4, r0, r1, r0\n  mla r4, r0, r1, r0\n", 7, 7, jit)     # 2 cycles
                 for r0, r1, wide in ((7, neg, 0), (0x10000, 7, 1), (7, 0xFFFF0000, 1), (0x12345, 0x89ABCDEF, 2)):
                     c = cycles("  %s r2, r3, r0, r1\n" % op * 2, r0, r1, jit)
-                    self.assertEqual(c - none, 300 * 2 * (base + wide - 2), (op, hex(r0), hex(r1), jit))
+                    self.assertEqual(c - none, 300 * 2 * (3 + each * wide - 2), (op, hex(r0), hex(r1), jit))
+            # data in the second RAM, where no fetch is in the way
             pair = cycles("  ldr.w r2, [r5, #4]\n  ldr.w r3, [r5, #8]\n", 0, 0, jit)
-            first = cycles("  ldr.w r2, [r5, #4]!\n  ldr.w r3, [r5, #4]\n", 0, 0, jit)
-            second = cycles("  ldr.w r2, [r5, #4]\n  ldr.w r3, [r5, #8]!\n", 0, 0, jit)
+            first = cycles("  ldr.w r2, [r5, #4]!\n  ldr.w r3, [r5, #4]\n", 7, 7, jit)
+            second = cycles("  ldr.w r2, [r5, #4]\n  ldr.w r3, [r5, #8]!\n", 7, 7, jit)
             self.assertEqual((first - pair, second - pair), (300, 300), jit)
+            none = cycles("", 7, 7, jit)
+            for n, d, want in ((7, 9, 2), (7, 0, 2), (7, 7, 5), (0x1F, 1, 6), (0x100, 1, 7), (0x10000, 1, 9), (0xFFFFFFFF, 1, 12)):
+                self.assertEqual(cycles("  udiv r2, r0, r1\n", n, d, jit) - none, 300 * want, (hex(n), hex(d), jit))
+            # a NOP right after a load costs nothing (T22 K1, K3), after a store it does
+            load, nop = (cycles("  ldr.w r2, [r5, #4]\n%s  movs r3, #1\n" % x, 0, 0, jit) for x in ("", "  nop\n"))
+            self.assertEqual(nop - load, 0, jit)
+            store, nop = (cycles("  str.w r2, [r5, #4]\n%s  movs r3, #1\n" % x, 0, 0, jit) for x in ("", "  nop\n"))
+            self.assertEqual(nop - store, 300, jit)
+
+    def test_address_just_computed(self):
+        """MUNIX T22 B16, B17, T38 N4 to N8: one cycle more when the instruction before computed the address"""
+        def cycles(insns, jit):
+            m, st = run("""
+  movw r5, #0x4000
+  movt r5, #0x0200
+  mov r0, r5
+  mov r4, r5
+  movs r1, #0
+  movw r6, #300
+1:%s
+  movs r3, #1
+  subs r6, #1
+  bne 1b
+  bkpt #0
+""" % insns, jit=jit)
+            self.assertEqual((st, bkpt_imm(m)), ("held", 0))
+            return m.lib.ct_cycles(m.h)
+
+        for jit in (False, True):
+            for alu in "adds %s, #0", "mov %s, r0", "add.w %s, r0, #0", "ubfx %s, r0, #0, #32", "lsls %s, r0, #0":
+                for mem, more in (("ldr r2, [r5]", 300), ("str r2, [r5]", 300), ("ldrb.w r2, [r5, #1]", 300), ("ldr r2, [r5, r1]", 300), ("ldr r2, [r1, r5]", 300),
+                                  ("str.w r2, [r5], #0", 300), ("str r5, [r0]", 0), ("ldmia.w r5, {r2, r3}", 0), ("nop", 0)):
+                    own, other = (cycles("  %s\n  %s\n" % (alu % r, mem), jit) for r in ("r5", "r4"))
+                    self.assertEqual(own - other, more, (alu, mem, jit))
+                    far = cycles("  %s\n  nop\n  %s\n" % (alu % "r5", mem), jit) - cycles("  %s\n  nop\n  %s\n" % (alu % "r4", mem), jit)
+                    self.assertEqual(far, 0, (alu, mem, jit))
+            # in an IT block the JIT and the interpreter leave it out alike
+            self.assertEqual(cycles("  cmp r6, #0\n  it ne\n  movne r5, r0\n  ldr r2, [r5]\n", jit), cycles("  cmp r6, #0\n  it ne\n  movne r4, r0\n  ldr r2, [r5]\n", jit))
 
     def test_nested_preemption_and_basepri(self):
         m, st = run("""
@@ -1022,6 +1062,147 @@ class Power(unittest.TestCase):
         self.assertIn("power-on reset (USB power connected)", log)
 
 
+# a 1 ms SysTick at 48 MHz; then the PLL to 96 MHz in the order and with the reload value given
+CLOCK_CHANGE = """
+  cpsid i                      @ it counts on; no handler needed
+  ldr r6, =0xE000E010          @ SysTick
+  ldr r0, =47999
+  str r0, [r6, #4]
+  movs r0, #0
+  str r0, [r6, #8]
+  movs r0, #7
+  str r0, [r6]
+  ldr r4, =0x40180000          @ CRU
+  ldr r5, =0x00010000          @ slow mode
+  ldr r7, =0x00010001          @ normal mode
+  ldr r1, =0x0FFF0040          @ twice the feedback divider
+%s
+  b .
+  .ltorg
+wait:
+  ldr r0, [r4, #4]
+  lsls r0, r0, #21
+  bpl wait
+  bx lr
+"""
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class ClockChange(unittest.TestCase):
+    SLOW, PLL, WAIT, NORMAL = "  str r5, [r4, #0x10]", "  str r1, [r4]", "  bl wait", "  str r7, [r4, #0x10]"
+    RELOAD = "  ldr r0, =95999\n  str r0, [r6, #4]"
+
+    def keys(self, *steps):
+        rc, log = run_script(CLOCK_CHANGE % "\n".join(steps), "", "20ms")
+        self.assertEqual(rc, 0, log)
+        return {k for k in ("pll-changed-in-use", "pll-not-locked", "systick-old-reload-a") if k in log}, log
+
+    def test_order_lock_and_systick(self):
+        good = (self.SLOW, self.PLL, self.WAIT, self.NORMAL, self.RELOAD)
+        for steps, want in ((good, set()), (good[:4], {"systick-old-reload-a"}), ((self.PLL, self.WAIT, self.RELOAD), {"pll-changed-in-use"}),
+                            ((self.SLOW, self.PLL, self.NORMAL, self.RELOAD), {"pll-not-locked"})):
+            with self.subTest(steps=steps):
+                got, log = self.keys(*steps)
+                self.assertEqual(got, want, log)
+        self.assertIn("48.0 MHz, now 96.0 MHz): its period is 0.500 ms instead of 1.000 ms", self.keys(*good[:4])[1])
+
+
+# switches the Bluetooth module on, prints each of its messages (in small letters, as the module hears them too) and
+# answers the n-th with the n-th entry of a table: a length and that many bytes, or 0
+BT_TALK = """
+  ldr r5, =0x400B0000          @ UART1
+  ldr r0, =0x50010000          @ GRF: GPIO2_16 / GPIO2_17 as UART1's pins
+  ldr r1, =0x000F0005
+  str r1, [r0, #0x48]
+  ldr r6, =0x50030000          @ GPIO2_7: the module's power
+  ldr r0, [r6, #0x04]
+  orr r0, r0, #0x80
+  str r0, [r6, #0x04]
+  ldr r0, [r6]
+  orr r0, r0, #0x80
+  str r0, [r6]
+  adr r4, table
+1:movs r3, #0                  @ the message has begun
+  mov r2, #0
+2:ldr r0, [r5, #0x7C]
+  tst r0, #8                   @ a byte has arrived
+  bne 3f
+  cmp r3, #0
+  beq 2b
+  adds r2, #1
+  cmp r2, #0x4E00              @ silence: it is over
+  blo 2b
+  movs r0, #10
+  bl put
+  ldrb r7, [r4], #1
+4:cmp r7, #0
+  beq 1b
+  ldrb r0, [r4], #1
+  bl put
+  subs r7, #1
+  b 4b
+3:ldr r0, [r5]
+  orr r0, r0, #0x20
+  bl put
+  movs r3, #1
+  mov r2, #0
+  b 2b
+put:
+5:ldr r1, [r5, #0x7C]
+  tst r1, #2
+  beq 5b
+  str r0, [r5]
+  bx lr
+  .align 2
+table:
+%s
+  .align 2
+"""
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class Bluetooth(unittest.TestCase):
+    EAR = bytes.fromhex("024150333001")
+
+    def talk(self, answers, script, until, *extra):
+        table = "\n".join("  .byte " + ", ".join(str(b) for b in bytes([len(a)]) + a) for a in answers + [b""] * 8)
+        rc, log = run_script(BT_TALK % table, script, until, extra)
+        self.assertEqual(rc, 0, log)
+        return [(float(t), w) for t, w in re.findall(r"\[ *([0-9.]+)\] info  uart1> .*?(c[a-z]+)", log)], log
+
+    def test_what_it_answers_and_when(self):
+        """as measured on an AP30 (MUNIX docs/t27.md, docs/t37.md)"""
+        got, log = self.talk(
+            [b"CS00\0", b"CQ00\0", b"", b"CP00\0", b"CL06" + self.EAR, b"", b"CY0\x14\0", b"CQ00\0", b"", b"", b"", b"CY0\0\0", b"", b"CT00\0",
+             b"CH06" + self.EAR],
+            "2.9s bluetooth play\n3s bluetooth next\n3.1s bluetooth previous\n3.4s bluetooth play\n", "5.5s", "--bluetooth", "Ear")
+        self.assertEqual([w for _, w in got], ["cv", "ckkk", "cqsok", "cs", "ckkkcpok", "ckkk", "clok", "ckkkcyok", "cqo", "cpok", "cbok",
+                                               "caok", "ckkkcyok", "ccok", "ctok", "ckkkch", "chok"], log)
+        at = [t for t, _ in got]
+        self.assertAlmostEqual(at[0], 1.3, delta=0.02)
+        for i, after in ((1, 0.108), (2, 0.108), (4, 0.108), (5, 0.108), (6, 0.48), (7, 0.108), (8, 0.108), (12, 0.108), (14, 0.108), (15, 0.108),
+                         (16, 1.5)):
+            self.assertAlmostEqual(at[i] - at[i - 1], after, delta=0.015, msg=str((i, got)))
+        self.assertAlmostEqual(at[3] - at[0], 0.34, delta=0.015)
+
+    def test_a_command_right_behind_another_is_not_heard(self):
+        got, log = self.talk([b"CS00\0", b"", b"CP00\0CL06" + self.EAR], "", "5s", "--bluetooth", "Ear")
+        self.assertEqual([w for _, w in got], ["cv", "ckkk", "cs", "ckkkcpok"], log)
+
+    def test_a_search_ends_by_itself(self):
+        for who in ("Ear", "none of them"):
+            extra = ("--bluetooth", who) if who == "Ear" else ()
+            got, log = self.talk([b"CS00\0"], "", "4s", *extra, "--set", "bluetooth.scan=2s")
+            self.assertEqual([w for _, w in got], ["cv", "ckkk", *["cs"] * len(extra[1:]), "csen"], log)
+            self.assertAlmostEqual(got[-1][0] - got[0][0], 2, delta=0.02)
+
+    def test_its_times_can_be_set(self):
+        got, log = self.talk([b"CQ00\0"], "", "0.3s", "--bluetooth", "Ear", "--set", "bluetooth.start=100ms",
+                             "--set", "bluetooth.answer=20ms")
+        self.assertEqual([w for _, w in got], ["cv", "cqiok"], log)
+        self.assertAlmostEqual(got[1][0] - got[0][0], 0.02, delta=0.01)
+
+
 # prints NAME and the second digit of the loader's marker; started from FW1 as usual, it asks for FW2 and resets
 SLOT_SWITCH = """
   ldr r5, =0x400B0000          @ UART1
@@ -1072,8 +1253,10 @@ MAILBOX_HELD = """
   ldr r0, =2000
 1:subs r0, #1
   bne 1b
-  ldr r1, [r4, #0x04]          @ mailbox access with PD_HIGH down: hangs
+  ldr r1, [r4, #0x04]          @ mailbox access with PD_HIGH down: 0
   movs r1, #'!'
+  str r1, [r5]
+  movs r1, #10
   str r1, [r5]
   b .
 """
@@ -1109,25 +1292,75 @@ HUNG_BUS = """
 """
 
 
+# a watchdog warning cleared by a restart of the counter (TRM fig. 20-2, note 5), then a reboot to the loader
+WDT_THEN_LOADER = """
+  cpsid i
+  ldr r4, =0x40120000          @ WDT
+  movs r0, #0
+  str r0, [r4, #0x04]
+  movs r0, #0x1F               @ on, interrupt first
+  str r0, [r4]
+1:ldr r0, [r4, #0x10]
+  cmp r0, #0
+  beq 1b
+  movs r0, #0x76
+  str r0, [r4, #0x0C]
+  ldr r0, [r4, #0x10]
+  cmp r0, #0
+  bne .
+  ldr r0, =0xE000E200          @ the line has dropped: the interrupt doesn't come back
+  mov r1, #0x100
+  str r1, [r0, #0x80]
+  ldr r1, [r0]
+  tst r1, #0x100
+  bne .
+  ldr r0, =0x5002004C          @ PMU_SYS_REG3
+  ldr r1, =0xFFFF18AF
+  str r1, [r0]
+  ldr r0, =0xE000ED0C
+  ldr r1, =0x05FA0004
+  str r1, [r0]
+  b .
+"""
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class WatchdogKick(unittest.TestCase):
+    def test_a_restart_clears_the_interrupt(self):
+        rc, log = run_script(WDT_THEN_LOADER, "0.3s quit\n")
+        self.assertIn("reboot-to-loader requested", log)
+
+
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
 class Mailbox(unittest.TestCase):
     def test_held_core_and_pd_high_off(self):
         rc, log = run_script(MAILBOX_HELD, "0.3s quit\n")
         self.assertIn("uart1> 0K", log)
         self.assertIn("mailbox-pd-high-off", log)
-        self.assertNotIn("uart1> !", log)
+        self.assertIn("uart1> !", log)           # it goes on (MUNIX T35)
+
+    def test_without_power_it_reads_0(self):
+        """as on an AP30 (MUNIX docs/t35.md): core B's memories and the mailbox, a store first"""
+        body = HUNG_BUS.replace("  ldr r1, [r4]\n", "  ldr r1, =0xA5C33C5A\n  str r1, [r4]\n  ldr r1, [r4]\n").replace("  movs r1, #'!'\n",
+                                                                                     "  add r1, r1, #'0'\n")
+        for addr in (0x40110004, 0x01000000, 0x01020000):
+            with self.subTest(addr=hex(addr)):
+                rc, log = run_script(body % addr, "0.004s quit\n")
+                self.assertIn("uart1> 0", log)
+                self.assertIn("mailbox-pd-high-off" if addr >> 24 == 0x40 else "highram-no-power", log)
+                self.assertNotIn("reset (watchdog)", log)
 
     def test_watchdog_and_a_hung_bus(self):
-        """PD_HIGH off with the watchdog running: it ends a hung access, or as --bus-hang says"""
+        """an access that hangs (--no-power hang) with the watchdog running: it ends it, or as --bus-hang says"""
         for addr, mode, resets in ((0x40110004, None, True), (0x01000000, None, True), (0x40110004, "watchdog", True),
                                    (0x01000000, "hold", False), (0x40110004, "hold", False)):
             with self.subTest(addr=hex(addr), mode=mode):
-                rc, log = run_script(HUNG_BUS % addr, "0.3s quit\n", extra=["--bus-hang", mode] if mode else [])
+                rc, log = run_script(HUNG_BUS % addr, "0.3s quit\n", extra=["--no-power", "hang", *(["--bus-hang", mode] if mode else [])])
                 self.assertIn("uart1> S", log)
                 self.assertNotIn("uart1> !", log)
                 self.assertEqual("system reset (watchdog)" in log, resets)
                 self.assertEqual("the hung bus access holds it off" in log, not resets)
-        rc, log = run_script(HUNG_BUS % 0x40110004, "0.1s reset\n0.3s quit\n", extra=["--bus-hang", "hold"])
+        rc, log = run_script(HUNG_BUS % 0x40110004, "0.1s reset\n0.3s quit\n", extra=["--no-power", "hang", "--bus-hang", "hold"])
         self.assertEqual(log.count("uart1> S"), 2)           # a reset from outside ends it
         self.assertEqual(log.count("the hung bus access holds it off"), 2)
 
@@ -1810,6 +2043,18 @@ class DmaStuck(unittest.TestCase):
             self.assertEqual(re.findall(r"watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)[-1:], ["0x00000001"], p.stderr[-3000:])
             self.assertEqual(p.stderr.count("the late interrupt 6 arrives"), 2)
 
+    def test_hifiacc_stalls_once_or_always(self):
+        want = {"0s hifiacc stall 3\n": "0x00000004", "0s hifiacc stall 3 always\n": "0x0000000c", "0s hifiacc stall 9\n": "0x00000000", "": "0x00000000"}
+        with tempfile.TemporaryDirectory() as d:
+            for script, stalled in want.items():
+                for engine in ["--no-jit"], ["--jit-hot", "1"]:
+                    p = self.run_emu(d, script, "--until", "10ms", *engine, firmware="hifistall.c")
+                    self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                    self.assertEqual(re.findall(r"watch 0x03080000: 0x\w+ -> (0x\w+)", p.stderr)[-1:], ["0x80000000"], p.stderr[-3000:])
+                    self.assertEqual(re.findall(r"uart0> stalled (0x\w+)", p.stderr), [stalled], p.stderr[-3000:])
+                    self.assertEqual("stall never came: there were 4" in p.stderr, "9" in script)
+                    self.assertEqual(p.stderr.count("as the script asked"), 1 if "3" in script else 0)
+
     def test_a_fault_that_never_came_true_is_named(self):
         with tempfile.TemporaryDirectory() as d:
             p = self.run_emu(d, "1ms irq dmac1 lose 3\n1ms i2c1 nak 2\n1ms irq usb lose 1\n2ms irq usb lose 0\n1ms irq adc late 1ms\n"
@@ -1827,6 +2072,7 @@ class DmaStuck(unittest.TestCase):
                     "dmac1 3 stall both", "dmac1 3 stall 0ms", "irq 64 lose", "irq dmac3 lose", "irq 6", "irq 6 lose x", "irq 6 lose 1 2", "irq 6 raise 2", \
                     "irq 6 late", "irq 6 late 0ms", "irq 6 late 5x", "irq 6 late 5ms x", "irq 6 late 5ms 1 2", \
                     "irq -1 lose", "i2c3 nak", "i2c0", "i2c0 nak -1", "i2c0 ack", \
+                    "hifiacc", "hifiacc stall", "hifiacc stall 0", "hifiacc stall x", "hifiacc stall 3 never", "hifiacc stall 3 always now", "hifiacc stop 3", \
                     "dac", "dac pdn_done", "dac volume never", "dac pdn_done late", "dac pdn_done late 0ms", "dac pdn_done never 5ms", "dac pdn_done late 5ms x":
                 self.assertEqual(self.run_emu(d, "5ms " + bad + "\n", "--until", "1ms").returncode, 1, bad)
 
@@ -1904,7 +2150,7 @@ class ClockGates(unittest.TestCase):
                 self.assertEqual(results[-1:], ["0x00000001"], p.stderr[-3000:])
                 self.assertNotIn("system reset", p.stderr)
                 logs.append(p.stderr)
-        self.assertIn("HARDWARE: pwm0: its bus clock is off (CRU CLKGATE): the store of 0x00000037 to +0x004 is lost", logs[0])
+        self.assertIn("HARDWARE: pwm0: its bus clock is off (CRU CLKGATE9 bit 0): the store of 0x00000037 to +0x004 is lost", logs[0])
         self.assertIn("HARDWARE: saradc: conversion started with its clock off", logs[0])
         counts = [re.findall(r"coreA: .* (\d+) instructions", x) for x in logs]
         self.assertTrue(counts[0] and counts[0] == counts[1], counts)
@@ -2092,7 +2338,7 @@ class Usb(unittest.TestCase):
                                    timeout=120)
                 self.assertEqual(p.returncode, 0, p.stderr[-2000:])
                 return p.stderr
-            for t in (0.1621, 0.1625):
+            for t in (0.1621, 0.16245):
                 a = go("--until", "0.3s", "--usb", "pc", "--save-state", "%gs:%s" % (t, st))
                 b = go("--until", "%gs" % (0.3 - t), "--usb", "pc", "--load-state", st)
                 after = lambda log: [x for x in re.findall(r"^\[ *([0-9.]+)\] info  (usb host: .*)$", log, re.M)
@@ -2475,10 +2721,12 @@ class Timings(unittest.TestCase):
         self.assertEqual(self.changed("--sd-write-busy", "300+5:20000:3:7"), {
             "storage.microsd.write": "300us", "storage.microsd.write_sector": "5us", "storage.microsd.write_pause": "20ms",
             "storage.microsd.write_pause_every": "3", "storage.microsd.write_pause_seed": "7"})
-        self.assertEqual(self.changed("--internal-write-busy", "755:94600:18"), {"storage.internal.write_pause_every": "18"})
+        self.assertEqual(self.changed("--internal-write-busy", "755:94600:18"), {
+            "storage.internal.write": "755us", "storage.internal.write_sector": "0", "storage.internal.write_pause_every": "18",
+            "storage.internal.tidy_after": "0"})
         self.assertEqual(self.changed("--sd-read-latency", "100"), {
             "storage.microsd.read": "100us", "storage.microsd.read_hs": "100us", "storage.microsd.read_clocks": "0",
-            "storage.microsd.read_same_page": "100us"})
+            "storage.microsd.read_region": "0", "storage.microsd.read_wake": "0"})
         self.assertEqual(self.changed("--dwt-delay", "7", "--late-bus-faults", "off"), {"cpu.watch_delay": "7", "cpu.bus_fault_delay": "off"})
 
     def writes(self, script="", *extra):
@@ -3554,6 +3802,8 @@ class Experiment(unittest.TestCase):
         self.assertIn("the verdict changes between 1ms and 4ms", p.stdout)
         p = self.tool("guesses")
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "the run uses no guessed timing"), p.stderr)
+        p = self.tool("sweep", "input.adc_conversion", "x1", "x10000", "x0.00001")          # no exponents for the emulator
+        self.assertEqual((p.returncode, p.stdout.count(" ok "), p.stdout.count(" FAILS ")), (0, 3, 1), p.stdout + p.stderr)
 
     def test_limit(self):
         # I2S1 must start 1 ms before the end for its first look at the empty FIFO: 9 ms for three conversions

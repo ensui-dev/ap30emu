@@ -44,23 +44,35 @@ static const def_t D[TM_COUNT] = {
         "internal flash: before a read command's first block" },
     [TM_INT_GAP] = { "storage.internal.block_gap", 't', 3150000, 0, LONGEST, false, "fitted", "MUNIX T11",
         "between two blocks of a read" },
-    [TM_INT_WRITE] = { "storage.internal.write", 't', 755 * US, 0, LONGEST, false, "fitted", "MUNIX M12b",
+    [TM_INT_WRITE] = { "storage.internal.write", 't', 395 * US, 0, LONGEST, false, "fitted", "MUNIX T28",
         "busy after a write command's last block" },
-    [TM_INT_WRITE_SECTOR] = { "storage.internal.write_sector", 't', 0, 0, LONGEST, false, "guessed", "not measured",
+    [TM_INT_WRITE_SECTOR] = { "storage.internal.write_sector", 't', 36 * US, 0, LONGEST, false, "fitted", "MUNIX T28",
         "added to that for each sector written" },
     [TM_INT_PAUSE] = { "storage.internal.write_pause", 't', 94600 * US, 0, LONGEST, false, "fitted", "MUNIX M12b",
         "busy instead of that when the flash pauses" },
-    [TM_INT_PAUSE_EVERY] = { "storage.internal.write_pause_every", 'n', 0, 0, 1000000000, false, "guessed", "M12b: 18, for saves in one place",
+    [TM_INT_PAUSE_EVERY] = { "storage.internal.write_pause_every", 'n', 0, 0, 1000000000, false, "guessed", "T28: depends on the places written, not on a count",
         "every how manyth write command pauses; 0 = none" },
     [TM_INT_PAUSE_SEED] = { "storage.internal.write_pause_seed", 'n', 0, 0, UINT32_MAX, false, "guessed", "not measured",
         "not 0: at random, once in that many on average; the same seed repeats" },
-    [TM_SD_READ] = { "storage.microsd.read", 't', 805 * US, 0, LONGEST, false, "fitted", "MUNIX M6a",
+    [TM_INT_TIDY_AFTER] = { "storage.internal.tidy_after", 'n', 34, 0, 1000000, false, "fitted", "MUNIX T28",
+        "the flash tidies a block of 256 KiB up after so many sectors written there out of order; 0 = never; off with write_pause_every" },
+    [TM_INT_TIDY] = { "storage.internal.tidy", 't', 125 * MS, 0, LONGEST, false, "fitted", "MUNIX T28",
+        "the write that sets it off is busy for so much longer" },
+    [TM_INT_TIDY_REST] = { "storage.internal.tidy_rest", 't', 52 * MS, 0, LONGEST, false, "fitted", "MUNIX T28",
+        "and the next write in that block for so much" },
+    [TM_SD_READ] = { "storage.microsd.read", 't', 248 * US, 0, LONGEST, false, "inferred", "MUNIX T38, and the difference between the speeds in M6a",
         "microSD: before a read command's first block, default speed" },
-    [TM_SD_READ_HS] = { "storage.microsd.read_hs", 't', 650 * US, 0, LONGEST, false, "fitted", "MUNIX M6a, T11",
+    [TM_SD_READ_HS] = { "storage.microsd.read_hs", 't', 93 * US, 0, LONGEST, false, "fitted", "MUNIX T38, one card",
         "the same in high-speed mode" },
     [TM_SD_READ_CLOCKS] = { "storage.microsd.read_clocks", 'c', 198, 0, 1000000000, false, "fitted", "MUNIX M6a",
         "card clocks added to both" },
-    [TM_SD_READ_PAGE] = { "storage.microsd.read_same_page", 't', 165 * US, 0, LONGEST, false, "fitted", "one firmware's file check",
+    [TM_SD_READ_REGION] = { "storage.microsd.read_region", 't', 255 * US, 0, LONGEST, false, "fitted", "MUNIX T38, one card",
+        "added when the read starts in a 2 MiB part of the card that it hasn't read lately" },
+    [TM_SD_READ_WAKE] = { "storage.microsd.read_wake", 't', 365 * US, 0, LONGEST, false, "fitted", "MUNIX T38, one card",
+        "added when the card has been idle" },
+    [TM_SD_WAKE_AFTER] = { "storage.microsd.read_wake_after", 't', 5 * MS, 0, LONGEST, false, "guessed", "MUNIX T38: between 1 and 10 ms",
+        "for so long" },
+    [TM_SD_READ_PAGE] = { "storage.microsd.read_same_page", 't', 0, 0, LONGEST, false, "measured", "MUNIX T22: no such buffer",
         "instead of these in the 4 KiB page read last; 0 = no such buffer" },
     [TM_SD_GAP] = { "storage.microsd.block_gap", 't', 550000, 0, LONGEST, false, "fitted", "MUNIX T11",
         "between two blocks of a read" },
@@ -94,16 +106,25 @@ static const def_t D[TM_COUNT] = {
         "shorter pulses leave the backlight dark" },
     [TM_SYNTH] = { "accel.synth", 't', 3 * US, 0, LONGEST, false, "guessed", "nothing measured on an AP30",
         "one slot of the MP3 synthesis block" },
+    [TM_HIFIACC] = { "accel.hifiacc", 'c', 1, 0, 100000, false, "fitted", "MUNIX M12a, core B's share with and without it",
+        "core-B clocks for each coefficient and sample of its FLAC and ALAC filters" },
     [TM_USB_LEVEL] = { "sound.usb_level", 'n', 47, 0, 400, false, "documented", "datasheets: 0.94 Vrms against the CS43198's 2 Vrms",
         "full scale of the USB audio chip, in percent of the CS43198's" },
+    [TM_DAC_RAMP] = { "sound.dac_ramp", 't', 1 * MS, 1 * US, LONGEST, false, "measured", "MUNIX T22",
+        "the CS43198's volume moves by 1 dB; at 44.1 kHz it takes 48 / 44.1 as long" },
+    [TM_DAC_RESUME] = { "sound.dac_resume", 't', 35 * MS, 0, LONGEST, false, "measured", "MUNIX T22, one run",
+        "a volume change that stood still without a clock goes on so long after the clock is back" },
     [TM_LOADER_UART] = { "loader.uart_tail", 't', 1700 * US, 0, LONGEST, false, "fitted", "1.3 to 2.9 ms on the device",
         "UART1 is still sending the boot loader's last line; 0 = UART1 as after a reset" },
-    [TM_BT_START] = { "bluetooth.start", 't', 500 * MS, 0, LONGEST, false, "guessed", "not measured", "power to the module's first message" },
+    [TM_BT_START] = { "bluetooth.start", 't', 1300 * MS, 0, LONGEST, false, "measured", "MUNIX T27", "power to the module's first message" },
+    [TM_BT_FIRST] = { "bluetooth.first", 't', 340 * MS, 0, LONGEST, false, "measured", "MUNIX T27", "from the start of a search to the first device" },
     [TM_BT_FOUND] = { "bluetooth.found", 't', 700 * MS, 0, LONGEST, false, "guessed", "not measured", "between two devices found" },
-    [TM_BT_SCAN] = { "bluetooth.scan", 't', 8000 * MS, 0, LONGEST, false, "guessed", "not measured", "from the last one to the end of the search" },
-    [TM_BT_LINK] = { "bluetooth.connect", 't', 1200 * MS, 0, LONGEST, false, "guessed", "not measured", "connecting to headphones in reach" },
+    [TM_BT_SCAN] = { "bluetooth.scan", 't', 25700 * MS, 0, LONGEST, false, "measured", "MUNIX T37, one search", "a search ends by itself after so long" },
+    [TM_BT_LINK] = { "bluetooth.connect", 't', 589 * MS, 0, LONGEST, false, "measured", "MUNIX T37", "connecting to headphones in reach" },
+    [TM_BT_RELINK] = { "bluetooth.reconnect", 't', 1500 * MS, 0, LONGEST, false, "measured", "MUNIX T27",
+        "the same with the reconnect command, after its first answer" },
     [TM_BT_NOLINK] = { "bluetooth.give_up", 't', 5000 * MS, 0, LONGEST, false, "guessed", "not measured", "giving up on others" },
-    [TM_BT_ANSWER] = { "bluetooth.answer", 't', 5 * MS, 0, LONGEST, false, "guessed", "not measured", "silence before each message of the module" },
+    [TM_BT_ANSWER] = { "bluetooth.answer", 't', 108 * MS, 0, LONGEST, false, "measured", "MUNIX T27, T37", "from a command to its answer" },
     [TM_PC_DEBOUNCE] = { "usb.pc_debounce", 't', 97 * MS, 0, LONGEST, false, "guessed", "a PC's usual order of size", "--usb pc: from plugging in to the bus reset" },
     [TM_PC_RESET] = { "usb.pc_reset", 't', 50 * MS, 0, LONGEST, false, "guessed", "a PC's usual order of size", "the bus reset" },
     [TM_PC_RECOVERY] = { "usb.pc_recovery", 't', 10 * MS, 0, LONGEST, false, "documented", "USB 2.0, 7.1.7.5", "from it to the first request" },
@@ -292,12 +313,18 @@ void timing_apply(emu_t *e)
         c->access_ps[0] = t[k ? TM_INT_READ : TM_SD_READ];
         c->access_ps[1] = t[k ? TM_INT_READ : TM_SD_READ_HS];
         c->access_clk = k ? 0 : (uint32_t)t[TM_SD_READ_CLOCKS];
+        c->region_ps = k ? 0 : t[TM_SD_READ_REGION];
+        c->wake_ps = k ? 0 : t[TM_SD_READ_WAKE];
+        c->wake_after = t[TM_SD_WAKE_AFTER];
         c->buffer_ps = k ? 0 : t[TM_SD_READ_PAGE];
         c->block_gap_ps = t[k ? TM_INT_GAP : TM_SD_GAP];
         c->busy_ps = t[k ? TM_INT_WRITE : TM_SD_WRITE];
         c->busy_sector_ps = t[k ? TM_INT_WRITE_SECTOR : TM_SD_WRITE_SECTOR];
         c->long_ps = t[k ? TM_INT_PAUSE : TM_SD_PAUSE];
         c->long_every = (uint32_t)t[k ? TM_INT_PAUSE_EVERY : TM_SD_PAUSE_EVERY];
+        c->tidy_after = k ? (uint32_t)t[TM_INT_TIDY_AFTER] : 0;
+        c->tidy_ps = t[TM_INT_TIDY];
+        c->rest_ps = t[TM_INT_TIDY_REST];
         c->long_seed = (uint32_t)t[k ? TM_INT_PAUSE_SEED : TM_SD_PAUSE_SEED];
     }
 }

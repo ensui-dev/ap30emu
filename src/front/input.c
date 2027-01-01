@@ -22,6 +22,9 @@
  *   4s   irq dmac1 lose 2      the next 2 interrupts of that line which the firmware waits for never arrive (default 1); a
  *                              number or a name (irq_name); `irq dmac1 raise`: one arrives without a cause
  *   4s   i2c0 nak 3            the next 3 chips addressed on I2C0 don't answer (default 1)
+ *   0s   hifiacc stall 300     the FLAC / ALAC / APE block's 300th run since power-on takes its input but gives no output and never
+ *                              reports the end, until the run is stopped or the block reset through the CRU [assumed: how a real
+ *                              stall ends isn't known]; later runs work. `hifiacc stall 300 always`: every run from that one on
  *   4s   dac pdn_done never     the DAC never reports that it has powered down; `late 50ms`: so much later; `normal`. The same for
  *                              `xtal_ready`, its crystal. Only the report: it does power down, and plays
  *   4s   set storage.microsd.read x5   change a timing from here on (--list-timings; xN = N times the AP30's; `default`)
@@ -246,7 +249,7 @@ static int irq_from_name(const char *n)
     return *n >= '0' && *n <= '9' && !*e && v < IRQ_LINES ? (int)v : -1;
 }
 
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_CHARGER, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_IRQ, S_DEAF, S_DAC, S_CARD, S_WAIT };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_CHARGER, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_IRQ, S_DEAF, S_DAC, S_HIFI, S_CARD, S_WAIT };
 enum { C_NEXT, C_RANGE, C_NONE, C_WRITES, C_READS, C_READ_ONLY };
 enum { W_UART, W_SCREEN, W_CHANGE, W_STILL, W_LIT, W_DARK, W_SOUND, W_SILENCE, W_COUNT };
 static const char *const wait_name[W_COUNT] = { "uart", "screen", "change", "still", "lit", "dark", "sound", "silence" };
@@ -471,6 +474,15 @@ script_t *script_load(const char *path, char *err, int errlen)
             it.kind = S_STICK;
             it.action = two << 4 | (a1[0] - '0');
             it.dur = d;
+            add(sc, it);
+        } else if (!strcmp(cmd, "hifiacc")) {
+            char run[16] = "", how[8] = "", more[2] = "", *e;
+            int k = sscanf(line, "%*s %*s %*s %15s %7s %1s", run, how, more);
+            long n = strtol(run, &e, 10);
+            if (strcmp(a1, "stall") || k < 1 || k > 2 || e == run || *e || n < 1 || n > 1000000000 || (k == 2 && strcmp(how, "always"))) goto bad;
+            it.kind = S_HIFI;
+            it.arg = (int)n;
+            it.action = k == 2;
             add(sc, it);
         } else if (!strcmp(cmd, "dac")) {
             char len[24] = "", more[2] = "";
@@ -734,6 +746,14 @@ static void run_item(script_t *sc, const sitem_t *it)
         i2c_deaf((unsigned)it->action, (uint32_t)it->arg);
         emu_log(s->emu, LOG_INFO, "script: the next %d chips addressed on I2C%d don't answer", it->arg, it->action);
         break;
+    case S_HIFI: {
+        uint32_t at;
+        bool came;
+        uint32_t runs = hifiacc_runs(&at, &came);
+        hifiacc_stall((uint32_t)it->arg, it->action);
+        emu_log(s->emu, LOG_INFO, "script: HIFIACC's run %d %s (%u so far)", it->arg, it->action ? "and every later one will stall" : "will stall", runs);
+        break;
+    }
     case S_DAC: {
         const char *bit = it->arg == DAC_PDN_DONE ? "PDN_DONE" : "XTAL_READY";
         board_fault_dac(b, it->arg, it->dur);
@@ -1066,6 +1086,10 @@ bool script_verdict(const script_t *sc, emu_t *e, unsigned figures, unsigned fai
     }
     for (unsigned n = 0; n < 3; n++)
         if (i2c_deaf_left(n)) emu_log(e, LOG_WARN, "script: %u of the addresses on I2C%u to leave unanswered never came", i2c_deaf_left(n), n);
+    uint32_t stall;
+    bool came;
+    uint32_t runs = hifiacc_runs(&stall, &came);
+    if (stall && !came) emu_log(e, LOG_WARN, "script: HIFIACC's run %u to stall never came: there were %u", stall, runs);
     for (int i = 0; i < 2; i++) {
         const cs43198_t *d = board_dac(e->soc->board);
         if (d->hold[i] && !d->hold_used[i])

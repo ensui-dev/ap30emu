@@ -13,7 +13,7 @@
 #include "util/compat.h"
 
 #define STATE_MAGIC   "AP30EMU-STATE\0\0"
-#define STATE_FORMAT  25u
+#define STATE_FORMAT  26u
 
 void st_fail(st_t *st, const char *fmt, ...)
 {
@@ -166,6 +166,7 @@ static void machine(st_t *st, emu_t *e, soc_t *s, disk_t *disks[2])
     i2c_state(st);
     i2s_state(st);
     i2s0_state(st);
+    sfc_state(st);
     mshc_state(st);
     mailbox_state(st);
     usbotg_state(st);

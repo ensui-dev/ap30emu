@@ -79,7 +79,7 @@ static void compute_rate(i2s_t *i, emu_time_t now)
     bool locked;
     uint64_t mclk = mclk_hz(s, now, &locked);
     unsigned mdiv = ((i->ckr >> 16) & 0xFF) + 1;
-    if (mdiv & 1) mdiv++;                        /* rounded up to even (AP30 audio.md, TRM 13.4) */
+    if (mdiv > 1 && (mdiv & 1)) mdiv++;          /* TRM, CKR: 0 = MCLK itself, 1 = /2, 2 and 3 = /4, 4 and 5 = /6, ... */
     unsigned frame = (i->ckr & 0xFF) + 1;
     i->fs = mclk ? (double)mclk / mdiv / frame : 0;
     i->period = i->fs > 0 ? (emu_time_t)(PS_PER_S / (i->fs * words_per_frame(i)) + 0.5) : 0;

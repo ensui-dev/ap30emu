@@ -41,6 +41,7 @@ void sdcard_swap(sdcard_t *c)
     c->second = !c->second;
     c->cid_reg[12] ^= 1;                         /* the serial number's last byte */
     c->rca_seed ^= 0x5bd1e995u;
+    memset(c->region, 0, sizeof c->region);
     c->buffer_page = 0;
     c->nbad = 0;
     c->read_only = false;
@@ -72,6 +73,7 @@ void sdcard_power_cycle(sdcard_t *c)
     c->data_dir = DATA_NONE;
     c->buffer_page = 0;
     c->buffer_hit = false;
+    memset(c->region, 0, sizeof c->region);
     c->restarted = false;
     c->dead = c->ecc_fail = false;               /* torn sectors stay unreadable until written */
 }
@@ -463,6 +465,48 @@ void sdcard_data_end(sdcard_t *c)
     c->ext_len = 0;
 }
 
+uint64_t sdcard_read_more_ps(sdcard_t *c, uint64_t now, bool *region, bool *wake)
+{
+    uint64_t want = c->lba / SDCARD_REGION + 1, have = want;
+    unsigned i = 0;
+    while (i < SDCARD_REGIONS && c->region[i] != want) i++;
+    *region = i == SDCARD_REGIONS;
+    for (unsigned k = 0; k <= i && k < SDCARD_REGIONS; k++) { uint64_t t = c->region[k]; c->region[k] = have; have = t; }
+    *wake = now - c->last_use >= c->wake_after;
+    return (*region ? c->region_ps : 0) + (*wake ? c->wake_ps : 0);
+}
+
+/* a write command's share of the log (sdcard.h, tidy_ps): a third of a sector for the command and two for each of its sectors
+ * [fitted: T28, a tidy-up every 33 to 36 writes of 1 sector and every 6 of 8] */
+static uint64_t tidy(sdcard_t *c)
+{
+    uint64_t lba = c->lba - c->blocks_done, n = c->blocks_done, ps = 0;
+    bool again = lba == c->last_lba && n == c->last_n, first = true;
+    c->last_lba = lba;
+    c->last_n = n;
+    while (n && !again) {
+        uint64_t b = lba / SDCARD_BLOCK + 1, k = SDCARD_BLOCK - lba % SDCARD_BLOCK;
+        if (k > n) k = n;
+        unsigned at = 0;
+        for (unsigned i = 0; i < SDCARD_LOGS; i++) {
+            if (c->logs[i].block == b) { at = i; break; }
+            if (c->logs[i].used < c->logs[at].used) at = i;
+        }
+        if (c->logs[at].block != b) { memset(&c->logs[at], 0, sizeof c->logs[at]); c->logs[at].block = b; }
+        if (c->logs[at].rest) { ps += c->rest_ps; c->logs[at].rest = false; }
+        if (c->logs[at].next != lba && lba % SDCARD_BLOCK) {   /* from a block's start on: written anew */
+            c->logs[at].log += first + 2 * (uint32_t)k;
+            if (c->logs[at].log >= 3 * c->tidy_after) { ps += c->tidy_ps; c->logs[at].log = 0; c->logs[at].rest = true; }
+        }
+        c->logs[at].next = lba + k;
+        c->logs[at].used = c->write_cmds;
+        lba += k;
+        n -= k;
+        first = false;
+    }
+    return ps;
+}
+
 uint64_t sdcard_prog_ps(sdcard_t *c, int *how)
 {
     uint64_t ps = c->busy_ps + c->busy_sector_ps * c->blocks_done;
@@ -476,6 +520,9 @@ uint64_t sdcard_prog_ps(sdcard_t *c, int *how)
             n ^= n >> 31;
         }
         if (n % c->long_every == 0) { ps = c->long_ps; *how = 1; }
+    } else if (c->tidy_after) {
+        uint64_t more = tidy(c);
+        if (more) { ps += more; *how = 3; }
     }
     if (c->pause_ps) { ps = c->pause_ps; *how = 2; }
     c->pause_ps = 0;
@@ -493,6 +540,7 @@ void sdcard_state(st_t *st, sdcard_t *c)
     ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk), ST_KEEP(sdcard_t, other), ST_KEEP(sdcard_t, on_cut), ST_KEEP(sdcard_t, on_write),
               ST_KEEP(sdcard_t, cb_ctx), ST_KEEP(sdcard_t, busy_ps), ST_KEEP(sdcard_t, busy_sector_ps),
               ST_KEEP(sdcard_t, long_ps), ST_KEEP(sdcard_t, long_every), ST_KEEP(sdcard_t, long_seed),
+              ST_KEEP(sdcard_t, region_ps), ST_KEEP(sdcard_t, wake_ps), ST_KEEP(sdcard_t, wake_after), ST_KEEP(sdcard_t, tidy_ps), ST_KEEP(sdcard_t, rest_ps), ST_KEEP(sdcard_t, tidy_after),
               ST_KEEP(sdcard_t, abort_lose));
     if (c->second != was) swap_disks(c);
 }

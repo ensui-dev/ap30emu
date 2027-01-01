@@ -24,11 +24,13 @@ typedef struct btmodule {
     bool away;                                   /* the headphones are switched off (input script) */
     bool power, ready;
     uint8_t state, target, found, stream;
+    emu_time_t scan_end;
+    bool turn;                                   /* the play key's next word is CCOK, not CPOK */
     bool again;                                  /* the attempt in progress came as CH, not CL */
     uint8_t in[BT_FRAME];                        /* the frame being received */
     unsigned nin;
     bool baud_noted, pins_noted;
-    struct { uint8_t b[BT_FRAME]; uint8_t n : 7, raw : 1; } q[BT_QUEUE];   /* frames to send; raw: no silence before */
+    struct { emu_time_t at; uint8_t b[BT_FRAME]; uint8_t n : 7, raw : 1; } q[BT_QUEUE];   /* frames to send; raw: no silence before */
     unsigned qhead, qn, qpos;
     event_t rx_ev, tx_ev, ev;
 } btmodule_t;
