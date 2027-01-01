@@ -7,6 +7,21 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+Tools to find out why a firmware fails, and times and restarts as on a real player.
+
+In short, against 0.3.0:
+
+* Debugging with GDB on both cores, with function names in the log.
+* Input scripts wait for a text, a picture or sound, and judge the run; a session in the window can be recorded and repeated exactly.
+* Dozens of hardware faults to test drivers with, and `tools/experiment.py`, which searches for what makes a firmware fail.
+* Every timing can be looked up and changed; writes, keys and the boot loader's serial line now take the time they take on an AP30.
+* After a restart by the firmware, clocks, pins and timers stay as they were, as on the player. Firmware that relied on a clean start may fail now: it
+  would on the player too.
+* `C` in the window tells whether the computer is fast enough.
+* Save states from 0.3.0 don't load; what `--persist` saved does.
+
 ### Added
 
 * The cores' data watchpoints (DWT) and the DebugMonitor exception, as measured on an AP30 (MUNIX T32): four comparators for
@@ -57,7 +72,7 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   internal flash stay, so an update over a used player (`--persist`, `--emmc`) can be tested.
 * `tools/compare_sound.py A.wav B.wav` says whether two recorded runs sound the same, sample by sample, or where they first differ.
 * `--dwt-delay` and `--late-bus-faults` set how many cycles behind a buffered store its watchpoint and its bus fault come.
-* `tools/experiment.py faults` tries 40 hardware faults one after another at a chosen moment of a run (lost, late and false interrupts, stalled DMA channels,
+* `tools/experiment.py faults` tries 42 hardware faults one after another at a chosen moment of a run (lost, late and false interrupts, stalled DMA channels,
   chips that don't answer, damaged card data) and shows in a table what still works.
 * Input scripts, storage faults for the microSD card and the internal flash: `microsd unreadable next` (or sector numbers), `microsd read_fails 2`
   (works again after two attempts), `microsd write_fails` (the write is lost and
