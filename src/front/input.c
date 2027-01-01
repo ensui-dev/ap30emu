@@ -31,6 +31,7 @@
  *   8s   bluetooth play   a button on the headphones (play, next, previous); on / off: they are switched on / off
  *   8s   bluetooth send CV1    the Bluetooth module sends these bytes (\xNN for others) at that moment, in any state
  *   7s   reset            a system reset as the watchdog's: RAM and the PMU's scratch registers keep their contents
+ *   7s   reset firmware   as if the firmware restarted the player itself (SYSRESETREQ): clocks, pins and timers stay as they are, too
  *   8s   power_cut        the supply fails and comes back at once: RAM is lost, the firmware boots anew
  *   9s   dump out.png     panel picture (296x240 PNG)
  *   10s  quit
@@ -560,8 +561,9 @@ script_t *script_load(const char *path, char *err, int errlen)
             snprintf(it.path, sizeof it.path, "%s", a1);
             add(sc, it);
         } else if (!strcmp(cmd, "reset") || !strcmp(cmd, "power_cut")) {
+            if (nf >= 3 && (cmd[0] == 'p' || strcmp(a1, "firmware"))) goto bad;
             it.kind = S_RESET;
-            it.arg = !strcmp(cmd, "power_cut");
+            it.arg = cmd[0] == 'p' ? 1 : nf >= 3 ? 2 : 0;
             add(sc, it);
         } else if (!strcmp(cmd, "quit")) {
             it.kind = S_QUIT;
@@ -717,9 +719,9 @@ static void run_item(script_t *sc, const sitem_t *it)
     }
     case S_QUIT: sc->quit = true; s->emu->stop = true; break;
     case S_RESET:
-        if (board_powered_off(b)) emu_log(s->emu, LOG_INFO, "script: %s ignored, the player is off", it->arg ? "power_cut" : "reset");
-        else if (it->arg) emu_request_power_cycle(s->emu, "script: power_cut");
-        else emu_request_reset(s->emu, "script: reset");
+        if (board_powered_off(b)) emu_log(s->emu, LOG_INFO, "script: %s ignored, the player is off", it->arg == 1 ? "power_cut" : "reset");
+        else if (it->arg == 1) emu_request_power_cycle(s->emu, "script: power_cut");
+        else emu_request_reset(s->emu, it->arg ? "script: a SYSRESETREQ" : "script: reset");
         break;
     case S_CHARGER:
         board_set_charge_done(b, it->arg);

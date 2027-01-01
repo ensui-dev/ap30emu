@@ -100,17 +100,11 @@ void cru_reset(soc_t *s)
 {
     cru_t *r = &s->cru;
     memset(r, 0, sizeof *r);
-    /* loader hand-off: PLL 48 MHz in normal mode (refdiv 1, fbdiv 32, postdiv 4 x 4), system core /1,
-     * APB /2 (platform.md § Boot handoff; core clock 48 MHz measured by T0) */
-    r->apll_con[0] = 0x4020;
-    r->apll_con[1] = 0x1101;
-    r->apll_con[2] = 0x1;
-    r->mode_con = 0x1;
+    /* system core /1, APB /2: the core runs at the PLL's 48 MHz after the loader (measured by T0); the PLL: loader_handoff */
     r->clksel[0] = 0x330;
     r->clksel[1] = 0x100;
     r->fracdiv[0] = r->fracdiv[1] = 0x0BB8EA60u;
     r->softrst[3] = 0x4;                         /* core B held */
     r->stclk[0] = r->stclk[1] = 1;
     r->glb_cnt_th = 0x64;
-    r->lock_at = 0;
 }

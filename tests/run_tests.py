@@ -974,6 +974,13 @@ class Power(unittest.TestCase):
         self.assertEqual(rc, 0, log)
         self.assertEqual(self.lines(log), ["00", "10", "20", "00", "10"], log)
 
+    def test_script_can_reset_as_the_firmware_does(self):
+        rc, log = run_script(POWER_CYCLES, "0.1s reset firmware\n0.2s reset\n", "0.3s")
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(self.lines(log), ["00", "10", "20"], log)
+        self.assertEqual(log.count("this reset leaves as they were: CRU GRF GPIO timers"), 1, log)
+        self.assertEqual(run_script(POWER_CYCLES, "0.1s reset now\n", "0.3s")[0], 1)
+
     def test_powered_off_ends_the_run(self):
         rc, log = run_script(POWER_CYCLES, "0.1s tap play\n", "0.5s")
         self.assertEqual(rc, 6, log)
@@ -1921,6 +1928,24 @@ class Breakpoints(unittest.TestCase):
                 self.assertIn("where the AP30 has no memory", p.stderr)
                 counts.add(re.search(r"coreA: .* (\d+) instructions", p.stderr).group(1))
             self.assertEqual(len(counts), 1)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class WarmReset(unittest.TestCase):
+    def test_what_a_reset_by_the_firmware_keeps(self):
+        # SYSRESETREQ: CRU (bits 0, 1), GRF (2, 3), GPIO (4), timers (5); the CRU's soft reset: GRF and GPIO. Bits 8-11: the loader's settings
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "warm.c"))))
+            for mode, want in (([], (0xF3F, 0xF1C)), (["--warm-reset", "no-gpio"], (0xF2F, 0xF0C)), (["--warm-reset", "clean"], (0xF00, 0xF00))):
+                p = subprocess.run([*EMU, img, "--headless", "--until", "100ms", "--watch", "0x03080000,0x03080004"] + mode,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                last = dict(re.findall(r"watch (0x0308000[04]): 0x\w+ -> (0x0001\w+)", p.stderr))
+                self.assertEqual(tuple(int(last.get("0x0308000%d" % k, "0"), 16) & 0xFFFF for k in (0, 4)), want, (mode, p.stderr[-3000:]))
+            p = subprocess.run([*EMU, img, "--headless", "--warm-reset", "no"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 1)
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")

@@ -152,6 +152,8 @@ static const char USAGE[] =
         "  --rom-write WHAT    what a store to the boot ROM (core A, 0 to 0x3FFF) does: ignore (default, as on the AP30;\n"
         "                      the log names it), fault (a bus error: finds stores through a null pointer) or\n"
         "                      stop (exit 3 with the registers)\n"
+        "  --warm-reset device|no-gpio|clean  after a reset by the firmware (SYSRESETREQ) the clock, pin and system settings and the\n"
+        "                      timers stay as they were: as on the AP30 (default), the GPIOs reset, or everything reset\n"
         "  --dwt on|off        the cores' data watchpoints: on (default, as on the AP30) or off (a chip without them)\n"
         "  --dwt-delay N       cycles from a buffered store to its watchpoint's exception (default 2, fitted to the AP30)\n"
         "  --late-bus-faults N cycles from a buffered store to its bus fault (default 5, fitted to the AP30), or off: at\n"
@@ -460,6 +462,7 @@ int main(int argc, char **argv)
     int log_level = LOG_INFO;
     const char *fw2_image = 0, *install = 0;
     uint8_t bus_hang = BUS_HANG_MEASURED;
+    int warm_reset = WARM_DEVICE;
     bool strict = false, rom_fault = false, rom_stop = false, no_dwt = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
@@ -707,6 +710,11 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--host-report")) host_report = true;
         else if (!strcmp(a, "--timing-report")) timing_report = true;
         else if (!strcmp(a, "--list-timings")) list_timings = true;
+        else if (!strcmp(a, "--warm-reset") && v) {
+            warm_reset = !strcmp(v, "device") ? WARM_DEVICE : !strcmp(v, "no-gpio") ? WARM_NO_GPIO : !strcmp(v, "clean") ? WARM_CLEAN : -1;
+            if (warm_reset < 0) return fail("--warm-reset: device, no-gpio or clean, not \"%s\"", v);
+            i++;
+        }
         else if (!strcmp(a, "--dwt") && v) {
             if (strcmp(v, "on") && strcmp(v, "off")) return fail("--dwt: on or off, not \"%s\"", v);
             no_dwt = !strcmp(v, "off");
@@ -824,6 +832,7 @@ bad:
     e->rom_stop = rom_stop;
     e->bus_hang = bus_hang;
     e->no_dwt = no_dwt;
+    e->warm_reset = (uint8_t)warm_reset;
     memcpy(e->tm, tm, sizeof tm);
     e->no_jit = no_jit;
     if (jit_hot) e->jit_hot = (unsigned)jit_hot;

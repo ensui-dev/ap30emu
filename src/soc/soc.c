@@ -422,6 +422,42 @@ void soc_coreb_reset(soc_t *s, bool hold)
 }
 
 /* ---- reset and boot -------------------------------------------------------------------------------------- */
+enum { KEEP_CRU = 1, KEEP_GRF = 2, KEEP_GPIO = 4, KEEP_TIMER = 8 };
+
+/* What a reset leaves as it was. SYSRESETREQ: the CRU and the GRF [measured on an AP30: MUNIX M13a's reboot found the USB as the
+ * firmware had left it; T34 read GRF_INTER_CON0 as 0, its reset value is 1], the timers [T34: TIMER1 went on counting], the GPIOs
+ * [inferred from those]. VECTRESET resets no more than the core. The CRU's global soft reset: GRF and GPIO [TRM ch3.4]. The
+ * watchdog's reset enters where the power-on reset does [TRM fig. 3-5]: nothing. The other blocks very likely keep their state over
+ * a SYSRESETREQ too, and core B and the DMA go on running; nobody has measured it, and here they are reset. */
+static unsigned kept(const emu_t *e)
+{
+    unsigned k = strstr(e->reset_why, "SYSRESETREQ") || strstr(e->reset_why, "VECTRESET") ? KEEP_CRU | KEEP_GRF | KEEP_GPIO | KEEP_TIMER :
+                 strstr(e->reset_why, "CRU global") ? KEEP_GRF | KEEP_GPIO : 0;
+    return e->warm_reset == WARM_CLEAN ? 0 : e->warm_reset == WARM_NO_GPIO ? k & ~(unsigned)KEEP_GPIO : k;
+}
+
+static void field(uint32_t *reg, uint32_t mask, uint32_t v) { *reg = (*reg & ~mask) | v; }
+
+/* what the boot loader sets on every boot, whatever was there before: the PLL for 48 MHz, the clocks of UART1 (24 MHz) and the
+ * SAR-ADC (/ 24), the pins of the internal flash, UART1's TX and POWERHOLD (its level: board_reset), the SAR-ADC's reference. No other pin
+ * or clock. Its UART1 settings and its time are not modelled. Core B held: an assumption after a SYSRESETREQ. */
+static void loader_handoff(soc_t *s)
+{
+    cru_t *r = &s->cru;
+    uint32_t *g = s->grf.reg;
+    r->apll_con[0] = 0x4020; r->apll_con[1] = 0x1101; r->apll_con[2] = 0x1;
+    r->mode_con = 0x1;
+    r->lock_at = 0;
+    r->softrst[3] |= 0x4;
+    field(&r->clksel[9], 0xFF, 0x40);
+    field(&r->clksel[6], 0xFF, 23);
+    field(&g[0x00 / 4], 0xFFFF, 0x5555);         /* GPIO0A, 0B, 1B3: eMMC */
+    field(&g[0x04 / 4], 0x3F, 0x15);
+    field(&g[0x24 / 4], 0xC0, 0x40);
+    field(&g[0x40 / 4], 0x3000, 0);              /* GPIO2A6: GPIO */
+    field(&g[0x48 / 4], 0x3, 1);                 /* GPIO2C0: UART1A TX */
+    g[0xCC / 4] = 0x57;                          /* GRF_VREF_CON */
+}
 static void reset_devices(soc_t *s, bool power_on)
 {
     emu_t *e = s->emu;
@@ -442,17 +478,15 @@ static void reset_devices(soc_t *s, bool power_on)
             ram_code_invalidate(rams[k], 0, rams[k]->size);
         }
     }
-    /* RAM keeps its contents across a system reset; the loader reloads the image. A SYSRESETREQ leaves the CRU as
-     * it was [inferred: the stock reboot puts CRU_CLKGATE0-9 / CRU_SOFTRST0-3 and the GRF iomux back to their reset
-     * values itself before it, and MUNIX M13a R2's reboot without that found no USB in the loader]; modelled only as
-     * the warning in soc_boot for a reboot to the loader with the USB off (TRM: clock gates 0x07 usbphy, 0x6A
-     * hclk_usbc; soft resets 0x00-0x02 OTG, PHY, global). The PHY's GRF controls likewise (whether a SYSRESETREQ
-     * resets the GRF is not known; the stock reboot does not rely on it): GRF_UOC_CON1 bit 0 USB_CTRL_SEL (the
-     * controller takes its UTMI suspend / opmode signals from the GRF, as a driver leaves them after suspending the
-     * PHY), GRF_UOC_CON2 bit 0 usbphy_commonon, GRF_USBPHY_CON6 bit 2 turn_off_diff_receiver (reset 1) [TRM ch4]. */
+    /* RAM keeps its contents across a system reset; the loader reloads the image. What else a reset keeps: see kept() */
+    unsigned keep = power_on ? 0 : kept(e);
     {
         const cru_t *r = &s->cru;
         const uint32_t *g = s->grf.reg;
+        /* a reboot to the loader with the USB off (the warning is in soc_boot). TRM: clock gates 0x07 usbphy, 0x6A hclk_usbc; soft
+         * resets 0x00-0x02 OTG, PHY, global. GRF_UOC_CON1 bit 0 USB_CTRL_SEL (the controller takes its UTMI suspend / opmode signals
+         * from the GRF, as a driver leaves them after suspending the PHY), GRF_UOC_CON2 bit 0 usbphy_commonon, GRF_USBPHY_CON6 bit 2
+         * turn_off_diff_receiver (reset 1) [TRM ch4] */
         bool sysreset = !power_on && strstr(e->reset_why, "SYSRESETREQ");
         s->usb_off_at_reset = 0;
         if (sysreset && (gated(r, 0x07) || gated(r, 0x6A) || held(r, 0x00) || held(r, 0x01) || held(r, 0x02)))
@@ -460,15 +494,19 @@ static void reset_devices(soc_t *s, bool power_on)
         if (sysreset && ((g[0xB4 / 4] & 1) || (g[0xB8 / 4] & 1) || !(g[0x98 / 4] & 4)))
             s->usb_off_at_reset |= 2;
     }
-    cru_reset(s);
+    if (!(keep & KEEP_CRU)) cru_reset(s);
+    if (!(keep & KEEP_GRF)) grf_reset(s);
+    loader_handoff(s);
     bus_clocks(s);
     soft_reset_holds(s);
     soc_highram_access(s);
-    grf_reset(s);
     pmu_reset(s, power_on);
-    timer_reset(s);
+    if (!(keep & KEEP_TIMER)) timer_reset(s);
     wdt_reset(s);
-    for (int i = 0; i < 3; i++) gpio_reset(&s->gpio[i]);
+    for (int i = 0; i < 3; i++) if (!(keep & KEEP_GPIO)) gpio_reset(&s->gpio[i]);
+    if (keep)
+        emu_log(e, LOG_INFO, "this reset leaves as they were:%s%s%s%s (--warm-reset)", keep & KEEP_CRU ? " CRU" : "", keep & KEEP_GRF ? " GRF" : "",
+                keep & KEEP_GPIO ? " GPIO" : "", keep & KEEP_TIMER ? " timers" : "");
     for (unsigned n = 0; n < 6; n++) uart_reset(s, n);
     saradc_reset(s);
     pwm_reset(s);

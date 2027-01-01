@@ -307,7 +307,6 @@ emu_time_t board_next_pass_end(board_t *b, emu_time_t t)
 void board_reset(board_t *b)
 {
     b->powered_off = false;
-    b->backlight_gpio = false;
     b->qcount = 0;
     b->pins_warned = false;
     for (int i = 0; i < 8; i++) b->soc->saradc.level[i] = 0;
@@ -325,7 +324,8 @@ void board_reset(board_t *b)
     g->dr |= 1u << POWERHOLD_PIN;
     g->ddr |= 1u << POWERHOLD_PIN;
     cs43198_power(&b->dac, g->dr & g->ddr & (1u << DAC_POWER_PIN));   /* unpowered at boot (M7a) */
-    bt_power(&b->bt, false, emu_now(b->soc->emu));   /* its enable is an input after a reset: off [inferred] */
+    bt_power(&b->bt, g->dr & g->ddr & (1u << BT_POWER_PIN), emu_now(b->soc->emu));   /* an input after a reset of the GPIOs: off [inferred] */
+    b->backlight_gpio = g->dr & g->ddr & (1u << BACKLIGHT_PIN);
 }
 
 void board_gpio_changed(board_t *b, unsigned bank, uint32_t changed, uint32_t levels, uint32_t ddr, emu_time_t t)

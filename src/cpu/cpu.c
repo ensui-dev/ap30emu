@@ -1232,6 +1232,7 @@ void cpu_reset(core_t *c, uint32_t vtor)
     c->fetch_size = 0;
     c->data_size = c->data2_size = 0;
     c->unalign_trp = false;
+    for (unsigned i = 0; i < IRQ_LINES; i++) if (c->irq_level[i]) c->pending[EXC_IRQ0 + i] = true;   /* a source still asks */
     uint32_t sp = 0, pc = 0;
     c->state = CORE_RUN;
     if (!cpu_read32(c, vtor, &sp) || !cpu_read32(c, vtor + 4, &pc)) {

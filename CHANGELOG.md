@@ -71,6 +71,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Changed
 
+* A reset by the firmware (SYSRESETREQ) no longer clears everything: as on an AP30, the clock settings (CRU), the pin and system settings
+  (GRF), the timers and the GPIOs stay as they were, and the boot loader sets only its own few. The CRU's global soft reset keeps GRF and
+  GPIOs. Firmware that relies on reset values after its own restart now fails here too. `--warm-reset clean` is the old behaviour;
+  `reset firmware` in an input script restarts any firmware this way.
 * A key's voltage settles as on the AP30 (MUNIX M5, M5B) and no longer jumps: up to 13 ms after a press it passes other keys' levels, and it needs up to 40 ms
   to come back. A session recorded before plays back as it was with `--set input.key_settle=0`.
 * A script that says `quit` runs until then when there is no `--until`; it ended after 10 s. Script lines with the same time run in the order
