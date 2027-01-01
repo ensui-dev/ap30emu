@@ -7,6 +7,25 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+### Added
+
+* `--loader FILE` runs a boot loader's own code at every start, as the player does, instead of the built-in hand-off: a dump of your own player's loader
+  area, or a loader you wrote. It sits in the emulated flash in five copies, and a damaged copy is passed over. With a player's loader, its serial output, its choice of
+  the firmware slot, its restarts and its USB mode (Right held at the start, with USB power) come from its code. `flash` uses the one already there
+  (`--emmc`, `--persist`), `[boot] loader` in the configuration sets it for every run. No loader comes with the emulator; without one nothing changes.
+
+### Changed
+
+* USB: the player learns that a packet was sent when it has left the cable, not as soon as it is written. Firmware that wasn't done with its own bookkeeping by then could
+  send a packet twice.
+* The built-in PC goes on when a device has no names to give, as a real one does.
+* The built-in hand-off leaves the internal flash's clock on the crystal (CRU_CLKSEL7), as measured on an AP30 (MUNIX M6a).
+* Save states from 0.4.0 don't load.
+
+### Fixed
+
+* The UART's shadow registers (such as SFE, which switches the FIFOs on) had no effect.
+
 ## [0.4.0] - 2027-01-01
 
 Tools to find out why a firmware fails, and times and restarts as on a real player.

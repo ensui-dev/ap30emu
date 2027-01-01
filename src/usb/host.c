@@ -36,6 +36,7 @@ typedef struct xfer {
     unsigned len, done;
     int stage;                                   /* control: 0 SETUP, 1 data, 2 status */
     bool data_in;
+    bool on_wire;                                /* an IN packet is being sent: the device learns of its success at the end */
     bool zlp, zlp_sent;                          /* bulk OUT: end a transfer of whole packets with a zero-length one */
     bool no_timeout;                             /* a client (USB/IP) times out on its own and unlinks */
     emu_time_t start;
@@ -150,7 +151,17 @@ static void transact(usbhost_t *h)
     usb_res_t r;
     unsigned n = 0, mps;
     emu_time_t cost = wire_ps(0);
-    bool next_stage = false, complete = false;
+    bool next_stage = false, complete = false, sent = x->on_wire;
+    if (!sent && (x->kind == X_BULK_IN || (x->kind == X_CTRL && x->stage && (x->stage == 1) == (x->data_in && x->len)))) {
+        int bytes = usbotg_in_ready(s, x->kind == X_CTRL ? 0 : x->ep);
+        if (bytes >= 0) {
+            x->on_wire = true;
+            h->waiting = false;
+            after(h, wire_ps((unsigned)bytes));
+            return;
+        }
+    }
+    x->on_wire = false;
     if (x->kind == X_CTRL) {
         mps = h->mps0;
         if (x->stage == 0) {
@@ -211,6 +222,7 @@ static void transact(usbhost_t *h)
         return;
     }
     h->waiting = false;
+    if (sent) cost = 0;                          /* spent already */
     if (complete) {
         at(h, emu_now(h->e) + cost);             /* the handshake ends after the packet */
         h->x.stage = 3;
@@ -489,6 +501,11 @@ static void next_string(usbhost_t *h)
 
 static void enum_next(usbhost_t *h, int res)
 {
+    if (res == R_STALL && (h->step == 6 || h->step == 8)) {   /* no texts, or not this one: a PC goes on without */
+        if (h->step == 6) { h->nstr = 3; LOGI(h, "no texts (the device refuses them)"); }
+        next_string(h);
+        return;
+    }
     if (res) {                                   /* as a PC does: reset the port and start over, a few times */
         LOGI(h, "enumeration step %d failed (%s)%s", h->step, res == R_STALL ? "STALL" : "no answer",
              h->enum_tries < 5 ? ": resetting the port" : ": given up");

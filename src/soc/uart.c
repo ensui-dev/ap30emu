@@ -174,6 +174,12 @@ static uint32_t uart_read(void *ctx, core_t *c, uint32_t off, int size)
                (u->rx.n >= depth(u) ? 16u : 0);
     case 0x80: return u->tx.n;
     case 0x84: return u->rx.n;
+    case 0x8C: return (u->mcr >> 1) & 1;
+    case 0x90: return (u->lcr >> 6) & 1;
+    case 0x94: return (u->fcr >> 3) & 1;
+    case 0x98: return u->fcr & 1;
+    case 0x9C: return (u->fcr >> 6) & 3;
+    case 0xA0: return (u->fcr >> 4) & 3;
     default: return 0;
     }
 }
@@ -190,6 +196,14 @@ static void tx_clear(uart_t *u)
     u->tx.n = 0;
     u->thre = true;
     if (u->quiet) u->quiet = u->shifting;
+}
+
+static void set_fcr(uart_t *u, uint32_t v)
+{
+    if ((v ^ u->fcr) & 1) v |= 6;                /* switching the FIFOs on or off empties both */
+    if (v & 2) rx_clear(u);
+    if (v & 4) tx_clear(u);
+    u->fcr = v & 0xF9;
 }
 
 static void uart_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
@@ -219,10 +233,7 @@ static void uart_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         u->ier = v & 0x8F;
         break;
     case 0x08:
-        if ((v ^ u->fcr) & 1) v |= 6;            /* switching the FIFOs on or off empties both */
-        if (v & 2) rx_clear(u);
-        if (v & 4) tx_clear(u);
-        u->fcr = v & 0xF9;
+        set_fcr(u, v);
         break;
     case 0x0C: u->lcr = v; break;
     case 0x10: u->mcr = v; break;
@@ -232,6 +243,13 @@ static void uart_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         if (v & 2) rx_clear(u);
         if (v & 4) tx_clear(u);
         break;
+    /* shadows: single fields of MCR, LCR and FCR, to write without the rest */
+    case 0x8C: u->mcr = (u->mcr & ~2u) | (v & 1) << 1; break;
+    case 0x90: u->lcr = (u->lcr & ~0x40u) | (v & 1) << 6; break;
+    case 0x94: set_fcr(u, (u->fcr & ~8u) | (v & 1) << 3); break;
+    case 0x98: set_fcr(u, (u->fcr & ~1u) | (v & 1)); break;
+    case 0x9C: set_fcr(u, (u->fcr & ~0xC0u) | (v & 3) << 6); break;
+    case 0xA0: set_fcr(u, (u->fcr & ~0x30u) | (v & 3) << 4); break;
     default: return;
     }
     update_irq(u);

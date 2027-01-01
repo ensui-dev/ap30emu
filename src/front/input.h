@@ -30,6 +30,7 @@ typedef struct config {
     bool vbus, hp35, hp44, microsd;
     char tm_preset[128], tm_set[TOML_MAX_ITEMS][TOML_ITEM];   /* [timing] */
     int tm_n;
+    char loader[1024];                           /* [boot] loader: a file, "flash", or empty */
     int dac_hp;                                  /* dac_hp_detect: -1 none, 0 = 3.5 mm, 1 = 4.4 mm */
 } config_t;
 

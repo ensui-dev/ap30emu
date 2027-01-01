@@ -23,6 +23,8 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 # the emulator: build/ap30emu, or the command in $AP30EMU (e.g. "qemu-aarch64-static /path/ap30emu" to run
 # another host's build); a list, so call sites use [*EMU, ...]
+for _v in ("XDG_CONFIG_HOME", "APPDATA"):      # not with the settings of whoever runs this
+    os.environ[_v] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-configuration")
 EMU = shlex.split(os.environ["AP30EMU"]) if os.environ.get("AP30EMU") else [os.path.join(HERE, "..", "build", "ap30emu")]
 HAVE_EMU = bool(os.environ.get("AP30EMU")) or os.path.exists(EMU[0])
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))

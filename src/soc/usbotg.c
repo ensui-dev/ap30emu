@@ -717,6 +717,19 @@ usb_res_t usbotg_out(soc_t *s, unsigned ep, const uint8_t *data, unsigned len)
     return USB_ACK;
 }
 
+/* the size of the packet an IN token would get now, -1: none */
+int usbotg_in_ready(soc_t *s, unsigned ep)
+{
+    usbotg_t *u = &g_usb;
+    (void)s;
+    if (!u->enumerated || ep >= NEP) return -1;
+    const usb_ep_t *e = &u->in[ep];
+    if (!(e->ctl & EP_ENA) || (e->ctl & (EP_NAKSTS | EP_STALL)) || u->ginnak || !tsiz_pkts(ep, true, e->tsiz)) return -1;
+    unsigned xfer = tsiz_xfer(ep, e->tsiz), mps = ep_mps(u, ep, true), n = xfer < mps ? xfer : mps, words = (n + 3) / 4, f = ep_fifo(u, ep);
+    if (f == 0 && words && u->tx_n[0] && u->tx_ep[u->tx_head[0]] != ep) return -1;
+    return (f == 0 ? u->np_words[ep] : u->tx_n[f]) < words ? -1 : (int)n;
+}
+
 usb_res_t usbotg_in(soc_t *s, unsigned ep, uint8_t *buf, unsigned max, unsigned *len)
 {
     usbotg_t *u = &g_usb;

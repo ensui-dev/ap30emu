@@ -173,6 +173,19 @@ int config_load(config_t *c, const char *path, bool optional, char *err, int err
             else if (!strcmp(en->key, "dac_hp_detect") && en->type == 's' && config_dac_hp(en->str) > -2)
                 c->dac_hp = config_dac_hp(en->str);
             else goto unknown;
+        } else if (!strcmp(en->table, "boot")) {     /* loader = "FILE" (from this file's folder), "flash" or "builtin" */
+            if (strcmp(en->key, "loader") || en->type != 's') goto unknown;
+            const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+            const char *back = strrchr(path, '\\');
+            if (back && (!slash || back > slash)) slash = back;
+            bool whole = en->str[0] == '/' || en->str[0] == '\\' || (en->str[0] && en->str[1] == ':');
+#else
+            bool whole = en->str[0] == '/';
+#endif
+            bool word = !strcmp(en->str, "flash") || !strcmp(en->str, "builtin");
+            int dir = whole || word || !slash ? 0 : (int)(slash - path + 1);
+            snprintf(c->loader, sizeof c->loader, "%.*s%s", dir, path, en->str);
         } else if (!strcmp(en->table, "timing")) {   /* preset = "slow-card", set = ["storage.microsd.write=2ms"] */
             char why[200];
             uint64_t scratch[TM_COUNT];
@@ -211,6 +224,8 @@ void config_write(const config_t *c, FILE *f)
     }
     fprintf(f, "\n[window]\nzoom = %u\nmask = %s\nlines = %s\nspeed_percent = %d\n", c->zoom, c->mask ? "true" : "false",
             c->lines ? "true" : "false", (int)(c->speed * 100));
+    if (*c->loader) fprintf(f, "\n[boot]\nloader = \"%s\"\n", c->loader);
+    else fprintf(f, "\n# [boot]\n# loader = \"FILE\"    # run this boot loader at every start, as --loader does\n");
     fprintf(f, "\n[board]\nbattery_mv = %u\nvbus = %s\nheadphone_35 = %s\nheadphone_44 = %s\nmicrosd = %s\n",
             c->battery_mv, c->vbus ? "true" : "false", c->hp35 ? "true" : "false", c->hp44 ? "true" : "false",
             c->microsd ? "true" : "false");

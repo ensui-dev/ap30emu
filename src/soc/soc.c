@@ -10,6 +10,7 @@
 #include "soc.h"
 #include "../state.h"
 #include "../loader/rkfw.h"
+#include "../loader/idb.h"
 #include "../board/board.h"
 #include "../storage/layout.h"
 #include "../storage/sdcard.h"
@@ -445,9 +446,18 @@ static void loader_handoff(soc_t *s)
 {
     cru_t *r = &s->cru;
     uint32_t *g = s->grf.reg;
+    /* the PLL at 48 MHz: with the real loader, stage A's work (loader/idb.c); it does the rest itself */
     r->apll_con[0] = 0x4020; r->apll_con[1] = 0x1101; r->apll_con[2] = 0x1;
     r->mode_con = 0x1;
     r->lock_at = 0;
+    if (s->run_loader) {
+        /* the boot ROM has just tried the SPI flash and read the loader from the internal flash: both controllers run [inferred] */
+        r->gate[6] &= ~(1u << 0xC | 1u << 0xF);
+        r->softrst[1] &= ~(1u << 9);
+        return;
+    }
+    r->clksel[7] |= 0x8000;                      /* eMMC from the crystal [measured: MUNIX M6a]; the real loader does both */
+    r->clksel[10] |= 0x8000;
     r->softrst[3] |= 0x4;
     field(&r->clksel[9], 0xFF, 0x40);
     field(&r->clksel[6], 0xFF, 23);
@@ -508,7 +518,7 @@ static void reset_devices(soc_t *s, bool power_on)
         emu_log(e, LOG_INFO, "this reset leaves as they were:%s%s%s%s (--warm-reset)", keep & KEEP_CRU ? " CRU" : "", keep & KEEP_GRF ? " GRF" : "",
                 keep & KEEP_GPIO ? " GPIO" : "", keep & KEEP_TIMER ? " timers" : "");
     for (unsigned n = 0; n < 6; n++) uart_reset(s, n);
-    uart_loader(s, TM_USE(e, LOADER_UART));
+    if (!s->run_loader) uart_loader(s, TM_USE(e, LOADER_UART));
     saradc_reset(s);
     pwm_reset(s);
     vop_reset(s);
@@ -680,6 +690,14 @@ bool soc_boot(soc_t *s)
      * is present and powers down when the cable is pulled; the panel keeps its last picture unless the backlight
      * was switched off first [measured: MUNIX M13a]. 0x18EF = one more start in that mode. */
     uint32_t mark = s->pmu.reg[0x4C / 4] & 0xFFFF;
+    if (s->run_loader && mark != 0x18BF) {
+        if (s->fw2_first) { s->pmu.reg[0x4C / 4] = 0x18CF; s->fw2_first = false; }
+        if (idb_start(s)) return e->core[0].state == CORE_RUN;
+        emu_log(e, LOG_ERR, "boot ROM: no good copy of the loader on the internal flash: a player goes into MaskROM USB mode here");
+        e->stop = true;
+        e->exit_code = 2;
+        return false;
+    }
     if (mark == 0x18AF && s->usb_off_at_reset)
         emu_hwwarn(e, "loader-usb-off", "reboot to the loader with the USB off:%s%s the loader would find its USB dead "
                    "(put them back to their reset values first, as the stock reboot does) [inferred]",
@@ -729,6 +747,7 @@ void soc_state(st_t *st, soc_t *s)
     st_bytes(st, "card present", s->card_present, sizeof s->card_present);
     st_bytes(st, "coreb noted", &s->noted_coreb_cycle, sizeof s->noted_coreb_cycle);
     st_bytes(st, "boot slot", &s->boot_slot, sizeof s->boot_slot);
+    st_bytes(st, "loader", &s->run_loader, sizeof s->run_loader);
     if (st->load) { soft_reset_holds(s); bus_clocks(s); }
     if (st->load) soc_cross_costs(s);            /* the regions' costs follow the restored clocks and wait states */
 }

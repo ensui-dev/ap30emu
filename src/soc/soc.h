@@ -151,6 +151,7 @@ typedef struct soc {
     uint8_t *image;                              /* RKnanoFW image (whole file) */
     size_t image_size;
     unsigned boot_slot;                          /* 1 = FW1, 2 = FW2 */
+    bool run_loader;                             /* the boot loader's own code runs, from the internal flash (loader/idb.c) */
     bool boot_flash;                             /* the loader reads FW1 / FW2 on the internal flash, else it takes image */
     bool fw2_first;                              /* --fw2: the first start is FW2's */
 } soc_t;

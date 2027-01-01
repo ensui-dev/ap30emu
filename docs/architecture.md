@@ -38,7 +38,7 @@ src/soc/      cru grf pmu timer wdt gpio pwm saradc mailbox vop dmac mmc i2c i2s
 src/board/    ap30: panel controller, key ladder, power key, wheel encoder, VBUS / headphone / card detect,
               CS43198, SD-NAND and microSD cards, battery
 src/loader/   high-level loader: RKnanoFW checks (magic, header copy), stage3 records, handoff state, PMU_SYS_REG3
-              slot marker, FW1 / FW2 choice; the vendor boot loader is never run
+              slot marker, FW1 / FW2 choice; idb.c: the mask ROM's step for --loader
 src/storage/  block backends: read-only base + copy-on-write overlay; eMMC layout builder (.IMG + FAT volume)
 src/front/    SDL3 window (zoom, backlight, overlays, key help), audio sink; headless front end
 src/util/     TOML subset parser, PNG / WAV writers, trace log (all own code)
@@ -1046,3 +1046,12 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
   states leave them out. A core's idle time is what emu_run and emu_core_woken add to a core that isn't executing. A key is timed from its event
   to the end of the first panel refresh with another picture; one that the next key overtakes is left out, since the change can't be assigned.
   Checked: the loads against --profile samples at each core's clock, the gaps against the I2S log. Test: Report.
+* The boot loader's own code (src/loader/idb.c, `--loader`): the emulator does the mask ROM's part and runs the rest. Sources: the public AP30 documentation
+  (firmware/boot_loader.md; hardware/soc_rknanod.md, "Boot ROM and boot sources"): five copies from sector 0x40 on, 0x400 apart; RC4 per sector with
+  Rockchip's published key; the main loader's place from the header's table at +0x38; it runs at 0x03000000; the ROM leaves 48 (MHz), 2 (internal flash) and the copy's sector at
+  0x03050000. Stage A is not run, its effect (PLL at 48 MHz) is set. The controllers the ROM has just used (eMMC, SFC) are clocked and out of reset
+  [inferred]. Not modelled: the ROM's own time, its RK26 tag check, other boot sources, MaskROM USB mode. The reset code then skips loader_handoff()'s other settings and uart_loader().
+  Compared with what a player's loader does on a real device (same page): USB identity, commands, and that after a button entry the first reset leads back to
+  USB mode and the second into the firmware. Tests: class Loader; with $AP30_LOADER (a dump, never part of this repository) also a player's own.
+* USB IN packets (src/usb/host.c): the transfer-complete interrupt comes after the packet's time on the wire. It came at once, and a loader that sends 8 KiB at a time sent the
+  first packet twice, which it doesn't on a player.

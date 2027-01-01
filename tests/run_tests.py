@@ -30,6 +30,8 @@ import zlib  # noqa: E402
 
 # the emulator: build/ap30emu, or the command in $AP30EMU (e.g. "qemu-aarch64-static /path/ap30emu" to run
 # another host's build); a list, so call sites use [*EMU, ...]
+for _v in ("XDG_CONFIG_HOME", "APPDATA"):      # not with the settings of whoever runs this
+    os.environ[_v] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-configuration")
 EMU = shlex.split(os.environ["AP30EMU"]) if os.environ.get("AP30EMU") else [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "ap30emu")]
 HAVE_EMU = bool(os.environ.get("AP30EMU")) or os.path.exists(EMU[0])
 
@@ -2844,6 +2846,179 @@ class Symbols(unittest.TestCase):
         rc, log = self.run_emu("--symbols", absent, "--trace-pc", "0x0305002a")
         self.assertGreater(log.count(" at 0x0305002a "), 20000)
         self.assertLess(time.monotonic() - t, 20)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "arm-none-eabi-binutils or build/ap30emu missing")
+class Loader(unittest.TestCase):
+    """--loader: the boot ROM starts the code in the flash's loader area, at every start; a damaged copy is passed over"""
+    SRC = """.syntax unified
+.cpu cortex-m3
+.thumb
+.text
+.word 0x03090000
+.word go + 1
+go: ldr r5, =0x400B0000
+  movs r0, #'%s'
+  str r0, [r5]
+  ldr r1, =0x5002004C
+  ldr r2, [r1]
+  ldr r3, =0x18CF
+  uxth r2, r2
+  cmp r2, r3
+  ite eq
+  moveq r0, #'2'
+  movne r0, #'1'
+  str r0, [r5]
+  movs r0, #10
+  str r0, [r5]
+  cmp r2, r3
+  beq .
+  str r3, [r1]
+  ldr r0, =3000
+1: subs r0, #1
+  bne 1b
+  ldr r0, =0xE000ED0C
+  ldr r1, =0x05FA0004
+  str r1, [r0]
+  b .
+.ltorg
+"""
+
+    def test_loader(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw, code, out, bad, none = (os.path.join(d, n) for n in ("fw", "code", "out", "bad", "none"))
+            with open(fw, "wb") as f:
+                f.write(mkfw.image("  b .\n"))
+            with open(code, "wb") as f:
+                f.write(mkfw.assemble_at(self.SRC % "L", 0x03000000))
+            def go(*a):
+                p = subprocess.run([*EMU, fw, "--headless", "--until", "0.05s", *a], capture_output=True, text=True, timeout=120)
+                return p.returncode, re.findall(r"uart1> (\w+)", p.stderr), p.stderr
+            rc, said, log = go("--loader", code, "--export-emmc", out)
+            self.assertEqual((rc, said), (0, ["L1", "L2"]), log)      # it runs again after its own soft reset
+            self.assertEqual(go("--loader", code, "--fw2")[1], ["L2"])
+            self.assertEqual(go("--loader", "builtin")[1], [])
+            self.assertEqual(go("--emmc", out, "--loader", "flash")[1], ["L1", "L2"])
+            with open(out, "r+b") as f:                               # the first copy is damaged: the second starts
+                f.seek(0x40 * 512)
+                f.write(b"\xff" * 512)
+            rc, said, log = go("--emmc", out, "--loader", "flash")
+            self.assertEqual(said, ["L1", "L2"])
+            self.assertIn("copy 1", log)
+            with open(out, "r+b") as f:
+                for k in range(5):
+                    f.seek((0x40 + 0x400 * k) * 512)
+                    f.write(b"\xff" * 512)
+            rc, said, log = go("--emmc", out, "--loader", "flash")
+            self.assertEqual((rc, said), (2, []))
+            self.assertIn("no good copy of the loader", log)
+            cfg, st, again = (os.path.join(d, n) for n in ("c.toml", "st", "again"))
+            with open(cfg, "w") as f:
+                f.write('[boot]\nloader = "code"\n')                  # from the configuration's own folder
+            with open(again, "w") as f:
+                f.write("60ms reset firmware\n")
+            self.assertEqual(go("--config", cfg, "--save-state", "40ms:" + st)[1], ["L1", "L2"])
+            self.assertEqual(go("--config", cfg, "--loader", "builtin")[1], [])
+            rc, said, log = go("--load-state", st, "--input", again, "--until", "0.1s")
+            self.assertEqual((rc, said), (0, ["L2"]), log)            # a saved state brings its loader
+            self.assertEqual(go("--load-state", st, "--loader", "flash")[0], 1)
+            with open(bad, "wb") as f:
+                f.write(b"no loader" * 100)
+            for name in (bad, none):
+                rc, _, log = go("--loader", name)
+                self.assertEqual(rc, 1)
+                self.assertIn("--loader", log)
+
+    @unittest.skipUnless(os.environ.get("AP30_LOADER"), "AP30_LOADER (a dump of a player's loader area) not set")
+    def test_players_own(self):
+        """the loader of a real player, from a dump that stays outside: starts, starts again, and its USB mode answers a PC"""
+        with tempfile.TemporaryDirectory() as d:
+            fw, keys = os.path.join(d, "fw"), os.path.join(d, "keys")
+            with open(fw, "wb") as f:
+                f.write(mkfw.image("  b .\n"))
+            def go(script, *a):
+                with open(keys, "w") as f:
+                    f.write(script)
+                p = subprocess.run([*EMU, fw, "--headless", "--loader", os.environ["AP30_LOADER"], "--input", keys, *a],
+                                   capture_output=True, text=True, timeout=120)
+                return p.stderr
+            log = go("1s reset firmware\n", "--until", "2s")
+            self.assertEqual(len(re.findall(r"uart1> Start system", log)), 2)
+            self.assertEqual(len(re.findall(r"uart1> CpuFreq=48 MHZ", log)), 2)
+            self.assertNotIn("HARDWARE", log)
+            log = go("0s press right\n", "--until", "2s", "--vbus", "--usb", "pc")
+            self.assertNotIn("Start system", log)
+            self.assertIn("FW upgrade mode", log)
+            self.assertIn("2207:262d", log)
+            self.assertRegex(log, r"usb host: configured")
+
+    @unittest.skipUnless(os.environ.get("AP30_LOADER"), "AP30_LOADER (a dump of a player's loader area) not set")
+    def test_players_own_over_usb(self):
+        """the answers a real player's loader gives (hidizs-ap30-docs, firmware/boot_loader.md, "Commands seen to work")"""
+        with tempfile.TemporaryDirectory() as d:
+            fw, keys = os.path.join(d, "fw"), os.path.join(d, "keys")
+            with open(fw, "wb") as f:
+                f.write(mkfw.image("  b .\n"))
+            with open(keys, "w") as f:
+                f.write("0s press right\n900ms release right\n")
+            p, port, lines = emu_with_usbip(fw, ["--vbus", "--loader", os.environ["AP30_LOADER"], "--input", keys])
+            try:
+                c = UsbIpClient(port)
+                self.assertEqual(c.devlist()[0][1:], (0x2207, 0x262D, [b"\xff\x06\x05"]))
+                c.s.close()
+
+                def attach():
+                    c = UsbIpClient(port)
+                    self.assertEqual(c.attach(), 0)
+                    self.assertEqual(c.xfer(0, 0, 0, bytes([0, 9, 1, 0, 0, 0, 0, 0]))[0], 0)
+                    return c
+
+                def wait_for(text, times):
+                    deadline = time.time() + 20
+                    while time.time() < deadline and sum(text in x for x in lines) < times:
+                        time.sleep(0.02)
+                    self.assertEqual(sum(text in x for x in lines), times, "".join(lines[-15:]))
+                c = attach()
+
+                def cmd(op, length, lba=0, n=0, data=b""):
+                    cb = struct.pack(">BBIBHB", op, 0, lba, 0, n, 0)
+                    cbw = struct.pack("<IIIBBB", 0x43425355, c.seq + 1, length, 0 if data else 0x80, 0, 10) + cb.ljust(16, b"\0")
+                    self.assertEqual(c.xfer(1, 0, 31, data=cbw)[0], 0)
+                    got = b""
+                    if data:
+                        self.assertEqual(c.xfer(1, 0, length, data=data)[0], 0)
+                    elif length:
+                        got = c.xfer(1, 1, length)[1]
+                        if len(got) == 13 and got[:4] == b"USBS":      # only its status: refused
+                            return None
+                    csw = c.xfer(1, 1, 13)[1]
+                    self.assertEqual((csw[:4], csw[12]), (b"USBS", 0))
+                    return got
+                cmd(0x00, 0)
+                self.assertEqual(cmd(0x01, 5)[:4], b"EMMC")
+                self.assertEqual(cmd(0x1B, 16)[:4], b"C262")          # the player had USBC behind it: probably left in the buffer
+                self.assertIsNone(cmd(0xAA, 64))
+                with open(fw, "rb") as f:
+                    im = f.read(16 * 512).ljust(16 * 512, b"\0")
+                self.assertEqual(cmd(0x14, 16 * 512, 0, 16), im)
+                self.assertEqual(cmd(0x04, 528, 0x1FC0, 1)[:512], im[:512])
+                block = bytes(range(256)) * 32
+                cmd(0x15, len(block), 0xF100, 16, block)
+                self.assertEqual(cmd(0x14, len(block), 0xF100, 16), block)
+                # measured: after the button the first reset leads back here, the next one into the firmware
+                for text, times in (("ready to attach", 2), ("Start system", 1)):
+                    try:
+                        cmd(0xFF, 0)
+                    except (EOFError, ConnectionError, AssertionError):
+                        pass
+                    wait_for(text, times)
+                    c.s.close()
+                    if "attach" in text:
+                        self.assertFalse(any("Start system" in x for x in lines))
+                        c = attach()
+            finally:
+                p.kill()
+                p.wait()
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")

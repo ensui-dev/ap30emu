@@ -31,6 +31,7 @@ void usbotg_detach(struct soc *s);
 usb_res_t usbotg_setup(struct soc *s, const uint8_t pkt[8]);
 usb_res_t usbotg_out(struct soc *s, unsigned ep, const uint8_t *data, unsigned len);
 /* IN: up to max bytes into buf; *len = the packet's length on ACK */
+int usbotg_in_ready(soc_t *s, unsigned ep);      /* size of the packet an IN token would get, -1: none */
 usb_res_t usbotg_in(struct soc *s, unsigned ep, uint8_t *buf, unsigned max, unsigned *len);
 /* max packet size the firmware set for an endpoint (0 = not active) */
 unsigned usbotg_mps(struct soc *s, unsigned ep, bool in);

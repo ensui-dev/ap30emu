@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "emu_int.h"
+#include "loader/idb.h"
 #include "soc/soc.h"
 #include "board/board.h"
 #include "board/btmodule.h"
@@ -45,6 +46,9 @@ static const char USAGE[] =
         "                      no limit in the window)\n"
         "  --fw2               the first start is from FW2 (PMU_SYS_REG3 marker 0x18CF)\n"
         "  --fw2-image FILE    another firmware image in FW2 (default: the same one in both slots)\n"
+        "  --loader FILE       run a boot loader's own code at every start instead of the built-in hand-off: a dump of the flash's\n"
+        "                      loader area, or code linked at 0x03000000; `flash`: the one already there (--emmc, --persist);\n"
+        "                      `builtin`: the hand-off (default)\n"
         "  --install FILE      put another firmware image over FW1 before the start, as an installation does, and start it:\n"
         "                      settings and files on the internal flash stay (use with --persist or --emmc; with --persist\n"
         "                      it stays installed: keep giving the first image, without --install)\n"
@@ -434,12 +438,14 @@ static void session_head(char *o, size_t n, int argc, char **argv, const config_
     k += quoted(o + k, n - k, t);
     k += (size_t)snprintf(o + k, n - k, " --battery %u%s%s%s%s", c->battery_mv, c->vbus ? " --vbus" : "", c->hp35 ? " --headphone-35" : "",
                           c->hp44 ? " --headphone-44" : "", c->microsd ? " --microsd" : "");
+    if (*c->loader) { k += (size_t)snprintf(o + k, n - k, " --loader"); k += quoted(o + k, n - k, c->loader); }
     if (c->dac_hp >= 0) k += (size_t)snprintf(o + k, n - k, " --dac-hp-detect %s", c->dac_hp ? "4.4" : "3.5");
     if (*c->tm_preset) { k += (size_t)snprintf(o + k, n - k, " --timing"); k += quoted(o + k, n - k, c->tm_preset); }
     for (int i = 0; i < c->tm_n && k + 300 < n; i++) { k += (size_t)snprintf(o + k, n - k, " --set"); k += quoted(o + k, n - k, c->tm_set[i]); }
     bool persist = false, usbip = false;
     for (int i = 1; i < argc && k + 300 < n; i++) {
-        static const char *const with[] = { "--record", "--rtc", "--battery", "--zoom", "--speed", "--config", "--gdb", "--log", "--state" };
+        static const char *const with[] = { "--record", "--rtc", "--battery", "--zoom", "--speed", "--config", "--gdb", "--log", "--state",
+                                            "--loader" };
         static const char *const alone[] = { "--gdb-wait", "-S", "-s", "--mask", "--lines", "--no-audio", "--vbus", "--headphone-35", "--headphone-44",
                                              "--microsd" };
         bool skip = false;
@@ -465,6 +471,7 @@ int main(int argc, char **argv)
     const char *fw2_image = 0, *install = 0;
     uint8_t bus_hang = BUS_HANG_WATCHDOG;
     int warm_reset = WARM_DEVICE;
+    const char *loader = 0;
     bool strict = false, rom_fault = false, rom_stop = false, no_dwt = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
     unsigned battery = 0, zoom = 0;
     int dac_hp = -2;                             /* -2: not given */
@@ -565,6 +572,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--export-sd") && v) { export_path[0] = v; i++; }
         else if (!strcmp(a, "--export-emmc") && v) { export_path[1] = v; i++; }
         else if (!strcmp(a, "--persist") && v) { persist = v; i++; }
+        else if (!strcmp(a, "--loader") && v) { loader = v; i++; }
         else if (!strcmp(a, "--write-log") && v) { write_log = v; i++; }
         else if (!strcmp(a, "--sd-write-abort") && v) {
             if (strcmp(v, "keep") && strcmp(v, "lose")) return fail("--sd-write-abort: keep or lose, not \"%s\"", v);
@@ -801,6 +809,7 @@ bad:
     if (hp44) cfg.hp44 = true;
     if (microsd) cfg.microsd = true;
     if (dac_hp > -2) cfg.dac_hp = dac_hp;
+    if (loader) snprintf(cfg.loader, sizeof cfg.loader, "%s", loader);
     if (print_config) { config_write(&cfg, stdout); return 0; }
     /* timings: the AP30's, the configuration's, the presets, then --set and the options that are short for it */
     uint64_t tm[TM_COUNT];
@@ -859,6 +868,11 @@ bad:
     s->boot_slot = fw2 ? 2 : 1;
     s->boot_flash = !emmc_path || install;                  /* a dump's slots need not hold the image given */
     s->fw2_first = fw2;
+    if (loader && load_path) return fail("--loader is for a start; a saved state brings its own loader, or none (--load-state)");
+    loader = load_path || !*cfg.loader || !strcmp(cfg.loader, "builtin") ? 0 : cfg.loader;
+    s->run_loader = loader != 0;
+    if (loader && emmc_path && !install)
+        emu_log(e, LOG_INFO, "boot ROM: the loader starts the firmware in the dump's slots, not %s", image);
 
     /* storage: internal SD-NAND and the microSD card, copy-on-write over read-only bases */
     char derr[300], cowpath[2][600] = { "", "" };
@@ -925,6 +939,13 @@ bad:
             if (lr < 0) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
             if (lr > 0) emu_log(e, LOG_INFO, "%s: %llu KiB of earlier writes loaded from %s", disk_name(disks[k]),
                                 (unsigned long long)(disk_overlay_bytes(disks[k]) >> 10), cowpath[k]);
+        }
+        if (k && loader && strcmp(loader, "flash")) {
+            size_t n;
+            uint8_t *f = read_file(loader, &n);
+            if (!f) return fail("cannot read the boot loader '%s' (--loader): %s", loader, strerror(errno));
+            if (!idb_install(disks[1], f, n, derr, sizeof derr)) return fail("--loader: '%s': %s", loader, derr);
+            free(f);
         }
         if (k && install) {                      /* into the overlay: neither the dump nor the image given changes */
             size_t n = 0;
