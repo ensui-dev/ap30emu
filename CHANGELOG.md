@@ -12,6 +12,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * The cores' data watchpoints (DWT) and the DebugMonitor exception, as measured on an AP30 (MUNIX T32): four comparators for
   loads, stores or instructions, on ranges of up to 32 KiB. Firmware can use them to notice stores through a null pointer,
   which the chip itself ignores. Core B is taken to have the same unit. `--dwt off` gives a chip without it.
+* The cores' breakpoint unit (FPB, 0xE0002000) and the ROM table that lists the debug units: firmware that writes to the unit
+  no longer faults. Breakpoints raise DebugMonitor; remapping leads to addresses without memory on the AP30 and only gives a
+  warning. That the unit is there was measured (MUNIX T34), its eight comparators are inferred.
 * `--rom-write stop` ends the run (exit 3) with the registers at the first store to the boot ROM, for any firmware.
 * The player's timings are in one table. `--list-timings` prints them with how well each is known; `--set NAME=VALUE` changes one or
   a group (`--set storage.microsd.write=20ms`, `--set storage=x2`), `--timing` takes a preset (`ideal`, `slow-card`, `flash-pauses`),

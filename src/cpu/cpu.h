@@ -47,6 +47,7 @@
 #define DFSR_DWTTRAP     (1u << 2)
 #define DEMCR_MON_EN     (1u << 16)
 #define DWT_COMPS        4
+#define FPB_COMPS        8
 
 typedef enum { CORE_RUN, CORE_SLEEP, CORE_HELD, CORE_LOCKUP, CORE_STALL } core_state_t;
 
@@ -82,6 +83,10 @@ struct core {
     /* data watchpoints (dwt.c); a bit per comparator that watches loads, stores, instructions */
     struct { uint32_t comp, mask, fn; } dwt[DWT_COMPS];
     uint8_t dwt_rd, dwt_wr, dwt_pc, dwt_said;
+    /* breakpoints (fpb.c); a bit per comparator that is on */
+    uint32_t fpb_comp[FPB_COMPS], fpb_remap;
+    bool fpb_enable;
+    uint8_t fpb_on;
     /* events behind their instruction (LATE_*): a bit each; << 4: noted by the instruction under way, no date yet */
     uint8_t late;
     uint32_t late_delay[2];
@@ -213,6 +218,10 @@ device_t *scs_device(core_t *c);
 
 /* Data Watchpoint and Trace unit (0xE0001000), one per core. */
 device_t *dwt_device(core_t *c);
+
+/* Flash Patch and Breakpoint unit (0xE0002000) and the table of debug units (0xE00FF000), one each per core. */
+device_t *fpb_device(core_t *c);
+device_t *romtable_device(core_t *c);
 
 /* memory helpers used by devices that act on a core (e.g. loaders, debuggers) */
 bool cpu_read32(core_t *c, uint32_t addr, uint32_t *v);

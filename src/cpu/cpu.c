@@ -1221,6 +1221,7 @@ void cpu_reset(core_t *c, uint32_t vtor)
     c->aircr_prigroup = 0; c->scr = 0; c->ccr = CCR_STKALIGN; c->shcsr = 0;
     c->cfsr = c->hfsr = c->mmfar = c->bfar = c->actlr = 0;
     dwt_reset(c);
+    fpb_reset(c);
     c->syst_csr = 0; c->syst_rvr = 0; c->syst_cvr = 0; c->syst_base_time = now; c->syst_frac = 0;
     c->ls_end = UINT64_MAX; c->ls_kind = LS_STORE; c->ls_rt = 0xFF; c->apb_busy = 0;
     c->excl_valid = false;
@@ -1248,11 +1249,28 @@ void cpu_reset(core_t *c, uint32_t vtor)
     fetch_reset(c);
 }
 
+/* a breakpoint of the FPB: DebugMonitor comes before the instruction, which is then its return address. Without the monitor, or
+ * at a priority it can't interrupt, the instruction is executed: the architecture leaves that to the chip, not measured */
+static bool fpb_break(core_t *c, uint32_t pc)
+{
+    c->insn_pc = pc;
+    if (!(c->demcr & DEMCR_MON_EN) || exc_group(c, EXC_DEBUGMON) >= exec_priority(c, false)) {
+        emu_hwwarn(c->emu, "fpb-no-monitor", "%s: breakpoint at 0x%08x while DebugMonitor is off or can't interrupt: passed over here; "
+                   "what the AP30 does isn't known", c->name, pc);
+        return false;
+    }
+    c->dfsr |= DFSR_BKPT;
+    c->stall += exc_entry_cycles(c);
+    exc_entry(c, EXC_DEBUGMON, pc);
+    return true;
+}
+
 /* one instruction, its cycles added */
 static void single(core_t *c)
 {
     uint32_t pc = c->r[15];
     c->stall = 0;
+    if (c->fpb_on && fpb_hit(c, pc) && fpb_break(c, pc)) { c->cycles += c->stall; return; }
     unsigned n = exec_one(c);
     c->cycles += (n ? n : 1) + c->stall;
     if (c->dwt_pc) dwt_insn(c, pc);
@@ -1335,7 +1353,7 @@ void cpu_run(core_t *c, emu_time_t until)
             if (one) c->dbg |= DBG_HALT;
             continue;
         }
-        if (c->late | c->dwt_pc) { single(c); continue; }   /* an event on its way, or a watched instruction address */
+        if (c->late | c->dwt_pc | c->fpb_on) { single(c); continue; }   /* an event on its way, a watched instruction address, a breakpoint */
         if (c->ntrace) {                         /* debugging: one instruction at a time, check the PC */
             uint64_t t2 = c->cycles + 64 < target ? c->cycles + 64 : target;
             while (c->cycles < t2 && c->state == CORE_RUN && !c->arb) {

@@ -110,7 +110,11 @@ soc_t *soc_new(emu_t *e)
     cpu_init(&e->core[1], e, 1, "coreB", e->map[1]);
     bus_map_dev(e->map[0], scs_device(&e->core[0]));
     bus_map_dev(e->map[1], scs_device(&e->core[1]));
-    for (int i = 0; i < 2; i++) bus_map_dev(e->map[i], dwt_device(&e->core[i]));
+    for (int i = 0; i < 2; i++) {
+        bus_map_dev(e->map[i], dwt_device(&e->core[i]));
+        bus_map_dev(e->map[i], fpb_device(&e->core[i]));
+        bus_map_dev(e->map[i], romtable_device(&e->core[i]));
+    }
 
     device_t *d;
     d = new_dev(s); cru_init(s, d); map_all(s, d);

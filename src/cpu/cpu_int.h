@@ -137,6 +137,9 @@ void dwt_reset(core_t *c);
 bool dwt_covers(const core_t *c, uint32_t base, uint32_t size, bool writable);
 void dwt_data(core_t *c, uint32_t addr, int size, bool write);
 void dwt_insn(core_t *c, uint32_t pc);
+/* fpb.c */
+void fpb_reset(core_t *c);
+bool fpb_hit(const core_t *c, uint32_t pc);
 
 /* raise a synchronous fault for the instruction at c->insn_pc */
 void cpu_fault(core_t *c, unsigned exc, uint32_t cfsr_bits);

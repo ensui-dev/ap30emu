@@ -1873,6 +1873,27 @@ class Watchpoints(unittest.TestCase):
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class Breakpoints(unittest.TestCase):
+    def test_breakpoint_unit_and_rom_table(self):
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fpb.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            counts = set()
+            for mode in (["--no-jit"], ["--jit-hot", "1"], [], ["--dwt", "off"]):
+                p = subprocess.run([*EMU, img, "--headless", "--until", "100ms", "--watch", "0x03080000"] + mode,
+                                   capture_output=True, text=True, timeout=120)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                last = dict(re.findall(r"watch (0x03080000): 0x\w+ -> (0x\w+)", p.stderr))
+                self.assertEqual(last.get("0x03080000"), "0x00000100", (mode, p.stderr[-3000:]))
+                self.assertIn("while DebugMonitor is off or can't interrupt", p.stderr)
+                self.assertIn("where the AP30 has no memory", p.stderr)
+                counts.add(re.search(r"coreA: .* (\d+) instructions", p.stderr).group(1))
+            self.assertEqual(len(counts), 1)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class DmaTime(unittest.TestCase):
     def test_a_copy_takes_three_cycles_a_word_on_one_master_or_in_one_ram(self):
         body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dmatime.c"))
