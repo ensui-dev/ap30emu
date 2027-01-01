@@ -1116,8 +1116,8 @@ class Mailbox(unittest.TestCase):
         self.assertNotIn("uart1> !", log)
 
     def test_watchdog_and_a_hung_bus(self):
-        """PD_HIGH off with the watchdog running: it ends a hung RAM access but not the mailbox's (M3 device runs), or as --bus-hang says"""
-        for addr, mode, resets in ((0x40110004, None, False), (0x01000000, None, True), (0x40110004, "watchdog", True),
+        """PD_HIGH off with the watchdog running: it ends a hung access, or as --bus-hang says"""
+        for addr, mode, resets in ((0x40110004, None, True), (0x01000000, None, True), (0x40110004, "watchdog", True),
                                    (0x01000000, "hold", False), (0x40110004, "hold", False)):
             with self.subTest(addr=hex(addr), mode=mode):
                 rc, log = run_script(HUNG_BUS % addr, "0.3s quit\n", extra=["--bus-hang", mode] if mode else [])
@@ -1125,7 +1125,7 @@ class Mailbox(unittest.TestCase):
                 self.assertNotIn("uart1> !", log)
                 self.assertEqual("system reset (watchdog)" in log, resets)
                 self.assertEqual("the hung bus access holds it off" in log, not resets)
-        rc, log = run_script(HUNG_BUS % 0x40110004, "0.1s reset\n0.3s quit\n")
+        rc, log = run_script(HUNG_BUS % 0x40110004, "0.1s reset\n0.3s quit\n", extra=["--bus-hang", "hold"])
         self.assertEqual(log.count("uart1> S"), 2)           # a reset from outside ends it
         self.assertEqual(log.count("the hung bus access holds it off"), 2)
 
@@ -1810,18 +1810,22 @@ class DmaStuck(unittest.TestCase):
 
     def test_a_fault_that_never_came_true_is_named(self):
         with tempfile.TemporaryDirectory() as d:
-            p = self.run_emu(d, "1ms irq dmac1 lose 3\n1ms i2c1 nak 2\n1ms irq usb lose 1\n2ms irq usb lose 0\n1ms irq adc late 1ms\n", "--until", "3ms")
+            p = self.run_emu(d, "1ms irq dmac1 lose 3\n1ms i2c1 nak 2\n1ms irq usb lose 1\n2ms irq usb lose 0\n1ms irq adc late 1ms\n"
+                             "1ms dac pdn_done never\n1ms dac xtal_ready late 5ms\n2ms dac xtal_ready normal\n", "--until", "3ms")
             self.assertIn("3 of the interrupts 6 to lose never came: no core has it enabled now", p.stderr)
             self.assertIn("2 of the addresses on I2C1 to leave unanswered never came", p.stderr)
             self.assertNotIn("interrupts 5 to lose", p.stderr)
             self.assertIn("1 of the interrupts 20 to delay never came", p.stderr)
+            self.assertIn("the DAC's PDN_DONE to hold back never came", p.stderr)
+            self.assertNotIn("XTAL_READY to hold back never came", p.stderr)
 
     def test_refused(self):
         with tempfile.TemporaryDirectory() as d:
             for bad in "dmac1 6 stuck", "dmac2 2 stuck", "dmac1 3", "dmac1 3 stuck hard", "dmac1 3 stuck both 0ms", "dmac1 3 stuck both 5ms now", "dmac1 33 stuck", \
                     "dmac1 3 stall both", "dmac1 3 stall 0ms", "irq 64 lose", "irq dmac3 lose", "irq 6", "irq 6 lose x", "irq 6 lose 1 2", "irq 6 raise 2", \
                     "irq 6 late", "irq 6 late 0ms", "irq 6 late 5x", "irq 6 late 5ms x", "irq 6 late 5ms 1 2", \
-                    "irq -1 lose", "i2c3 nak", "i2c0", "i2c0 nak -1", "i2c0 ack":
+                    "irq -1 lose", "i2c3 nak", "i2c0", "i2c0 nak -1", "i2c0 ack", \
+                    "dac", "dac pdn_done", "dac volume never", "dac pdn_done late", "dac pdn_done late 0ms", "dac pdn_done never 5ms", "dac pdn_done late 5ms x":
                 self.assertEqual(self.run_emu(d, "5ms " + bad + "\n", "--until", "1ms").returncode, 1, bad)
 
 

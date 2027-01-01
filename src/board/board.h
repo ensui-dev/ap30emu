@@ -30,6 +30,8 @@ void board_set_audio_sink(board_t *b, audio_sink_fn fn, void *ctx);
 void board_set_i2s_sink(board_t *b, i2s_sink_fn fn, void *ctx);
 uint64_t board_audio_frames(const board_t *b, uint64_t *audible);
 void board_report(board_t *b);                 /* at exit: summaries of the board's parts (the DAC's rate check) */
+/* hold back a status bit of the DAC (cs43198_hold) */
+void board_fault_dac(board_t *b, int which, emu_time_t later);
 const struct cs43198 *board_dac(const board_t *b);   /* tests: the DAC's state */
 /* a character UARTn has sent, over at time t: goes to whatever is on its pins */
 void board_uart_byte(board_t *b, unsigned n, uint8_t byte, double baud, emu_time_t t);

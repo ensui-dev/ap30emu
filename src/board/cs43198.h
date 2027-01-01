@@ -6,6 +6,8 @@
 #include "../soc/soc.h"
 
 #define DAC_REGS 64
+enum { DAC_PDN_DONE, DAC_XTAL_READY };
+#define DAC_NEVER UINT64_MAX
 
 typedef struct cs43198 {
     soc_t *soc;
@@ -31,6 +33,11 @@ typedef struct cs43198 {
     bool ramp_soft[2];
     bool lrck;                                   /* the serial clocks run (I2S1 TX on): the ramp steps with them */
     bool pdn_wait;                               /* PDN_HP set, PDN_DONE still to come */
+    /* a script's `dac pdn_done` / `dac xtal_ready`, by DAC_PDN_DONE / DAC_XTAL_READY: the status bit comes so much later (0 = as
+     * it should, DAC_NEVER); everything else goes on as usual */
+    emu_time_t hold[2];
+    bool hold_used[2];
+    event_t late_ev[2];
     bool warned_outfs, warned_reserved;
     /* ASP_SPRATE against the LRCK rate: stretches of output frames that disagree (a transient at a rate change or
      * a lasting mismatch), reported as they start and end and summed up at exit */
@@ -44,6 +51,8 @@ void cs43198_init(cs43198_t *d, soc_t *s);
 void cs43198_reset(cs43198_t *d);
 /* supply switched on / off; off -> NAK, on -> reset values */
 void cs43198_power(cs43198_t *d, bool on);
+/* from now on status bit `which` (DAC_PDN_DONE, DAC_XTAL_READY) is set so much later than it should, or DAC_NEVER; 0: no fault */
+void cs43198_hold(cs43198_t *d, int which, emu_time_t later);
 /* HP_DETECT pin level (true = high: floating or no plug) */
 void cs43198_hp_pin(cs43198_t *d, bool high);
 /* the serial clocks (SCLK / LRCK, from the SoC) start or stop at time t */

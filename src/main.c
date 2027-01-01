@@ -149,8 +149,8 @@ static const char USAGE[] =
         "  --log-level N       0 error, 1 warn, 2 info (default), 3 debug\n"
         "  --log FILE          write the log to FILE instead of stderr\n"
         "  --bus-hang WHAT     does the watchdog end an access that hangs the bus (a block without power or clock)?\n"
-        "                      measured (default: not the mailbox's, but RAM's), watchdog (always) or hold (never:\n"
-        "                      the player hangs until a power cycle)\n"
+        "                      watchdog (default: it does, as the AP30's did in the one case measured) or hold (it\n"
+        "                      doesn't: the player hangs until a reset from outside)\n"
         "  --rom-write WHAT    what a store to the boot ROM (core A, 0 to 0x3FFF) does: ignore (default, as on the AP30;\n"
         "                      the log names it), fault (a bus error: finds stores through a null pointer) or\n"
         "                      stop (exit 3 with the registers)\n"
@@ -463,7 +463,7 @@ int main(int argc, char **argv)
     emu_time_t until = 10 * PS_PER_S, quantum = 0;   /* 0: keep emu_new's default (250 ns) */
     int log_level = LOG_INFO;
     const char *fw2_image = 0, *install = 0;
-    uint8_t bus_hang = BUS_HANG_MEASURED;
+    uint8_t bus_hang = BUS_HANG_WATCHDOG;
     int warm_reset = WARM_DEVICE;
     bool strict = false, rom_fault = false, rom_stop = false, no_dwt = false, fw2 = false, stop_on_reset = false, headless = !gui_available(), until_set = false;
     unsigned battery = 0, zoom = 0;
@@ -694,10 +694,9 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--log-level") && v) { log_level = atoi(v); i++; }
         else if (!strcmp(a, "--strict")) strict = true;
         else if (!strcmp(a, "--bus-hang") && v) {
-            if (!strcmp(v, "measured")) bus_hang = BUS_HANG_MEASURED;
-            else if (!strcmp(v, "watchdog")) bus_hang = BUS_HANG_WATCHDOG;
+            if (!strcmp(v, "watchdog")) bus_hang = BUS_HANG_WATCHDOG;
             else if (!strcmp(v, "hold")) bus_hang = BUS_HANG_HOLD;
-            else return fail("--bus-hang: measured, watchdog or hold, not \"%s\"", v);
+            else return fail("--bus-hang: watchdog or hold, not \"%s\"", v);
             i++;
         }
         else if (!strcmp(a, "--rom-write") && v) {

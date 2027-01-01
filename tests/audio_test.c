@@ -300,6 +300,33 @@ int main(void)
     run_us(40000);
     st60 = int_status1(rp);
     CHECK(!(st40 & 1) && (st60 & 1), "PDN_DONE after the rest of the ramp once TX runs again");
+
+    /* a script's `dac pdn_done` and `dac xtal_ready`: late, never, and as usual again */
+    for (int k = 0; k < 2; k++) {
+        unsigned bit = k == DAC_PDN_DONE ? 1 : 0x10;
+        uint8_t off = k == DAC_PDN_DONE ? 0x10 : 0x08;
+        for (int how = 0; how < 3; how++) {
+            dac_write(0x020000, k == DAC_PDN_DONE ? 0x00 : off);
+            run_us(150000);
+            (void)int_status1(rp);
+            board_fault_dac(s->board, k, how == 0 ? 50 * PS_PER_MS : how == 1 ? DAC_NEVER : 0);
+            dac_write(0x020000, k == DAC_PDN_DONE ? off : 0x00);
+            run_us(40000);
+            unsigned early = int_status1(rp) & bit;
+            run_us(20000);
+            unsigned then = int_status1(rp) & bit;
+            char what[60];
+            snprintf(what, sizeof what, "%s held back: %s", k == DAC_PDN_DONE ? "PDN_DONE" : "XTAL_READY",
+                     how == 0 ? "50 ms late" : how == 1 ? "never" : "not any more");
+            CHECK(!early == (how < 2) && !then == (how > 0), what);
+        }
+    }
+    board_fault_dac(s->board, DAC_PDN_DONE, 50 * PS_PER_MS);
+    dac_write(0x020000, 0x10);
+    run_us(10000);
+    dac_write(0x020000, 0x00);
+    run_us(100000);
+    CHECK(!(int_status1(rp) & 1), "powered up again before the late PDN_DONE: it doesn't come");
     printf("all audio checks passed\n");
     return 0;
 }

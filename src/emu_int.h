@@ -26,9 +26,10 @@ typedef struct hwwarn {
 #define DBG_POINTS 64
 typedef struct { uint32_t addr, len; uint8_t kind; struct { ram_t *ram; uint32_t off; } at[2]; } dbg_point_t;
 
-/* An access to a powered-down or unclocked block never ends. On an AP30 the watchdog did not end the mailbox's with PD_HIGH
- * off (81 s), but did end a store to HIGHRAM without its bus clock (MUNIX M3 device runs); why they differ is not known. */
-enum { BUS_HANG_MEASURED, BUS_HANG_WATCHDOG, BUS_HANG_HOLD };   /* as measured; always ends it; never does */
+/* An access to a powered-down or unclocked block never ends. On an AP30 the watchdog ended a store to HIGHRAM without its bus clock
+ * (MUNIX M3 device runs); the same is assumed for the others. An early M3 run was read as a mailbox access with PD_HIGH off that
+ * outlasts the watchdog, which isn't proven: the domain was probably on, and a steady backlight can also be a reset loop. */
+enum { BUS_HANG_WATCHDOG, BUS_HANG_HOLD };       /* the watchdog ends it; nothing but a reset from outside does */
 
 enum { WARM_DEVICE, WARM_NO_GPIO, WARM_CLEAN };   /* emu_t.warm_reset */
 struct emu {

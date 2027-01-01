@@ -22,6 +22,8 @@
  *   4s   irq dmac1 lose 2      the next 2 interrupts of that line which the firmware waits for never arrive (default 1); a
  *                              number or a name (irq_name); `irq dmac1 raise`: one arrives without a cause
  *   4s   i2c0 nak 3            the next 3 chips addressed on I2C0 don't answer (default 1)
+ *   4s   dac pdn_done never     the DAC never reports that it has powered down; `late 50ms`: so much later; `normal`. The same for
+ *                              `xtal_ready`, its crystal. Only the report: it does power down, and plays
  *   4s   set storage.microsd.read x5   change a timing from here on (--list-timings; xN = N times the AP30's; `default`)
  *   4s   microsd write_pause 95ms   the next write command to the card keeps it busy for so long (`internal write_pause`:
  *                             the internal flash); at most 10 s
@@ -56,6 +58,7 @@
 #include "input.h"
 #include "../board/board.h"
 #include "../board/btmodule.h"
+#include "../board/cs43198.h"
 #include "../board/panel.h"
 #include "../cpu/cpu.h"
 #include "../util/png.h"
@@ -228,7 +231,7 @@ static int irq_from_name(const char *n)
     return *n >= '0' && *n <= '9' && !*e && v < IRQ_LINES ? (int)v : -1;
 }
 
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_CHARGER, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_IRQ, S_DEAF, S_CARD, S_WAIT };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_CHARGER, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_IRQ, S_DEAF, S_DAC, S_CARD, S_WAIT };
 enum { C_NEXT, C_RANGE, C_NONE, C_WRITES, C_READS, C_READ_ONLY };
 enum { W_UART, W_SCREEN, W_CHANGE, W_STILL, W_LIT, W_DARK, W_SOUND, W_SILENCE, W_COUNT };
 static const char *const wait_name[W_COUNT] = { "uart", "screen", "change", "still", "lit", "dark", "sound", "silence" };
@@ -453,6 +456,17 @@ script_t *script_load(const char *path, char *err, int errlen)
             it.kind = S_STICK;
             it.action = two << 4 | (a1[0] - '0');
             it.dur = d;
+            add(sc, it);
+        } else if (!strcmp(cmd, "dac")) {
+            char len[24] = "", more[2] = "";
+            bool late = !strcmp(a2, "late");
+            if (strcmp(a1, "pdn_done") && strcmp(a1, "xtal_ready")) goto bad;
+            if (!late && strcmp(a2, "never") && strcmp(a2, "normal")) goto bad;
+            if (sscanf(line, "%*s %*s %*s %*s %23s %1s", len, more) > late) goto bad;
+            if (late && (!parse_time(len, &it.dur) || !it.dur || it.dur > 1000 * PS_PER_S)) goto bad;
+            if (a2[1] == 'e') it.dur = DAC_NEVER;
+            it.kind = S_DAC;
+            it.arg = a1[0] == 'p' ? DAC_PDN_DONE : DAC_XTAL_READY;
             add(sc, it);
         } else if (!strcmp(cmd, "irq") || (!strncmp(cmd, "i2c", 3) && cmd[3] >= '0' && cmd[3] <= '2' && !cmd[4])) {
             bool irq = cmd[1] == 'r', raise = irq && !strcmp(a2, "raise");
@@ -705,6 +719,13 @@ static void run_item(script_t *sc, const sitem_t *it)
         i2c_deaf((unsigned)it->action, (uint32_t)it->arg);
         emu_log(s->emu, LOG_INFO, "script: the next %d chips addressed on I2C%d don't answer", it->arg, it->action);
         break;
+    case S_DAC: {
+        const char *bit = it->arg == DAC_PDN_DONE ? "PDN_DONE" : "XTAL_READY";
+        board_fault_dac(b, it->arg, it->dur);
+        if (!it->dur || it->dur == DAC_NEVER) emu_log(s->emu, LOG_INFO, "script: from now on the DAC's %s %s", bit, it->dur ? "doesn't come" : "comes as it should");
+        else emu_log(s->emu, LOG_INFO, "script: from now on the DAC's %s comes %.3f ms late", bit, (double)it->dur / PS_PER_MS);
+        break;
+    }
     case S_SDFAULT:
         board_fault_sd(b, it->action, (unsigned)it->arg);
         emu_log(s->emu, LOG_INFO, "script: the next %d blocks read from the microSD card %s", it->arg,
@@ -1030,6 +1051,11 @@ bool script_verdict(const script_t *sc, emu_t *e, unsigned figures, unsigned fai
     }
     for (unsigned n = 0; n < 3; n++)
         if (i2c_deaf_left(n)) emu_log(e, LOG_WARN, "script: %u of the addresses on I2C%u to leave unanswered never came", i2c_deaf_left(n), n);
+    for (int i = 0; i < 2; i++) {
+        const cs43198_t *d = board_dac(e->soc->board);
+        if (d->hold[i] && !d->hold_used[i])
+            emu_log(e, LOG_WARN, "script: the DAC's %s to hold back never came", i == DAC_PDN_DONE ? "PDN_DONE" : "XTAL_READY");
+    }
     if (!sc) sc = &none;
     if (!sc->waits && !sc->nex && !figures) return true;
     bool ok = !sc->failed[0] && !failed;

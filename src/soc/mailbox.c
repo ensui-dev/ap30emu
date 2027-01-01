@@ -9,8 +9,8 @@
  *  - with core B held in reset no write raises a status bit, in either
  *    direction (M3 device run); CMD / DAT keep their values; status is write-1-clear;
  *  - with hclk_cal_core gated no status bit rises (M3 device run);
- *  - any access with PD_HIGH powered down hangs the bus, so badly that the
- *    watchdog did not reset the player (M3 device run): modelled as a stall.
+ *  - any access with PD_HIGH powered down hangs the bus: modelled as a stall. Assumed, as for HIGHRAM; not
+ *    proven on the device (emu_int.h, BUS_HANG_*).
  * Each channel holds one message: a second write before the reader takes the first overwrites it. A B->A
  * doorbell ends core B's time slice at the write, so core A reacts at once as an interrupt would on the
  * device (an A->B doorbell needs nothing: core B runs after core A in each step and sees it on catching up).
@@ -43,10 +43,9 @@ static bool hang_if_off(mbox_t *m, core_t *c, uint32_t off, bool write)
     pmu_sync(m->soc, core_now(c));
     if (pd_high_on(m->soc)) return false;
     emu_hwwarn(m->soc->emu, "mailbox-pd-high-off", "%s: mailbox %s +0x%02x with PD_HIGH powered down (pc 0x%08x): "
-               "the bus hangs%s", c->name, write ? "write" : "read", off, c->insn_pc,
-               m->soc->emu->bus_hang == BUS_HANG_WATCHDOG ? "" : ", the watchdog does not recover it (M3 device run)");
+               "the bus hangs", c->name, write ? "write" : "read", off, c->insn_pc);
     c->state = CORE_STALL;
-    if (m->soc->emu->bus_hang != BUS_HANG_WATCHDOG) m->soc->emu->bus_hung = true;
+    if (m->soc->emu->bus_hang == BUS_HANG_HOLD) m->soc->emu->bus_hung = true;
     return true;
 }
 

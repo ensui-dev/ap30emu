@@ -500,6 +500,7 @@ struct btmodule *board_bluetooth(board_t *b) { return &b->bt; }
 void board_audio_clock(board_t *b, bool on, emu_time_t t) { cs43198_lrck(&b->dac, on, t); }
 
 void board_report(board_t *b) { cs43198_report(&b->dac); }
+void board_fault_dac(board_t *b, int which, emu_time_t later) { cs43198_hold(&b->dac, which, later); }
 const struct cs43198 *board_dac(const board_t *b) { return &b->dac; }
 
 uint64_t board_audio_frames(const board_t *b, uint64_t *audible)
@@ -589,7 +590,8 @@ void board_state(st_t *st, board_t *b)
               ST_KEEP(board_t, i2s_sink), ST_KEEP(board_t, i2s_ctx),
               ST_KEEP(board_t, vbus_fn), ST_KEEP(board_t, usb_lines_fn), ST_KEEP(board_t, vbus_ctx));
     ST_STRUCT(st, "dac", &b->dac, ST_KEEP(cs43198_t, soc), ST_KEEP(cs43198_t, slave), ST_KEEP(cs43198_t, hp_ev.fn),
-              ST_KEEP(cs43198_t, hp_ev.arg), ST_KEEP(cs43198_t, pdn_ev.fn), ST_KEEP(cs43198_t, pdn_ev.arg));
+              ST_KEEP(cs43198_t, hp_ev.arg), ST_KEEP(cs43198_t, pdn_ev.fn), ST_KEEP(cs43198_t, pdn_ev.arg),
+              ST_KEEP(cs43198_t, late_ev[0].fn), ST_KEEP(cs43198_t, late_ev[0].arg), ST_KEEP(cs43198_t, late_ev[1].fn), ST_KEEP(cs43198_t, late_ev[1].arg));
     ST_STRUCT(st, "rtc", &b->rtc, ST_KEEP(rtc_t, soc), ST_KEEP(rtc_t, slave));
     bt_state(st, &b->bt);
     usbaudio_state(st, &b->usbaudio);

@@ -68,6 +68,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * `tools/testlibrary.py DIR` makes a music library that is hard on a player: 300 healthy songs and over 700 other files with odd names, damaged tags, songs that end
   too early, wrong contents and deep folders. All generated, the same every time.
 * Worn keys: `--set input.key_bounce=5ms`, `input.key_noise=6` and `input.wheel_bounce=1ms` make contacts bounce and the key voltage unsteady. Off by default.
+* `--bus-hang hold`: the watchdog doesn't end an access that hangs the bus, for a cautious test. By default it does, as before. The log no longer says that
+  an AP30's watchdog doesn't end a mailbox access with PD_HIGH off: that came from one early test and isn't proven.
+* Input scripts: `dac pdn_done never` (or `late 50ms`) and `dac xtal_ready never`: the DAC doesn't report that it has powered down, or that its crystal runs.
 * CMD0 or a power-off while a card still programs the last write is a hardware warning (`sd-write-abort`): the SD specification says it may destroy the
   data. The card stops being busy then. `--sd-write-abort lose` also destroys it: those sectors can't be read until they are written again.
 
@@ -97,9 +100,6 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 * The charger's status pin follows the cable as measured on an AP30 (MUNIX M5): 0 while charging, 1 without USB power; it was always 0.
   `charger done` in an input script stops the charging. The USB status bits read 0xE with the cable in, as measured, instead of 3.
-* A mailbox access with PD_HIGH off now really holds off the watchdog, as measured on an AP30 (no reset for 81 s). The log said so, but
-  the watchdog still reset the player. A hung access to RAM still ends with the watchdog's reset. `--bus-hang watchdog|hold` makes it always or
-  never end them.
 
 ## [0.3.0] - 2026-12-29
 

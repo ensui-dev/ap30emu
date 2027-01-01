@@ -96,7 +96,7 @@ with `--strict`):
   split-mode CMD store sends an extra command cycle; 2/4-phase byte and half-word orders.
 * Panel: 59.95 Hz refresh (16.68 ms, device M4N; scans physical rows 0 -> 319 = screen columns right to left, ~0.9 of the period over the visible 296; scan-out model: the glass holds a copy of each row taken when the scan reaches it, so updates crossing the scan tear; `--no-tearing` shows GRAM directly); GRAM kept in sleep; 320×240 GRAM with columns 24..319 visible.
 * Backlight: PWM duty is the off time.
-* Mailbox access with PD_HIGH off stalls the core (as observed); HIGHRAM lost across a PD_HIGH power-down.
+* Mailbox access with PD_HIGH off stalls the core (assumed, not proven on the device); HIGHRAM lost across a PD_HIGH power-down.
 
 ## 5. Storage (official firmware)
 * SD/MMC host model (both controllers) and an SD-protocol card model for the internal SD-NAND and the microSD.
@@ -631,7 +631,7 @@ millisecond (a host event), and headless runs pace to wall time. Test: a Python 
 * 2026-11-25, step f: core B with the mailbox (4 channels per direction, DAT write = doorbell [EM], IRQ 9+ch to
   the receiving core only), HIGHRAM reachability from the CRU gates / resets and PD_HIGH (gated bank or
   interface = bus stall), and the rules measured in the M3 device run: no status bit rises while core B is held
-  in reset or hclk_cal_core is gated; any mailbox access with PD_HIGH down hangs the bus (hwwarn, core stalls);
+  in reset or hclk_cal_core is gated. Assumed: any mailbox access with PD_HIGH down hangs the bus (hwwarn, core stalls);
   GRF core status reads 2 for core B idling in WFI. Scheduler: a newly scheduled event or core B's release ends
   the running step early, so a single-core step no longer runs up to 1 ms past them.
   MUNIX M3 passes; probe bits, HIGHRAM retention, exclusives and core status match the device. Timing gaps:

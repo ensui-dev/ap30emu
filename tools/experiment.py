@@ -38,7 +38,7 @@ SHOW_KEYS = ["run.resets", "run.hardware_warnings", "key.unanswered", "key.slowe
 PLUGS = ["headphone_35 off", "headphone_35 on", "headphone_44 off", "headphone_44 on", "vbus on", "vbus off", "microsd off", "microsd on"]
 LINES = ["dmac1", "dmac2", "microsd", "internal", "usb", "adc", "i2s1"]
 FAULTS = (["irq %s %s" % (n, w) for n in LINES for w in ("lose", "late 100ms", "raise")] + ["dmac1 %d stall 100ms" % c for c in range(6)] +
-          ["dmac2 %d stall 100ms" % c for c in range(2)] + ["i2c0 nak", "i2c1 nak", "microsd bad_crc", "microsd no_start", "microsd read_only"] +
+          ["dmac2 %d stall 100ms" % c for c in range(2)] + ["i2c0 nak", "i2c1 nak", "dac pdn_done never", "dac xtal_ready never", "microsd bad_crc", "microsd no_start", "microsd read_only"] +
           ["%s %s" % (n, w) for n in ("microsd", "internal") for w in ("unreadable next", "read_fails", "write_fails")])
 UNITS = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0}
 

@@ -126,12 +126,41 @@ void cs43198_lrck(cs43198_t *d, bool on, emu_time_t t)
     pdn_schedule(d, t);
 }
 
+/* the two bits firmware waits for; a script can hold them back (cs43198_hold) */
+static const struct { uint8_t bit; const char *name; } ready[2] = { { 0x01, "PDN_DONE" }, { 0x10, "XTAL_READY" } };
+
+static void set_ready(cs43198_t *d, int which)
+{
+    emu_t *e = d->soc->emu;
+    if (!d->powered) return;
+    if (!d->hold[which]) {
+        emu_log(e, LOG_DEBUG, "cs43198: %s", ready[which].name);
+        d->int_status |= ready[which].bit;
+        return;
+    }
+    d->hold_used[which] = true;
+    if (d->hold[which] == DAC_NEVER) emu_log(e, LOG_INFO, "CS43198: %s doesn't come, as the script asked", ready[which].name);
+    else {
+        emu_log(e, LOG_INFO, "CS43198: %s comes %.3f ms late, as the script asked", ready[which].name, (double)d->hold[which] / PS_PER_MS);
+        event_schedule(e, &d->late_ev[which], emu_now(e) + d->hold[which]);
+    }
+}
+
+static void late_pdn_done(emu_t *e, void *arg) { (void)e; ((cs43198_t *)arg)->int_status |= ready[DAC_PDN_DONE].bit; }
+static void late_xtal_ready(emu_t *e, void *arg) { (void)e; ((cs43198_t *)arg)->int_status |= ready[DAC_XTAL_READY].bit; }
+
+void cs43198_hold(cs43198_t *d, int which, emu_time_t later)
+{
+    d->hold[which] = later;
+    d->hold_used[which] = false;
+}
+
 static void pdn_done(emu_t *e, void *arg)
 {
     cs43198_t *d = arg;
+    (void)e;
     d->pdn_wait = false;
-    emu_log(e, LOG_DEBUG, "cs43198: PDN_DONE");
-    if (d->powered) d->int_status |= 0x01;      /* PDN_DONE_INT */
+    set_ready(d, DAC_PDN_DONE);
 }
 
 static int find(const cs43198_t *d, uint32_t reg)
@@ -233,11 +262,13 @@ static void reg_write(cs43198_t *d, uint32_t reg, uint8_t v)
     if (reg == R_PWR && (old & PDN_HP) && !(v & PDN_HP)) {
         d->pdn_wait = false;
         event_cancel(e, &d->pdn_ev);
+        event_cancel(e, &d->late_ev[DAC_PDN_DONE]);
     }
     if (reg == R_PWR && (old & PDN_XTAL) && !(v & PDN_XTAL)) {
         d->xtal_on_at = emu_now(e);
-        d->int_status |= 0x10;                   /* XTAL_READY_INT (assumed at once) */
+        set_ready(d, DAC_XTAL_READY);            /* (assumed at once) */
     }
+    if (reg == R_PWR && (v & PDN_XTAL)) event_cancel(e, &d->late_ev[DAC_XTAL_READY]);
     if (read_only(reg)) return;
     set(d, reg, v);
     if (reg == R_VOL_A || reg == R_VOL_B || reg == R_PCM_PATH1 || reg == R_PWR) {   /* (R_PWR: PDN_DONE below) */
@@ -319,6 +350,8 @@ void cs43198_init(cs43198_t *d, soc_t *s)
     d->hp_pin = true;                            /* internal pull-up: no plug */
     event_init(&d->hp_ev, hp_settled, d);
     event_init(&d->pdn_ev, pdn_done, d);
+    event_init(&d->late_ev[DAC_PDN_DONE], late_pdn_done, d);
+    event_init(&d->late_ev[DAC_XTAL_READY], late_xtal_ready, d);
     cs43198_reset(d);
 }
 
@@ -330,6 +363,7 @@ void cs43198_reset(cs43198_t *d)
     d->hp_status = 0;
     event_cancel(d->soc->emu, &d->hp_ev);
     d->pdn_wait = false;
+    for (int i = 0; i < 2; i++) event_cancel(d->soc->emu, &d->late_ev[i]);
     event_cancel(d->soc->emu, &d->pdn_ev);        /* registers: DS reset values (cs43198_get) */
     for (int ch = 0; ch < 2; ch++) {            /* no ramp in progress: at the reset targets */
         d->ramp_soft[ch] = false;
