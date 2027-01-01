@@ -956,7 +956,7 @@ class Power(unittest.TestCase):
                     with open(os.path.join(d, n), "wb") as f:
                         f.write(body)
                 p = subprocess.run([*EMU, os.path.join(d, "a"), "--fw2-image", os.path.join(d, "b"), "--headless", "--until",
-                                    "0.3s", "--input", os.path.join(d, "s"), *extra], capture_output=True, text=True, timeout=120)
+                                    "0.3s", "--input", os.path.join(d, "s"), "--set", "loader.uart_tail=0", *extra], capture_output=True, text=True, timeout=120)
                 return p.returncode, re.findall(r"uart1> (\w\w)$", p.stderr, re.M), p.stderr
             big, small, two = image("1", 0xDFC000), image("1"), image("2")
             self.assertEqual(run(big, two, "0.1s reset\n0.2s power_cut\n")[:2], (0, ["1D", "2C", "2C", "1D", "2C"]))
@@ -973,6 +973,30 @@ class Power(unittest.TestCase):
         rc, log = run_script(POWER_CYCLES, "0.1s reset\n0.2s reset\n0.3s power_cut\n0.4s reset\n", "0.5s")
         self.assertEqual(rc, 0, log)
         self.assertEqual(self.lines(log), ["00", "10", "20", "00", "10"], log)
+
+    def test_uart1_starts_as_the_loader_leaves_it(self):
+        body = """
+  ldr r5, =0x400B0000          @ UART1
+  ldr r6, [r5, #0x80]          @ characters waiting
+  ldr r7, [r5, #0x0C]          @ LCR
+1:ldr r0, [r5, #0x7C]          @ until the line is quiet
+  tst r0, #1
+  bne 1b
+  add r6, r6, #'A'
+  str r6, [r5]
+  add r7, r7, #'0'
+  str r7, [r5]
+  movs r0, #10
+  str r0, [r5]
+  b .
+"""
+        for extra, text, at in (((), "T3", (0.0018, 0.0021)), (("--set", "loader.uart_tail=2.6ms"), "^3", (0.0027, 0.0030)),
+                                (("--set", "loader.uart_tail=0"), "A0", (0, 0.0001))):
+            _, log = run_script(body, "", "10ms", extra)
+            m = re.search(r"\[ *([0-9.]+)\] info  uart1> (.*)", log)
+            self.assertTrue(m, log)
+            self.assertEqual(m[2], text, log)
+            self.assertTrue(at[0] <= float(m[1]) <= at[1], log)
 
     def test_script_can_reset_as_the_firmware_does(self):
         rc, log = run_script(POWER_CYCLES, "0.1s reset firmware\n0.2s reset\n", "0.3s")
@@ -1215,6 +1239,19 @@ hex:                           @ r0 as 8 digits and a space
   bx lr
 """
 
+# SD_WRITES with a CMD0 right after the last words instead of the wait for the programming: then whether the host still
+# sees the card busy
+def sd_abort(how):
+    head, rest = SD_WRITES.split("  ldr r9, =0x400E0000\n", 1)
+    return head + how + '''  ldr r0, [r4, #0x48]
+  ubfx r0, r0, #9, #1
+  bl hex
+  movs r0, #10
+  str r0, [r5]
+  b .
+''' + rest[rest.index("cmd:  "):]
+
+
 # the same card, then six writes of 2 and 1 sectors in turn: the time from the empty FIFO to the end of the programming,
 # in timer ticks
 SD_WRITES = """
@@ -1413,6 +1450,21 @@ class SdFaults(unittest.TestCase):
         self.assertNotIn(some, ([300, 20000] * 3, [20000, 300] * 3))
         self.assertEqual(busy(script="0s microsd write_pause 95ms\n"), [95000] + [950] * 5)
         self.assertEqual(busy(script="0s internal write_pause 95ms\n"), [950] * 6)
+
+    def test_ending_a_write_early_warns_or_loses_the_data(self):
+        wait = "  mov r0, #4000\n9:subs r0, #1\n  bne 9b\n"         # the last block has reached the card
+        cmd0 = wait + "  ldr r0, =0xA0008000\n  movs r1, #0\n  bl cmd\n" + wait.replace("9", "5")
+        off = wait + "  movs r0, #0\n  str r0, [r4, #0x04]\n"
+        for how, name in (cmd0, "CMD0"), (off, "power off"):
+            rc, log = run_script(sd_abort(how), "", "0.1s", ["--microsd"])
+            self.assertIn("sdmmc: %s while the card still programs sectors 0 to 1" % name, log)
+            self.assertIn("uart1> 00000000", log)               # the card let go of DAT0
+            self.assertNotIn("can't be read", log)
+            rc, log = run_script(sd_abort(how), "", "0.1s", ["--microsd", "--sd-write-abort", "lose"])
+            self.assertIn("sectors 0 to 1 can't be read until they are written again", log)
+            rc, log = run_script(sd_abort(how), "", "0.1s", ["--microsd", "--sd-write-busy", "0"])
+            self.assertNotIn("still programs", log)
+        self.assertIn("keep or lose", run_script(SD_WRITES, "", "0.01s", ["--sd-write-abort", "x"])[1])
 
     def test_bad_write_times_are_refused(self):
         for opt in ("--sd-write-busy", "--internal-write-busy"):

@@ -101,8 +101,11 @@ static void tx_done(emu_t *e, void *arg)
     uart_t *u = arg;
     emu_time_t t = u->tx_ev.when;
     u->shifting = false;
-    log_byte(u, u->shift);
-    board_uart_byte(u->soc->board, u->n, u->shift, uart_baud(u), t);
+    if (u->quiet) u->quiet--;
+    else {
+        log_byte(u, u->shift);
+        board_uart_byte(u->soc->board, u->n, u->shift, uart_baud(u), t);
+    }
     if (!u->tx.n) return;
     u->shift = take(&u->tx);
     u->shifting = true;
@@ -182,6 +185,13 @@ static void rx_clear(uart_t *u)
     event_cancel(u->soc->emu, &u->rx_ev);
 }
 
+static void tx_clear(uart_t *u)
+{
+    u->tx.n = 0;
+    u->thre = true;
+    if (u->quiet) u->quiet = u->shifting;
+}
+
 static void uart_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
 {
     uart_t *u = ctx;
@@ -211,7 +221,7 @@ static void uart_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     case 0x08:
         if ((v ^ u->fcr) & 1) v |= 6;            /* switching the FIFOs on or off empties both */
         if (v & 2) rx_clear(u);
-        if (v & 4) { u->tx.n = 0; u->thre = true; }
+        if (v & 4) tx_clear(u);
         u->fcr = v & 0xF9;
         break;
     case 0x0C: u->lcr = v; break;
@@ -220,7 +230,7 @@ static void uart_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     case 0x88:                                   /* SRR */
         if (v & 1) { uart_reset(u->soc, u->n); break; }
         if (v & 2) rx_clear(u);
-        if (v & 4) { u->tx.n = 0; u->thre = true; }
+        if (v & 4) tx_clear(u);
         break;
     default: return;
     }
@@ -236,7 +246,28 @@ void uart_reset(soc_t *s, unsigned n)
     u->lcr = u->ier = u->mcr = u->dll = u->dlh = u->scr = u->fcr = 0;
     u->tx.n = 0;
     u->shifting = u->overrun = u->thre = false;
+    u->quiet = 0;
     irq_set(s->emu, irq_line[n], false);
+}
+
+/* UART1 as the boot loader leaves it: 115200 8N1 from the 24 MHz crystal, FIFOs on, and the end of its last line still on
+ * the way out for `tail` (0: as after a reset). Those characters are not logged: the log is the image's. */
+void uart_loader(soc_t *s, emu_time_t tail)
+{
+    uart_t *u = &s->uart[1];
+    if (!tail) return;
+    u->lcr = 3;
+    u->dll = 13;
+    u->fcr = 1;
+    emu_time_t c = char_time(u);
+    uint64_t n = (tail + c / 2) / c;
+    if (n > FIFO + 1) n = FIFO + 1;              /* the FIFO and the character being sent */
+    if (!n) return;
+    u->quiet = (uint8_t)n;
+    u->shift = ' ';
+    u->shifting = true;
+    while (--n) put(&u->tx, ' ');
+    event_schedule(s->emu, &u->tx_ev, s->emu->now + c);
 }
 
 void uart_init(soc_t *s, device_t *d, unsigned n, uint32_t base)

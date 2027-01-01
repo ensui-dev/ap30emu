@@ -54,6 +54,9 @@ typedef struct sdcard {
     uint32_t long_every, long_seed;
     uint64_t pause_ps;                           /* the next write command takes this long, once (script `write_pause`) */
     uint64_t write_cmds;                         /* write commands that programmed something */
+    /* the last write command's sectors and when they are programmed: CMD0 or a power-off before that may destroy them */
+    uint64_t prog_lba, prog_n, prog_end;
+    bool abort_lose;                             /* and it does: they can't be read until written again (--sd-write-abort lose) */
     /* power cut (--power-cut): after cut_at bytes of write data (0 = none) the card loses power: the sector in
      * progress keeps the bytes it received over its old contents, everything after is lost; then on_cut runs */
     uint64_t bytes_in, cut_at;

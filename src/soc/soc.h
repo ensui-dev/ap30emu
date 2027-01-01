@@ -68,6 +68,7 @@ typedef struct uart {
     uint8_t shift;                               /* the character on the line */
     bool shifting, thre, overrun, rx_timeout;    /* thre: the transmit FIFO ran empty and nobody has looked yet */
     bool lost_noted;
+    uint8_t quiet;                               /* so many of the characters being sent are the loader's: not logged */
     event_t tx_ev, rx_ev;
     char line[256];
     unsigned len;
@@ -197,6 +198,7 @@ void gpio_set_input(soc_t *s, unsigned bank, unsigned pin, bool level);
 bool gpio_output_level(soc_t *s, unsigned bank, unsigned pin, bool *is_output);
 void uart_init(soc_t *s, device_t *d, unsigned n, uint32_t base);
 void uart_reset(soc_t *s, unsigned n);
+void uart_loader(soc_t *s, emu_time_t tail);
 double uart_baud(const uart_t *u);                /* 0 with the divisor latch at 0 */
 /* a character arrives at UARTn's receive pin, its stop bit over at time t */
 void uart_receive(soc_t *s, unsigned n, uint8_t b, emu_time_t t);

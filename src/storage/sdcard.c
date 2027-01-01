@@ -492,6 +492,7 @@ void sdcard_state(st_t *st, sdcard_t *c)
     bool was = c->second;
     ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk), ST_KEEP(sdcard_t, other), ST_KEEP(sdcard_t, on_cut), ST_KEEP(sdcard_t, on_write),
               ST_KEEP(sdcard_t, cb_ctx), ST_KEEP(sdcard_t, busy_ps), ST_KEEP(sdcard_t, busy_sector_ps),
-              ST_KEEP(sdcard_t, long_ps), ST_KEEP(sdcard_t, long_every), ST_KEEP(sdcard_t, long_seed));
+              ST_KEEP(sdcard_t, long_ps), ST_KEEP(sdcard_t, long_every), ST_KEEP(sdcard_t, long_seed),
+              ST_KEEP(sdcard_t, abort_lose));
     if (c->second != was) swap_disks(c);
 }

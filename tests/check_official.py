@@ -371,6 +371,7 @@ def main():
         checks += [
             ("USB Audio: the PC's tone reaches the jacks",
              rate == 48000 and abs(left[0] - 440) < 2 and abs(right[0] - 660) < 2),
+            ("USB Audio: at 47 % of the CS43198's full scale", abs(left[1] / (12000 / 32768) - 0.47) < 0.01),
             ("Bluetooth: the headphones are found and connected", -1 not in bt and bt == sorted(bt)),
             ("USB Audio, Bluetooth: no hardware warning", not warnings(log6 + log7) - allowed),
         ]

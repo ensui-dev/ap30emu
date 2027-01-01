@@ -68,9 +68,14 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * `tools/testlibrary.py DIR` makes a music library that is hard on a player: 300 healthy songs and over 700 other files with odd names, damaged tags, songs that end
   too early, wrong contents and deep folders. All generated, the same every time.
 * Worn keys: `--set input.key_bounce=5ms`, `input.key_noise=6` and `input.wheel_bounce=1ms` make contacts bounce and the key voltage unsteady. Off by default.
+* CMD0 or a power-off while a card still programs the last write is a hardware warning (`sd-write-abort`): the SD specification says it may destroy the
+  data. The card stops being busy then. `--sd-write-abort lose` also destroys it: those sectors can't be read until they are written again.
 
 ### Changed
 
+* USB audio is 6.6 dB quieter than the player's own sound at full scale, as the data sheets say: 0.94 against 2 Vrms. Not measured; `--set sound.usb_level=100` is the old level.
+* UART1 starts as the boot loader leaves it: 115,200 baud, and still sending the end of the loader's last line for 1.7 ms. Firmware that writes to UART1 without
+  setting it up is no longer logged at once, and loses what it writes to a full FIFO, as on an AP30. `--set loader.uart_tail=0` is the old behaviour.
 * A reset by the firmware (SYSRESETREQ) no longer clears everything: as on an AP30, the clock settings (CRU), the pin and system settings
   (GRF), the timers and the GPIOs stay as they were, and the boot loader sets only its own few. The CRU's global soft reset keeps GRF and
   GPIOs. Firmware that relies on reset values after its own restart now fails here too. `--warm-reset clean` is the old behaviour;

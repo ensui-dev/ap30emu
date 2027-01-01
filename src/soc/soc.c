@@ -508,6 +508,7 @@ static void reset_devices(soc_t *s, bool power_on)
         emu_log(e, LOG_INFO, "this reset leaves as they were:%s%s%s%s (--warm-reset)", keep & KEEP_CRU ? " CRU" : "", keep & KEEP_GRF ? " GRF" : "",
                 keep & KEEP_GPIO ? " GPIO" : "", keep & KEEP_TIMER ? " timers" : "");
     for (unsigned n = 0; n < 6; n++) uart_reset(s, n);
+    uart_loader(s, TM_USE(e, LOADER_UART));
     saradc_reset(s);
     pwm_reset(s);
     vop_reset(s);

@@ -122,6 +122,8 @@ static const char USAGE[] =
         "  --power-cut-torn MODE  what a sector torn by a power cut holds: mix (default: the bytes received\n"
         "                      over the old contents), old (the old contents) or ecc (unreadable until written again:\n"
         "                      reads get R1 bit 19 ERROR and no data, the host's data timeout runs out)\n"
+        "  --sd-write-abort MODE  CMD0 or a power-off while a card still programs: keep (default: a hardware warning,\n"
+        "                      the data is kept) or lose (the command's sectors are unreadable until written again)\n"
         "  --write-log FILE    write each write command's sectors as 'time device first-sector count' lines\n"
         "                      (physical sectors of the card or the internal flash)\n"
         "  --persist DIR       keep what the firmware writes in DIR/internal.cow and DIR/microsd-<card>.cow; DIR is made if missing\n"
@@ -508,6 +510,7 @@ int main(int argc, char **argv)
     static storage_hooks_t hooks[2] = { { .dev = "sd" }, { .dev = "internal" } };
     const char *write_log = 0;
     int torn_mode = SDCARD_TORN_MIX;
+    bool abort_lose = false;
 
     if (!(dumps = calloc((size_t)argc + 1, sizeof *dumps))) { perror("ap30emu"); return 1; }
     for (int i = 1; i < argc; i++) {
@@ -563,6 +566,11 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--export-emmc") && v) { export_path[1] = v; i++; }
         else if (!strcmp(a, "--persist") && v) { persist = v; i++; }
         else if (!strcmp(a, "--write-log") && v) { write_log = v; i++; }
+        else if (!strcmp(a, "--sd-write-abort") && v) {
+            if (strcmp(v, "keep") && strcmp(v, "lose")) return fail("--sd-write-abort: keep or lose, not \"%s\"", v);
+            abort_lose = !strcmp(v, "lose");
+            i++;
+        }
         else if (!strcmp(a, "--power-cut-torn") && v) {
             if (!strcmp(v, "mix")) torn_mode = SDCARD_TORN_MIX;
             else if (!strcmp(v, "old")) torn_mode = SDCARD_TORN_OLD;
@@ -942,6 +950,7 @@ bad:
         cards[k].on_write = hook_write;
         if (hooks[k].ncuts) cards[k].cut_at = hooks[k].cuts[0];
         cards[k].torn_mode = (uint8_t)torn_mode;
+        cards[k].abort_lose = abort_lose;
         /* Where the read times in timing.c come from. The internal flash: 100 us before a command's first block (MUNIX M6a R1: CMD17 185 / 160 us at
          * 24 / 48 MHz, emulated 183 / 175) and 3.15 us between blocks (T11 at 256 sectors per command, spinning:
          * 19696 KiB/s measured, 19697 emulated). The microSD (the 512 GB

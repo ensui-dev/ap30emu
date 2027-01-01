@@ -358,6 +358,9 @@ static void data_tick(emu_t *e, void *arg)
             int how;
             emu_time_t prog = sdcard_prog_ps(c, &how);
             event_schedule(e, &m->busy_ev, e->now + dt + prog);
+            c->prog_lba = c->lba - c->blocks_done;
+            c->prog_n = c->blocks_done;
+            c->prog_end = e->now + dt + prog;
             if (how != 2) {                      /* 2: a pause a script asked for */
                 bool in = m->which;
                 timing_use(e, in ? TM_INT_PAUSE_EVERY : TM_SD_PAUSE_EVERY, 0);   /* decided whether this one pauses */
@@ -412,6 +415,23 @@ static void start_data(mshc_t *m, int dir, emu_time_t now)
 }
 
 /* ---- commands ---------------------------------------------------------------------------------- */
+/* CMD0 and a power-off end the programming in progress; the sectors may be destroyed (SD Physical Layer Simplified
+ * Specification, section 4.3). By default we say so and keep them: whether a given card loses them isn't known. */
+static void prog_abort(mshc_t *m, sdcard_t *c, const char *what)
+{
+    emu_t *e = m->soc->emu;
+    uint64_t n = c->prog_n;
+    if (!n || e->now >= c->prog_end || c->hung) return;
+    c->prog_n = 0;
+    emu_hwwarn(e, "sd-write-abort", "%s: %s while the card still programs sectors %llu to %llu (%llu us left): this may destroy them%s", m->name,
+               what, (unsigned long long)c->prog_lba, (unsigned long long)(c->prog_lba + n - 1),
+               (unsigned long long)((c->prog_end - e->now) / PS_PER_US), c->abort_lose ? "" : " (kept here; --sd-write-abort lose)");
+    if (!c->abort_lose) return;
+    bool all = sdcard_spoil(c, c->prog_lba, c->prog_lba + n - 1);
+    emu_log(e, LOG_INFO, "%s: sectors %llu to %llu can't be read until they are written again%s", m->name, (unsigned long long)c->prog_lba,
+            (unsigned long long)(c->prog_lba + n - 1), all ? "" : " (only the first of them: too many unreadable sectors)");
+}
+
 static void cmd_done(emu_t *e, void *arg)
 {
     mshc_t *m = arg;
@@ -422,7 +442,13 @@ static void cmd_done(emu_t *e, void *arg)
     uint32_t r[4] = { 0 };
     bool busy = false;
     int dd = DATA_NONE, rt = RESP_NONE;
-    if (c && (m->pwren & 1)) rt = sdcard_cmd(c, idx, m->cmdarg, r, &busy, &dd);
+    if (c && (m->pwren & 1)) {
+        if (idx == 0 && !c->hung) {
+            prog_abort(m, c, "CMD0");
+            if (event_queued(&m->busy_ev)) event_schedule(e, &m->busy_ev, e->now);   /* it releases DAT0 */
+        }
+        rt = sdcard_cmd(c, idx, m->cmdarg, r, &busy, &dd);
+    }
     m->cmd &= ~(1u << 31);
     m->cmd_busy = false;
     m->rintsts |= R_CD;
@@ -573,7 +599,7 @@ static void mshc_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         bool was = m->pwren & 1;
         m->pwren = v;
         sdcard_t *k = card(m);
-        if (was && !(v & 1) && k) { sdcard_power_cycle(k); busy_cancel(m); m->identified = false; }
+        if (was && !(v & 1) && k) { prog_abort(m, k, "power off"); sdcard_power_cycle(k); busy_cancel(m); m->identified = false; }
         break;
     }
     case 0x08: m->clkdiv = v; break;

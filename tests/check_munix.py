@@ -40,7 +40,7 @@ def run(image, until, trace=None, extra=()):
 
 
 def check_t0(munix):
-    rc, log = run(os.path.join(munix, "build/t0/T0.IMG"), "0.5s")
+    rc, log = run(os.path.join(munix, "build/t0/T0.IMG"), "0.7s")      # the report takes its time on the serial line
     vals = dict(re.findall(r"uart1> T0 (\w+)=(0x[0-9A-F]+)", log))
     want = {"MPU_DREGION": 0x00, "ICTR": 0x7, "NVIC_IPR_READBACK": 0xF8, "CPUID": 0x412FC230,
             "PMU_SYS_REG3": 0x18DF, "CORE_MHZ": 0x30}      # as reported by the device (MUNIX tests/results)

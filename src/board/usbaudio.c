@@ -6,8 +6,9 @@
  * CS43198 [inferred: measured is only that it takes the CS43198 off the jacks], GPIO1_4 is the amplifier, GPIO2_1
  * mutes (board.c).
  * The built-in PC (--usb pc) plays a WAV file to it (--usb-audio): 48 kHz, one packet of 48 frames per millisecond, at
- * the PC's full volume, cut to 24 bits, the most the chip takes. A sample at full scale comes out as 1.0; how loud
- * that is next to the CS43198 isn't known.
+ * the PC's full volume, cut to 24 bits, the most the chip takes. 1.0 is the CS43198's full scale
+ * (2 Vrms); this chip's is 0.94 Vrms by its datasheet, so its samples come out at 47 % (sound.usb_level), taking the
+ * amplifier's gain to be the same for both [inferred].
  * Not modelled: the chip's USB descriptors and other rates, its microphone, its HID part, its volume control.
  */
 #include <math.h>
@@ -56,8 +57,9 @@ static void packet(emu_t *e, void *arg)
         return;
     }
     bool heard = false;
+    float level = (float)TM_USE(e, USB_LEVEL) / 100;
     for (unsigned i = 0; i < n; i++) {
-        float l = sample(u, b + i * size), r = u->channels == 2 ? sample(u, b + i * size + size / 2) : l;
+        float l = level * sample(u, b + i * size), r = u->channels == 2 ? level * sample(u, b + i * size + size / 2) : l;
         heard = board_usb_audio_frame(u->soc->board, RATE, l, r);
     }
     if (heard != u->sounded || !u->silent_noted) {

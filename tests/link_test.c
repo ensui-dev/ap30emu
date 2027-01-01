@@ -56,6 +56,8 @@ static void send(const void *p, unsigned n) { for (unsigned i = 0; i < n; i++) u
 
 static void uart_tests(void)
 {
+    CHECK(ur(TFL) == 19 && (ur(USR) & 1) && ur(LCR) == 3, "UART1 still sends the loader's last line");
+    run_us(2000);
     setup(13);
     CHECK(fabs(uart_baud(&s->uart[1]) - 115384.6) < 1, "24 MHz / 16 / 13: 115385 baud");
     CHECK((ur(LSR) & 0x60) == 0x60 && ur(USR) == 6 && (ur(IIR) & 0xCF) == 0xC1, "idle: LSR, USR, IIR");
@@ -183,7 +185,7 @@ static void usb_audio_tests(const char *path)
     CHECK(nsink == 0, "GPIO0_12 low: the CS43198 is the source, nothing comes out");
     pin(0, 12, true);
     run_us(1000);
-    CHECK(nsink == 48 && last_fs == 48000 && last_l == 0.5f && last_r == -0.25f, "GPIO0_12 high: 48 frames per millisecond");
+    CHECK(nsink == 48 && last_fs == 48000 && fabsf(last_l - 0.5f * 0.47f) < 1e-6f && fabsf(last_r + 0.25f * 0.47f) < 1e-6f, "GPIO0_12 high: 48 frames per millisecond, at 47 %");
     pin(2, 1, true);
     run_us(1000);
     CHECK(nsink == 96 && last_l == 0, "GPIO2_1 high: muted");
