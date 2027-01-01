@@ -1503,6 +1503,36 @@ class SaveStates(unittest.TestCase):
             self.assertIn(": 6 frames", p.stderr)              # 0, 40, ... 200 ms
 
 
+# the charger's status pin (GPIO2_3) and the USB status bits (GRF 0xE8), printed as two digits on UART1 at every change
+CHARGER_PRINT = """
+  ldr r0, =0x50030050
+  ldr r1, =0x500100e8
+  ldr r5, =0x400B0000
+  mov r7, #-1
+1:ldr r2, [r0]
+  ubfx r2, r2, #3, #1
+  ldr r3, [r1]
+  and r3, r3, #15
+  ldr r4, [r0]                 @ both from before or after a change
+  ubfx r4, r4, #3, #1
+  cmp r4, r2
+  bne 1b
+  orr r6, r2, r3, lsl #4
+  cmp r6, r7
+  beq 1b
+  mov r7, r6
+  adds r2, #'0'
+  str r2, [r5]
+  cmp r3, #10
+  ite lo
+  addlo r3, #'0'
+  addhs r3, #('a' - 10)
+  str r3, [r5]
+  movs r3, #10
+  str r3, [r5]
+  b 1b
+"""
+
 # SAR-ADC channel 0 (battery), printed as three hex digits on UART1 whenever the code changes
 BATTERY_PRINT = """
   ldr r4, =0x400D0000          @ SAR-ADC
@@ -3469,6 +3499,15 @@ class Inputs(unittest.TestCase):
         self.assertGreaterEqual(len(ramp), 8, codes)
         self.assertEqual(ramp, sorted(ramp), codes)
         self.assertIn("input: battery 3000 -> 4000 mV over 0.100 s", log)
+
+    def test_charger_pin_and_usb_status_follow_the_cable(self):
+        # MUNIX M5: status 0xE and pin 0 with the cable in, 0 and 1 without; with the cable and a full battery the pin is 1 too
+        rc, log = run_script(CHARGER_PRINT, "0.1s vbus on\n0.2s charger done\n0.3s vbus off\n0.4s vbus on\n0.5s charger charging\n0.6s reset\n0.7s quit\n")
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(re.findall(r"uart1> ([0-9a-f]{2})$", log, re.M), ["10", "0e", "1e", "10", "1e", "0e", "0e"], log)
+        self.assertIn("input: charger done", log)
+        rc, log = run_script(CHARGER_PRINT, "0.1s charger full\n")
+        self.assertEqual(rc, 1)
 
     def test_systick_reads_lose_no_ticks(self):
         # SysTick on the core clock across 20000 passes that read SYST_CSR (each read brings the counter up to date)

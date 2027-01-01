@@ -13,7 +13,7 @@
 #include "util/compat.h"
 
 #define STATE_MAGIC   "AP30EMU-STATE\0\0"
-#define STATE_FORMAT  21u
+#define STATE_FORMAT  22u
 
 void st_fail(st_t *st, const char *fmt, ...)
 {

@@ -13,8 +13,10 @@
  *  - Power (= wheel push, PLAYON) GPIO2_5: input, high = pressed.
  *  - Battery on SAR-ADC channel 0 through a 2:1 divider (mV = code * 5000 / 1024);
  *    the stock firmware powers off at boot at <= 3299 mV without USB power.
- *  - VBUS: GRF_SOC_USB_STATUS bit 0 (VBUS valid) and bit 1 (B-session valid).
- *  - Charger "full": GPIO2_3, input, high = full.
+ *  - USB power: GRF_SOC_USB_STATUS bits 1-3 (B session, A session, session end), 0xE with the cable in; bit 0 (VBUS valid) is never
+ *    set [measured, MUNIX M5]. They change one after the other within about 1 ms on the device, here at once.
+ *  - Charger status: GPIO2_3, input, 0 = charging, 1 = not charging: without the cable [both measured, M5, in the same
+ *    millisecond as USB power] and, with it, when the battery is full or the charger has stopped [inferred: the usual status pin].
  *  - Volume wheel (ALPS encoder): phase A = GPIO2_0, B = GPIO2_9, external pull-ups.
  *    The firmware counts every A edge; after it, A == B means "volume up" (0x400).
  *    One emulated step = one detent: each phase changes once, half a detent apart (up: B then A; down: A then
@@ -54,6 +56,8 @@
 #include "../state.h"
 
 #define POWERHOLD_BANK 2
+#define CHARGER_BANK 2
+#define CHARGER_PIN 3
 #define POWERHOLD_PIN  6
 #define BACKLIGHT_PIN  4
 #define POWER_KEY_PIN  5
@@ -76,6 +80,7 @@ struct board {
     bool pins_warned;
     unsigned battery_mv;
     bool vbus;
+    bool charge_done;                            /* the charger has stopped, though there is USB power */
     bool wheel_a, wheel_b;                       /* where the wheel stands; what the pins see is in pin[] */
     /* contacts: the eight keys, Power, the wheel's phases. A bouncing one changes at `next` until `until` */
     struct { bool want, pin; emu_time_t next, until; } contact[CONTACTS];
@@ -308,7 +313,6 @@ void board_reset(board_t *b)
     for (int i = 0; i < 8; i++) b->soc->saradc.level[i] = 0;
     board_set_battery_mv(b, b->battery_mv);
     board_set_vbus(b, b->vbus);
-    gpio_set_input(b->soc, 2, 3, false);          /* charger not reporting "full" */
     gpio_set_input(b->soc, 0, 12, true);          /* output source switch: pull-up (M7a) */
     b->wheel_pending = 0;
     b->wheel_half = 0;
@@ -553,8 +557,14 @@ void board_set_vbus(board_t *b, bool on)
     if (on && board_powered_off(b)) emu_request_power_cycle(b->soc->emu, "USB power connected");
     b->vbus = on;
     uint32_t *st = &b->soc->grf.reg[0xE8 / 4];
-    *st = on ? (*st | 3u) : (*st & ~3u);
+    *st = on ? (*st | 0xEu) : (*st & ~0xEu);
+    gpio_set_input(b->soc, CHARGER_BANK, CHARGER_PIN, !on || b->charge_done);
     if (b->vbus_fn) b->vbus_fn(b->vbus_ctx, on);
+}
+void board_set_charge_done(board_t *b, bool done)
+{
+    b->charge_done = done;
+    gpio_set_input(b->soc, CHARGER_BANK, CHARGER_PIN, !b->vbus || done);
 }
 void board_on_usb(board_t *b, void (*vbus)(void *ctx, bool on), void (*lines)(void *ctx, uint64_t when), void *ctx)
 {

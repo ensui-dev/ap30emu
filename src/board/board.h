@@ -64,9 +64,11 @@ void board_stay_off(board_t *b);                /* after a reset of the board's 
 /* battery voltage on SAR-ADC channel 0 (2:1 divider, 2.5 V reference: code = mV * 1024 / 5000) */
 void board_set_battery_mv(board_t *b, unsigned mv);
 unsigned board_battery_mv(const board_t *b);
-/* USB power present (GRF_SOC_USB_STATUS bits 0/1) */
+/* USB power present (GRF_SOC_USB_STATUS bits 1-3; the charger's status pin follows it) */
 void board_set_vbus(board_t *b, bool on);
 bool board_vbus(const board_t *b);
+/* the charger has stopped (battery full, too hot or cold, a fault: its status pin doesn't tell which) */
+void board_set_charge_done(board_t *b, bool done);
 /* the USB host model follows the cable: vbus is called whenever VBUS is set (in / out), lines when the firmware works the
  * switch in the data lines */
 void board_on_usb(board_t *b, void (*vbus)(void *ctx, bool on), void (*lines)(void *ctx, uint64_t when), void *ctx);

@@ -463,13 +463,14 @@ def check_m5(munix):
     No ADC timeout, no invalid wheel sample, no hardware warning."""
     img = os.path.join(munix, "build/m5/M5.IMG")
     with tempfile.TemporaryDirectory() as d:
-        sc, png = os.path.join(d, "in.txt"), os.path.join(d, "s.png")
+        sc, png0, png = (os.path.join(d, n) for n in ("in.txt", "s0.png", "s.png"))
         with open(sc, "w") as f:
             f.write("3s tap right\n3.5s tap up\n4s tap left\n4.5s tap down\n5s tap function\n5.5s tap play\n"
-                    "6s tap b\n6.5s tap a\n7s wheel +3\n8s wheel -2\n9s tap power\n10s vbus on\n12s press b\n"
-                    "15.5s release b\n16.9s dump %s\n" % png)
+                    "6s tap b\n6.5s tap a\n7s wheel +3\n8s wheel -2\n9s tap power\n9.9s dump %s\n10s vbus on\n12s press b\n"
+                    "15.5s release b\n16.9s dump %s\n" % (png0, png))
         rc, log = run(img, "17s", extra=["--input", sc])
-        text = screentext.screen_text(png, munix) if os.path.exists(png) else ""
+        # the first key's line has left the screen by the end
+        text = "\n".join(screentext.screen_text(p, munix) for p in (png0, png) if os.path.exists(p))
         with open(sc, "w") as f:
             f.write("3s press b\n6.5s release b\n")
         rc2, log2 = run(img, "10s", extra=["--input", sc])
@@ -481,7 +482,7 @@ def check_m5(munix):
         if not m or not 0 <= int(m[2]) - code <= 1 or abs(int(m[1]) - ms) > 2:
             bad.append("%s (%d, known after %d ms): %s" % (name, code, ms, m[0] if m else "not seen"))
     for want in ("WHL -006 A003 B003 1ST B", "WHL +004 A002 B002 1ST A", "INVALID 0", "ADC TO 0 FLAG 0",
-                 "PWR 0, HIGH FOR 100 MS", "USB 0>3", "POWER OFF, USB 1", "STILL ON 1S LATER, USB 1"):
+                 "PWR 0, HIGH FOR 100 MS", "USB 0>E", "CHG FULL 1>0", "POWER OFF, USB 1", "STILL ON 1S LATER, USB 1"):
         if want not in text:
             bad.append("screen lacks '%s'" % want)
     if "HARDWARE" in log or "HARDWARE" in log2:
@@ -525,7 +526,7 @@ def check_m5b(munix):
         bad.append("%d Up repeats" % t1.count("UP REPEAT"))
     if rc1 != 6 or "POWERHOLD driven low" not in log1:
         bad.append("Power hold did not power off (exit %d)" % rc1)
-    if "CHARGING" not in tc1 or "M5B INPUT" not in tc2 or "USB 3" not in tc2:
+    if "CHARGING" not in tc1 or "M5B INPUT" not in tc2 or "USB E" not in tc2:
         bad.append("charge screen / monitor with USB not as expected")
     m = re.search(r"\[\s*([\d.]+)\] info  board: POWERHOLD driven low", log2)
     if rc2 != 6 or not m or not 10.5 <= float(m.group(1)) <= 12.5:

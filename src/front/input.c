@@ -27,6 +27,7 @@
  *                             the internal flash); at most 10 s
  *   5s   battery 3600     battery voltage in mV, from now on
  *   6s   battery 3300 60s linear change from the voltage at 6 s to 3300 mV over 60 s (10 ms steps)
+ *   6s   charger done     the charger has stopped though there is USB power (battery full, too hot or cold, a fault); `charging`
  *   8s   bluetooth play   a button on the headphones (play, next, previous); on / off: they are switched on / off
  *   8s   bluetooth send CV1    the Bluetooth module sends these bytes (\xNN for others) at that moment, in any state
  *   7s   reset            a system reset as the watchdog's: RAM and the PMU's scratch registers keep their contents
@@ -226,7 +227,7 @@ static int irq_from_name(const char *n)
     return *n >= '0' && *n <= '9' && !*e && v < IRQ_LINES ? (int)v : -1;
 }
 
-enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_IRQ, S_DEAF, S_CARD, S_WAIT };
+enum { S_PRESS, S_RELEASE, S_WHEEL, S_SET, S_DUMP, S_QUIT, S_BATTERY, S_CHARGER, S_HANG, S_SDFAULT, S_WPAUSE, S_TIMING, S_RESET, S_BT, S_SWAP, S_STICK, S_IRQ, S_DEAF, S_CARD, S_WAIT };
 enum { C_NEXT, C_RANGE, C_NONE, C_WRITES, C_READS, C_READ_ONLY };
 enum { W_UART, W_SCREEN, W_CHANGE, W_STILL, W_LIT, W_DARK, W_SOUND, W_SILENCE, W_COUNT };
 static const char *const wait_name[W_COUNT] = { "uart", "screen", "change", "still", "lit", "dark", "sound", "silence" };
@@ -549,6 +550,11 @@ script_t *script_load(const char *path, char *err, int errlen)
             it.arg = (int)mv;
             if (nf >= 4 && !parse_time(a2, &it.dur)) goto bad;
             add(sc, it);
+        } else if (!strcmp(cmd, "charger")) {
+            if (strcmp(a1, "charging") && strcmp(a1, "done")) goto bad;
+            it.kind = S_CHARGER;
+            it.arg = !strcmp(a1, "done");
+            add(sc, it);
         } else if (!strcmp(cmd, "dump") && nf >= 3) {
             it.kind = S_DUMP;
             snprintf(it.path, sizeof it.path, "%s", a1);
@@ -714,6 +720,10 @@ static void run_item(script_t *sc, const sitem_t *it)
         if (board_powered_off(b)) emu_log(s->emu, LOG_INFO, "script: %s ignored, the player is off", it->arg ? "power_cut" : "reset");
         else if (it->arg) emu_request_power_cycle(s->emu, "script: power_cut");
         else emu_request_reset(s->emu, "script: reset");
+        break;
+    case S_CHARGER:
+        board_set_charge_done(b, it->arg);
+        emu_log(s->emu, LOG_INFO, "input: charger %s%s", it->arg ? "done" : "charging", board_vbus(b) ? "" : " (once there is USB power)");
         break;
     case S_BATTERY:
         event_cancel(s->emu, &sc->ramp_ev);      /* a new value replaces a ramp still running */

@@ -86,6 +86,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Fixed
 
+* The charger's status pin follows the cable as measured on an AP30 (MUNIX M5): 0 while charging, 1 without USB power; it was always 0.
+  `charger done` in an input script stops the charging. The USB status bits read 0xE with the cable in, as measured, instead of 3.
 * A mailbox access with PD_HIGH off now really holds off the watchdog, as measured on an AP30 (no reset for 81 s). The log said so, but
   the watchdog still reset the player. A hung access to RAM still ends with the watchdog's reset. `--bus-hang watchdog|hold` makes it always or
   never end them.
