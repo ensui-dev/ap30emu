@@ -7,19 +7,30 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
+Measured times: the processor, both storages, the DAC, Bluetooth and the FLAC accelerator as on a real player. And the real boot loader can run.
+
+In short, against 0.4.0:
+
+* Divides and multiplies take as many cycles as on an AP30; loads, stores and interrupts come closer, with some still off by one to four cycles at 200 MHz.
+* A microSD read of one sector takes 0.13 ms instead of 0.7 ms, and a write to the internal flash depends on its length and place. All of it comes from one player and one card.
+* `--loader` runs a boot loader's own code, from a dump of your player or written by you.
+* Core B's memory without power reads as 0 instead of hanging, as on the player.
+* New warnings for mistakes when changing clocks, and for a DAC set to another sample rate than it gets.
+* Firmware with tight timing may behave differently than in 0.4.0. Every time can be changed (`--list-timings`).
+* Save states from 0.4.0 don't load; what `--persist` saved does.
+
 ### Added
 
 * `--loader FILE` runs a boot loader's own code at every start, as the player does, instead of the built-in hand-off: a dump of your own player's loader
   area, or a loader you wrote. It sits in the emulated flash in five copies, and a damaged copy is passed over. With a player's loader, its serial output, its choice of
   the firmware slot, its restarts and its USB mode (Right held at the start, with USB power) come from its code. `flash` uses the one already there
   (`--emmc`, `--persist`), `[boot] loader` in the configuration sets it for every run. No loader comes with the emulator; without one nothing changes.
-
 * Script line `hifiacc stall N [always]`: the N-th run of the audio accelerator HIFIACC since power-on gives no output and never ends.
 * The serial flash controller (SFC), with no flash connected, as on the AP30. A boot loader that looks for one no longer waits in vain.
-
 * Hardware warnings for clock changes: `pll-changed-in-use` (the PLL changed while the system runs from it), `pll-not-locked` (switched to it before it has locked) and
   `systick-old-reload-a` / `-b` (a core's SysTick still has the reload value for its old clock, three periods after the change).
-
 * `--no-power hang`: core A's access to core B's memory or the mailbox hangs the bus while their power is off, as the emulator assumed until now.
 
 ### Changed
@@ -49,7 +60,6 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * The clock selectors have the manual's reset values, and the SAR-ADC shows its interrupt flag only with the interrupt enabled (MUNIX T38).
 * The audio accelerator HIFIACC needs a core-B clock for each filter coefficient and sample (MUNIX M12a: core B's share with a 192 kHz FLAC of order 32 was 54 % on an AP30,
   42 % here before, 52 % now). It answered at once. New timing `accel.hifiacc`.
-* `tools/experiment.py` stopped with an error for factors of 10000 and more.
 * I2S1's master clock divider CKR.MDIV 0 divides by 1, as the TRM's table says. It divided by 2, so a firmware that wrote 0 by mistake
   at 176.4 kHz played at the right speed here. New hardware warning `dac-wrong-rate`: 100 ms of sound while the DAC's sample-rate setting differs from LRCK.
 * The USB PHY's control registers (GRF_USBPHY_CON0-8) have the TRM's reset values (they were 0).
@@ -60,6 +70,7 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 * Core B's SysTick went on counting while the core was held in reset.
 * The UART's shadow registers (such as SFE, which switches the FIFOs on) had no effect.
+* `tools/experiment.py` stopped with an error for factors of 10000 and more.
 
 ## [0.4.0] - 2027-01-01
 
