@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) the ap30emu contributors
+name: The emulator differs from a player
+description: Your firmware behaves or is timed differently on a real AP30.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: player
+    attributes:
+      label: What the player does
+      description: With figures, if it's about time, and how you measured them.
+    validations:
+      required: true
+  - type: textarea
+    id: emulator
+    attributes:
+      label: What the emulator does
+      description: The command line, and the same figures.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: The player and the firmware
+      description: The firmware and its version, the card's make and size, what was connected. No serial numbers.
+    validations:
+      required: true
+  - type: textarea
+    id: small
+    attributes:
+      label: The smallest program that shows it
+      description: If you have one. It makes an answer much more likely.

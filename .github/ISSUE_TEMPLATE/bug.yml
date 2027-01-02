@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) the ap30emu contributors
+name: The emulator does something wrong
+description: A crash, a wrong result, an option that doesn't work, a build that fails.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what should happen instead
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: The command line and the steps
+      description: Name the firmware and its version. Don't attach official images or dumps; firmware of your own is welcome.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      description: The output of ap30emu --version, and your operating system and processor.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The end of the log, and every line with "hardware warning". No names of people, serial numbers or Bluetooth addresses.
+      render: text

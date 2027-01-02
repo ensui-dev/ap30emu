@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) the ap30emu contributors
+blank_issues_enabled: true
+contact_links:
+  - name: A security problem (private)
+    url: https://github.com/ensui-dev/ap30emu/security/advisories/new
+    about: Only the maintainers see it. What counts is in SECURITY.md.
+  - name: The AP30 and its original firmware
+    url: https://github.com/ensui-dev/hidizs-ap30-docs
+    about: Questions about the player itself.

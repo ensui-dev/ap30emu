@@ -168,6 +168,11 @@ cores; stopping doesn't change the run. `--symbols my.elf` puts function names b
 `--watch ADDR[,ADDR]` logs every CPU or DMA store that changes a word, also through an alias such as core B's
 HIGHRAM0 at address 0, and every CPU write to a device register at that address (both slow the emulator down).
 
+## Contributing
+
+Contributions are welcome, also without a player: [CONTRIBUTING.md](CONTRIBUTING.md) says where to start. Security problems go through
+[SECURITY.md](SECURITY.md).
+
 ## Rules
 * Licence: MIT (COPYING), compatible with GPL-2.0-only.
 * Clean room: the emulator is written from the RKNanoD TRM, component data sheets and the

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) the ap30emu contributors
+name: An idea or a change you'd like to make
+description: Before you write the code.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What is missing, and what you'd use it for
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How it could work
+  - type: checkboxes
+    id: self
+    attributes:
+      label: Who does it
+      options:
+        - label: I'd like to do this myself.
