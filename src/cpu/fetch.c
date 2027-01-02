@@ -9,7 +9,8 @@
 #include <stdlib.h>
 #include "cpu_int.h"
 
-struct fetch_tab fetch_tab[2];
+struct fetch_tab fetch_tab[4];
+static bool core_b;                              /* fetch_init: the table being made is core B's */
 
 typedef struct {
     int8_t n;                                    /* words requested and not yet used up (0-3), the one PC is in first */
@@ -93,7 +94,9 @@ static unsigned finish(fu_t *f, unsigned ev, int n, int w)
         int t = 1;
         if (f->sb > t) { n += f->sb - t; t = f->sb; }
         run(f, t, w);
-        f->end = f->sb = (int8_t)(max(f->end, t + 1) + (ev == FE_STORE ? 1 : max(n0 - 1, 1)));   /* [fitted: T10's H7 and
+        if (core_b) n++;                         /* core B's own RAMs: a cycle more, for the store and for the bank [fitted: MUNIX
+                                                  * T45 at four clock settings; core A's rows don't have it] */
+        f->end = f->sb = (int8_t)(max(f->end, t + 1) + core_b + (ev == FE_STORE ? 1 : max(n0 - 1, 1)));   /* [fitted: T10's H7 and
                                                   * J5, T22's K4-K6; a multiple store's the same, inferred] */
         f->ifetch = 0;
         break;
@@ -138,8 +141,10 @@ void fetch_init(void)
     static bool done;
     if (done) return;
     done = true;
-    for (int w = 0; w < 2; w++) {
-        struct fetch_tab *t = &fetch_tab[w];
+    for (int tab = 0; tab < 4; tab++) {
+        const int w = tab & 1;
+        struct fetch_tab *t = &fetch_tab[tab];
+        core_b = tab >> 1;
         static fu_t all[FS_MAX];                 /* between instructions */
         static fu_t in[FS_IN];                   /* an instruction has its words and starts */
         unsigned na = 0, ni = 0, di = 0;
@@ -183,10 +188,9 @@ void fetch_init(void)
 
 struct frun { struct frun *next; uint8_t k, w, before; uint16_t step[64]; struct fs_step t[]; };
 
-const struct fs_step *fetch_run(unsigned wait, const uint16_t *step, unsigned k, unsigned *before)
+const struct fs_step *fetch_run(unsigned w, const uint16_t *step, unsigned k, unsigned *before)
 {
     static struct frun *hash[1024];              /* kept: programs have few different ones */
-    const unsigned w = wait != 0;
     const struct fetch_tab *t = &fetch_tab[w];
     uint32_t h = w;
     for (unsigned i = 0; i < k; i++) h = h * 31 + step[i];
@@ -218,13 +222,12 @@ const struct fs_step *fetch_run(unsigned wait, const uint16_t *step, unsigned k,
 
 struct flast { struct flast *next; uint16_t v[4], step[64]; uint8_t k, w, wide; int8_t late; struct fs_step t[4][FS_MAX]; };
 
-const struct fs_step *fetch_run_last(unsigned wait, const uint16_t *step, unsigned k, bool wide, const uint16_t v[4],
+const struct fs_step *fetch_run_last(unsigned w, const uint16_t *step, unsigned k, bool wide, const uint16_t v[4],
                                      int late)
 {
     static struct flast *hash[1024];
-    const unsigned w = wait != 0;
     const struct fetch_tab *t = &fetch_tab[w];
-    uint32_t h = (uint32_t)(late + 8) * 4 + w * 2 + wide;
+    uint32_t h = (uint32_t)(late + 8) * 8 + w * 2 + wide;
     for (unsigned i = 0; i < k; i++) h = h * 31 + step[i];
     for (unsigned i = 0; i < 4; i++) h = h * 31 + v[i];
     struct flast **head = &hash[(h ^ h >> 10) & 1023], *r;
@@ -237,7 +240,7 @@ const struct fs_step *fetch_run_last(unsigned wait, const uint16_t *step, unsign
         r->k = (uint8_t)k; r->w = (uint8_t)w; r->wide = wide; r->late = (int8_t)late;
         memcpy(r->v, v, sizeof r->v);
         memcpy(r->step, step, k * sizeof *step);
-        const struct fs_step *run = k ? fetch_run(wait, step, k, 0) : 0;
+        const struct fs_step *run = k ? fetch_run(w, step, k, 0) : 0;
         for (unsigned i = 0; i < 4; i++) {
             unsigned ev = v[i] >> 8;
             for (unsigned a = 0; a < t->nstate; a++) {

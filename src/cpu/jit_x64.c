@@ -48,6 +48,7 @@ struct jit_block {
     uint32_t pc, fbase, fsz;                     /* compiled for this mapping */
     uint32_t ro, bytes;                          /* RAM offset and length of the guest code covered */
     uint32_t map;                                /* the mapping's number (jit_link.h) */
+    uint8_t ftn;
     uint8_t fw;                                  /* fetch wait states baked into the cycle counts */
     bool plain;                                  /* core_t.fetch_plain: literals read directly */
     uint8_t code[] __attribute__((aligned(16)));
@@ -520,6 +521,7 @@ static bool multi_decode(unsigned jop, uint32_t h1, uint32_t h2, struct ldst *d)
 static struct {
     ram_t *r; struct dc_entry *base; uint32_t fbase, olim, fsz, fw, map;
     bool plain; const uint8_t *ptr;              /* core_t.fetch_plain, fetch_ptr */
+    unsigned ftn;                                /* the number of */
     const struct fetch_tab *ft;                  /* the fetch unit's costs at fw */
     uint8_t *ind[64]; unsigned nind;             /* jumps to the block's indirect exit (PC already in the core) */
 } cx;
@@ -673,7 +675,7 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
                 b1(0xC1); b1(0xE7); b1(8);                                  /* shl edi, 8: 2 * FS_MAX */
                 b1(0xC1); b1(0xE2); b1(8);                                  /* shl edx, 8: the wait, FS_MAX */
             }
-            last = fetch_run_last(cx.fw, p->step, k0, wide, v, p->kind >= 0 && p->kind != LS_STORE_PEND);
+            last = fetch_run_last(cx.ftn, p->step, k0, wide, v, p->kind >= 0 && p->kind != LS_STORE_PEND);
             emit_flast(last, pc);
             goto timed;
         }
@@ -696,7 +698,7 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
         }
         const uint16_t v[4] = { FLAST(FE_DATA, 1 + d->cnt), FLAST(FE_DATA, 1 + d->cnt),
                                 FLAST(FE_STOREM, 1 + d->cnt), FLAST(FE_STOREM, 1 + d->cnt) };
-        last = fetch_run_last(cx.fw, p->step, k0, wide, v, 0);
+        last = fetch_run_last(cx.ftn, p->step, k0, wide, v, 0);
         emit_flast(last, false);
     }
     if (d->wb) { op1(0x81, d->db ? 5 : 0, R(d->n)); b4(d->size); }          /* add / sub dword [r n], size */
@@ -765,7 +767,7 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         st_eax(d->t);
         unsigned n = p->kind == LSK_NONE ? alone : p->kind < LS_LOAD ? 2 + (unsigned)p->kind : p->kind == LS_LOAD_WB ? 2 : 1;
         const uint16_t ev = FLAST(FE_LOAD, n + (cx.fw != 0)), v[4] = { ev, ev, ev, ev };
-        last = fetch_run_last(cx.fw, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : (int)alone - (int)n);
+        last = fetch_run_last(cx.ftn, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : (int)alone - (int)n);
         emit_frun(last);
         goto timed;
     }
@@ -804,7 +806,7 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
                 else n = 3;
             }
             const uint16_t v[4] = { FLAST(FE_DATA, n), FLAST(FE_DATA, n + 1), FLAST(FE_LOAD, n), FLAST(FE_LOAD, n + 1) };
-            last = fetch_run_last(cx.fw, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : (int)alone - (int)n);
+            last = fetch_run_last(cx.ftn, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : (int)alone - (int)n);
             emit_flast(last, false);
             goto timed;
         }
@@ -857,7 +859,7 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
                 b1(0x00); b1(0xC0);              /* add al, al */
                 op1(0x88, 0, OFF(ls_kind));      /* mov [ls_kind], al */
             }
-            last = fetch_run_last(cx.fw, p->step, k0, wide, v, direct ? 1 - (int)n : 0);
+            last = fetch_run_last(cx.ftn, p->step, k0, wide, v, direct ? 1 - (int)n : 0);
             emit_flast(last, false);
             p->kind = !sure ? LSK_ANY : direct || d->mode == 1 ? LS_STORE : LS_STORE_PEND;
             p->rt = -1;
@@ -1287,7 +1289,7 @@ static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry
     uint16_t step[5] = { FSTEP(0, FE_PLAIN, 1) };   /* the IT instruction, then 1 cycle each, taken or skipped */
     for (unsigned k = 0; k < nin; k++) step[1 + k] = FSTEP(x[k]->wide, FE_PLAIN, 1);
     unsigned before;
-    fetch_run(cx.fw, step, 1 + nin, &before);
+    fetch_run(cx.ftn, step, 1 + nin, &before);
     uint8_t *check = 0;
     if (nin) {                                   /* lea rax, [r12 + before]; cmp rax, r14: ...; patched below */
         b1(0x49); b1(0x8D); b1(0x84); b1(0x24); b4(before);
@@ -1310,7 +1312,7 @@ static uint32_t emit_it_inline(core_t *c, struct dc_entry *base, struct dc_entry
         add_r13(1);
         if (skip) patch(skip, bp);
     }
-    emit_frun(fetch_run(cx.fw, step, 1 + nin, 0));
+    emit_frun(fetch_run(cx.ftn, step, 1 + nin, 0));
     add_r13(1);                                  /* the IT instruction */
     *ninsn += 1 + nin;
     if (nin == cnt) {
@@ -1463,8 +1465,8 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
     const uint32_t fsz = c->fetch_size, olim = fsz - 3, fw = c->fetch_wait;
     uint32_t o = (uint32_t)(e0 - base) * 2, pc = c->r[15];
     const bool plain = c->fetch_plain;
-    int map = link_map(c->fetch_base, fsz, (uint32_t)(base - r->dc), fw | (uint32_t)plain << 8);
-    if (map < 0) { flush_all(); map = link_map(c->fetch_base, fsz, (uint32_t)(base - r->dc), fw | (uint32_t)plain << 8); }
+    int map = link_map(c->fetch_base, fsz, (uint32_t)(base - r->dc), fw | (uint32_t)plain << 8 | fetch_tab_no(c) << 9);
+    if (map < 0) { flush_all(); map = link_map(c->fetch_base, fsz, (uint32_t)(base - r->dc), fw | (uint32_t)plain << 8 | fetch_tab_no(c) << 9); }
     if (!r->jit) {
         r->jit = calloc(r->size / 2, sizeof *r->jit);
         if (!r->jit) return 0;
@@ -1472,11 +1474,11 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         else { free(r->jit); r->jit = 0; return 0; }
     }
     cx.r = r; cx.base = base; cx.fbase = c->fetch_base; cx.olim = olim; cx.fsz = fsz; cx.fw = fw;
-    cx.map = (uint32_t)map; cx.plain = plain; cx.ptr = c->fetch_ptr; cx.ft = &fetch_tab[fw != 0]; cx.nind = 0;
+    cx.map = (uint32_t)map; cx.plain = plain; cx.ptr = c->fetch_ptr; cx.ftn = fetch_tab_no(c); cx.ft = &fetch_tab[cx.ftn]; cx.nind = 0;
     while ((uintptr_t)bp & 15) b1(0xCC);
     struct jit_block *b = (struct jit_block *)bp;
     bp = b->code;
-    b->pc = pc; b->fbase = c->fetch_base; b->fsz = fsz; b->fw = (uint8_t)fw; b->map = (uint32_t)map; b->plain = plain;
+    b->pc = pc; b->fbase = c->fetch_base; b->fsz = fsz; b->fw = (uint8_t)fw; b->ftn = (uint8_t)fetch_tab_no(c); b->map = (uint32_t)map; b->plain = plain;
     b->ro = (uint32_t)(e0 - r->dc) * 2;
 
     struct fix taken[JIT_MAX_INSNS], keep[JIT_MAX_INSNS * 18];
@@ -1503,9 +1505,9 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
             const struct fs_step *run;
             if (pl.fused) {                      /* "before": the whole run */
                 pl.step[pl.k] = FSTEP(0, FE_PLAIN, 1);
-                fetch_run(fw, pl.step, pl.k + 1, &before);
+                fetch_run(cx.ftn, pl.step, pl.k + 1, &before);
                 run = 0;
-            } else run = fetch_run(fw, pl.step, pl.k, &before);
+            } else run = fetch_run(cx.ftn, pl.step, pl.k, &before);
             if (pl.k > 1 || pl.fused) {          /* lea rax, [r12 + before]; cmp rax, r14; jae -> out of line */
                 b1(0x49); b1(0x8D); b1(0x84); b1(0x24); b4(before);
                 b1(0x4C); b1(0x39); b1(0xF0);
@@ -1555,7 +1557,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
                     if (BIT(h2, 14)) mov_mem_imm(R(14), (pc + 4) | 1u);
                 }
                 pend.step[k0] = FSTEP(e->wide, FE_TAKEN + ((target >> 1) & 1), 2);
-                emit_frun(fetch_run(fw, pend.step, k0 + 1, 0));
+                emit_frun(fetch_run(cx.ftn, pend.step, k0 + 1, 0));
                 add_r13(1 + k0);
                 exit_chain(target & ~1u);
                 o += len;                        /* the block covers the branch too (invalidation) */
@@ -1574,10 +1576,10 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
                 taken[ntaken++] = (struct fix){ jcc(hc < 0 ? emit_cond(BITS(h1, 11, 8)) : (unsigned)hc), target & ~1u, 0 };
             }
             pend.step[k0] = FSTEP(0, FE_TAKEN + ((target >> 1) & 1), 2);
-            tkrun[ntaken - 1] = fetch_run(fw, pend.step, k0 + 1, 0);
+            tkrun[ntaken - 1] = fetch_run(cx.ftn, pend.step, k0 + 1, 0);
             taken[ntaken - 1].cost = 1 + k0;     /* instructions */
             pend.step[k0] = FSTEP(0, jop == JOP_CBZ ? FE_PLAIN : FE_NOTTAKEN, 1);
-            emit_frun(fetch_run(fw, pend.step, k0 + 1, 0));
+            emit_frun(fetch_run(cx.ftn, pend.step, k0 + 1, 0));
             add_r13(1 + k0);
             pend.k = 0;
             pend.kind = LSK_NONE;
@@ -1593,7 +1595,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         if (jop >= JOP_PUSH && jop <= JOP_LDM32 && multi_decode(jop, h1, h2, &d)) {
             struct slow *sl = &slow[nslow++];
             *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next, .kind = -1, .k = k0,
-                                 .run = k0 ? fetch_run(fw, pend.step, k0, 0) : 0 };
+                                 .run = k0 ? fetch_run(cx.ftn, pend.step, k0, 0) : 0 };
             struct plan nx = { .k = 0 };         /* a run with its own check of the target follows: none here */
             if (ninsn + 1 < JIT_MAX_INSNS && o + len < olim)
                 plan_run(c, base, o + len, olim, fsz, next, JIT_MAX_INSNS - ninsn - 1, &nx);
@@ -1610,7 +1612,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         if ((jop == JOP_LDST16 || jop == JOP_LDST12 || jop == JOP_LDST32) && ldst_decode(jop, h1, h2, pc, &d)) {
             struct slow *sl = &slow[nslow++];
             *sl = (struct slow){ .fn = e->fn, .h1 = h1, .h2 = h2, .pc = pc, .next = next, .kind = -1, .k = k0,
-                                 .run = k0 ? fetch_run(fw, pend.step, k0, 0) : 0 };
+                                 .run = k0 ? fetch_run(cx.ftn, pend.step, k0, 0) : 0 };
             struct plan nx = { .k = 0 };         /* a run with its own check of the target follows: none here */
             if (ninsn + 1 < JIT_MAX_INSNS && o + len < olim)
                 plan_run(c, base, o + len, olim, fsz, next, JIT_MAX_INSNS - ninsn - 1, &nx);
@@ -1633,7 +1635,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
                     emit_ffinish(FE_PLAIN);
                 } else {
                     uint16_t dp = FSTEP(1, FE_PLAIN, cyc);
-                    emit_frun(fetch_run(fw, &dp, 1, 0));
+                    emit_frun(fetch_run(cx.ftn, &dp, 1, 0));
                 }
                 add_r13(1);
                 cmp_r12_r14();
@@ -1738,7 +1740,7 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
         for (unsigned j = 0; j < pre[i].k; j++) {
             struct dc_entry *x = base + (po >> 1);
             if (!emit_reg(x)) call_handler(x->fn, x->h1, x->h2);
-            emit_frun(fetch_run(fw, &steps[pre[i].step + j], 1, 0));
+            emit_frun(fetch_run(cx.ftn, &steps[pre[i].step + j], 1, 0));
             add_r13(1);
             po += x->wide ? 4 : 2;
             ppc += x->wide ? 4 : 2;
@@ -1806,7 +1808,7 @@ int jit_run(core_t *c, uint64_t target, struct dc_entry *e)
     uint32_t idx = (uint32_t)(e - r->dc);
     struct jit_block *b = r->jit ? r->jit[idx] : 0;
     if (__builtin_expect(b && b->pc == c->r[15] && b->fbase == c->fetch_base && b->fsz == c->fetch_size &&
-                         b->fw == c->fetch_wait && b->plain == c->fetch_plain, 1))
+                         b->fw == c->fetch_wait && b->ftn == fetch_tab_no(c) && b->plain == c->fetch_plain, 1))
         return enter(c, target, b->code, &jit_epoch);
     if (!e->fn) dc_fill(c, e, (uint32_t)(e - c->fetch_dc) * 2);
     if (e->hits == JIT_NOHOT) return -1;

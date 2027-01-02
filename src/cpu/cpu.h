@@ -163,6 +163,7 @@ struct core {
                                                   * A's and core B's map (cpu_watch_resolve): stores through an alias
                                                   * (core B's HIGHRAM0 at 0) match too; no RAM = a device register */
     uint32_t stall;                              /* extra cycles accumulated by the current instruction */
+    uint32_t apb_grid, apb_cross;                /* core B's register reads, hundredths of its cycles: a pclk, the way over the bridge (soc_clocks_changed) */
     uint8_t apb_rd_extra;                        /* extra cycles of a read from an APB peripheral (set by the SoC) */
     uint8_t apb_occ;                             /* cycles the APB bridge stays busy with a store (core A; 0 = not
                                                   * modelled: core B's crossings carry their own fit) */

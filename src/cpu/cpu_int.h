@@ -170,18 +170,19 @@ extern struct fetch_tab {
     struct fs_step taken[2][2][FS_MAX];          /* [32-bit][target's halfword] a taken branch of 2 cycles, all of them */
     uint8_t loop[FS_IN];                        /* a pass of "subs; bne to it" that ends in its state, else 0 */
     unsigned nstate, nin;
-} fetch_tab[2];
+} fetch_tab[4];
 void fetch_init(void);
 /* JITs: a run of k instructions (FSTEP each) in one lookup, all its cycles; *before = at most what all but the last take */
 #define FSTEP(wide, ev, cyc) ((uint16_t)((wide) | (cyc) << 1 | (ev) << 5))
-const struct fs_step *fetch_run(unsigned wait, const uint16_t *step, unsigned k, unsigned *before);
+const struct fs_step *fetch_run(unsigned tab, const uint16_t *step, unsigned k, unsigned *before);
 /* the same, with a last instruction whose cost is one of four: v[i] = FLAST(event, cycles), table i at i * FS_MAX;
  * late: cycles more (or fewer) when it has to wait for its words, for k = 0 (a load / store that then no longer
  * comes directly after the one before) */
 #define FLAST(ev, cyc) ((uint16_t)((ev) << 8 | (cyc)))
-const struct fs_step *fetch_run_last(unsigned wait, const uint16_t *step, unsigned k, bool wide, const uint16_t v[4],
+const struct fs_step *fetch_run_last(unsigned tab, const uint16_t *step, unsigned k, bool wide, const uint16_t v[4],
                                      int late);
-static inline struct fetch_tab *fetch_tab_of(const core_t *c) { return &fetch_tab[c->fetch_wait != 0]; }
+static inline unsigned fetch_tab_no(const core_t *c) { return (c->fetch_wait != 0) + 2u * (c->id == 1); }   /* core B's stores differ */
+static inline struct fetch_tab *fetch_tab_of(const core_t *c) { return &fetch_tab[fetch_tab_no(c)]; }
 static inline unsigned fetch_start(core_t *c, bool wide)
 {
     struct fs_step s = fetch_tab_of(c)->start[wide][c->fs];

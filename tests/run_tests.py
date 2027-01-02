@@ -2350,6 +2350,20 @@ class WarmReset(unittest.TestCase):
                     self.assertEqual(tuple(int(last.get("0x0308000%d" % k, "0"), 16) & 0xFFFF for k in (0, 4, 8)), want, (mode, p.stderr[-3000:]))
                     self.assertEqual("the APB divider has just changed" in p.stderr, want[2] != 0)
 
+    def test_divider_to_one_and_what_core_b_pays(self):
+        """MUNIX T45: from 8 to 1 a store is lost, in the GRF always, elsewhere with the clock's source; a DSB saves I2C's. Core B at 24 MHz, APB 12:
+        3 cycles for an empty loop, 6 with a store to its own RAM, 18 with a read of a timer"""
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "divider.c"))))
+            for engine in ([], ["--jit-hot", "1"], ["--no-jit"]):
+                p = subprocess.run([*EMU, img, "--headless", "--until", "150ms", "--watch", "0x03080000,0x03080004", *engine],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                last = dict(re.findall(r"watch (0x0308000[04]): 0x\w+ -> (0x0[01][01]\w+)", p.stderr))
+                self.assertEqual((last.get("0x03080000"), last.get("0x03080004")), ("0x00010075", "0x01120603"), (engine, p.stderr[-3000:]))
+
     def test_what_a_reset_by_the_firmware_keeps(self):
         # SYSRESETREQ: CRU (bits 0, 1), GRF (2, 3), GPIO (4), timers (5); the CRU's soft reset: GRF and GPIO. Bits 8-11: the loader's settings
         with tempfile.TemporaryDirectory() as d:

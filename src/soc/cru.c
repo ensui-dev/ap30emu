@@ -86,15 +86,17 @@ static void cru_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         soc_coreb_reset(s, nv & (1u << 2));
     if (off >= 0xC0 && off <= 0xCC)
         soc_soft_resets(s, (off - 0xC0) / 4, old, nv);
-    /* Stores right after the APB divider changed are lost [measured: MUNIX T39]: in the I2C controllers for a while; in the other blocks only if the
-     * system clock changed just before, only the first one (of three to the GRF), and not after a DSB, so the one that waits behind the
-     * divider's in the write buffer [inferred; why isn't known]. T39 went from 8 to 2. A change to 1 isn't modelled yet:
-     * the official firmware does that at every start and stores to the CRU at once */
+    /* Stores right after the APB divider changed are lost [measured: MUNIX T39, T45; why isn't known]. From 8 to 2: in the I2C controllers
+     * for a while; in the other blocks only if the system clock changed just before, only the first one (of three to the GRF), and not after
+     * a DSB. From 8 to 1: the next one, in the GRF always, elsewhere if the system clock changed just before; a DSB saves the I2C
+     * controllers only. From 2 to 1 nothing is lost at 24 MHz; the other ways to 1 aren't measured, the official firmware goes them
+     * at every start and stores to the CRU at once: nothing is lost there */
     emu_time_t settle = TM(s->emu, APB_SETTLE);
     if (off == 0x10 && ((old ^ nv) & 1)) r->source_at = core_now(c);
-    if (off == 0x18 && ((old ^ nv) & 0x300) && (nv & 0x300) && settle) {
+    if (off == 0x18 && ((old ^ nv) & 0x300) && ((nv & 0x300) || (old & 0x300) == 0x300) && settle) {
+        bool source = r->source_at && core_now(c) - r->source_at < settle;
         s->emu->apb_until = core_now(c) + settle;
-        s->emu->apb_next = r->source_at && core_now(c) - r->source_at < settle;
+        s->emu->apb_next = (nv & 0x300) ? (source ? APB_NEXT : APB_I2C) : source ? APB_ONE_ALL : APB_ONE_GRF;
         timing_use(s->emu, TM_APB_SETTLE, settle);
     }
     if (off <= 0x18)

@@ -54,7 +54,12 @@ struct emu {
     uint8_t bus_hang;                            /* --bus-hang: does the watchdog end a hung bus access? BUS_HANG_* */
     bool unpowered_hang;                         /* --no-power hang: core A's access to PD_HIGH without power hangs */
     emu_time_t apb_until;                        /* the bus divider has just changed: stores to the I2C controllers are lost until then (clock.apb_settle) */
-    bool apb_next;                               /* in any block too: the next one, unless a DSB comes before it */
+    uint8_t apb_next;                            /* which stores (cru_write): */
+#define APB_I2C 0                                /* the I2C controllers' */
+#define APB_NEXT 1                               /* and the next one in any block, unless a DSB comes before it */
+#define APB_ONE_GRF 2                            /* only the next store, if it's the GRF's */
+#define APB_ONE_ALL 3                            /* only the next store, in any block */
+#define APB_ONE_ALL_DSB 4                        /* the same after a DSB: not the I2C controllers' */
     bool bus_hung;                               /* one hangs that the watchdog doesn't end: until a reset */
     event_t irq_event;                           /* the next late interrupt (core_t.irq_due) */
     uint8_t warm_reset;                          /* --warm-reset: what a reset by the firmware leaves as it was (soc.c) */

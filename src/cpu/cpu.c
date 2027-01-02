@@ -224,13 +224,16 @@ static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, boo
         bool lost = d->clock_off && emu_clock_off(c->emu, d, off, *v, write, c->insn_pc);
         if (write && c->emu->apb_until && is_apb(addr)) {   /* (cru_write) */
             emu_t *e = c->emu;
-            bool i2c = !strncmp(d->name, "i2c", 3), next = e->apb_next;
-            e->apb_next = false;
-            if (core_now(c) >= e->apb_until) e->apb_until = 0;
-            else if (!d->in_reset && !lost && (i2c || next)) {
+            bool i2c = !strncmp(d->name, "i2c", 3), grf = !strcmp(d->name, "grf");
+            unsigned k = e->apb_next;
+            bool hit = k == APB_I2C ? i2c : k == APB_ONE_GRF ? grf : k == APB_ONE_ALL_DSB ? !i2c : true;
+            emu_time_t until = e->apb_until;
+            e->apb_next = APB_I2C;
+            if (core_now(c) >= until || k >= APB_ONE_GRF) e->apb_until = 0;    /* to 1: one store, lost or not */
+            if (!d->in_reset && !lost && hit && core_now(c) < until) {
                 lost = true;
                 emu_hwwarn(e, "store-after-divider", "%s: the store of 0x%08x to +0x%03x is lost: the APB divider has just changed (CRU CLKSEL1 bits 9:8; "
-                           "MUNIX T39): wait 2 us (pc 0x%08x)", d->name, *v, off, c->insn_pc);
+                           "MUNIX T39, T45): wait 2 us (pc 0x%08x)", d->name, *v, off, c->insn_pc);
             }
         }
         if (write) {
@@ -303,7 +306,12 @@ bool mem_read_slow(core_t *c, uint32_t addr, int size)
                                                   * transfer */
         uint64_t t = c->cycles + c->stall;
         if (c->apb_busy > t) c->stall += (uint32_t)(c->apb_busy - t);
-        c->stall += c->apb_rd_extra;
+        if (c->apb_grid) {                       /* core B: over the bridge, to the next pclk edge, and one pclk more; the
+                                                  * instruction's own cycle is in its cost already */
+            uint64_t at = t * 100 + c->apb_cross, g = c->apb_grid;
+            at = (at + g - 1) / g * g + g;
+            c->stall += (uint32_t)((at + 99) / 100 - t - 1);
+        } else c->stall += c->apb_rd_extra;
     }
     if (c->dwt_rd) dwt_data(c, addr, size, false);
     return bus_access(c, addr, size, v, false);

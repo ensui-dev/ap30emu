@@ -237,6 +237,9 @@ void soc_clocks_changed(soc_t *s)
         uint64_t hz = k ? r->coreb_hz : r->sys_hz, pclk = r->pclk_hz ? r->pclk_hz : hz;
         uint64_t ratio = hz && pclk ? (hz + pclk - 1) / pclk : 1, extra = 2 * ratio - 1;
         s->emu->core[k].apb_rd_extra = (uint8_t)(extra > 255 ? 255 : extra);
+        /* core B's reads end on a pclk edge [fitted: MUNIX T45, four clock settings, and T10 G3, two; all six within 0.4 cycles] */
+        s->emu->core[k].apb_grid = k && r->sys_hz ? (uint32_t)(hz * 100 / pclk) : 0;
+        s->emu->core[k].apb_cross = k && r->sys_hz ? (uint32_t)(350 + 600 * hz / r->sys_hz) : 0;
         s->emu->core[k].apb_occ = k ? 0 : (uint8_t)(2 * ratio > 255 ? 255 : 2 * ratio);
     }
     soc_cross_costs(s);
@@ -281,7 +284,9 @@ void soc_cross_costs(soc_t *s)
                 r->xload = xcost(h0 ? hr0_ld : hr1_ld, a, b, 1 + r->ram->wait);
                 r->xstore = xcost(h0 ? hr0_st : hr1_st, a, b, 1);
             } else if (k == 1 && ((r->kind == REG_RAM && !hr) || (r->kind == REG_DEV && r->dev->base < 0xE0000000u))) {
-                r->xload = xcost(sys_ld, b, a, 1 + (r->kind == REG_RAM ? r->ram->wait : 0));
+                /* (registers on the APB: cpu.c mem_read_slow) */
+                bool apb = r->kind == REG_DEV && (r->dev->base < 0x40190000u || (r->dev->base >= 0x50010000u && r->dev->base < 0x50040000u));
+                r->xload = apb && s->emu->core[1].apb_grid ? 0 : xcost(sys_ld, b, a, 1 + (r->kind == REG_RAM ? r->ram->wait : 0));
                 r->xstore = xcost(sys_st, b, a, 1);
             }
         }
