@@ -131,6 +131,12 @@ static unsigned finish(fu_t *f, unsigned ev, int n, int w)
         f->ifetch = 0;
         break;
     }
+    case FE_NTWIDE:                              /* a 32-bit one: its target is fetched for nothing at 0 wait states; at 1 only */
+        if (!w || f->end <= 0) {                 /* if the bank is idle by then (measured 2027-01, alone and in an interpreter's step) */
+            f->end = (int8_t)(max(f->end, 0) + 1 + w);
+            f->ifetch = 1;
+        }
+        break;
     case FE_NOTTAKEN:                            /* its target was fetched meanwhile, for nothing */
         f->end = (int8_t)(max(f->end, 0) + 1 + w);
         f->ifetch = 1;

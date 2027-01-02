@@ -1080,7 +1080,7 @@ static __attribute__((noinline)) unsigned branch_misc(core_t *c, uint32_t h1, ui
             uint32_t off = (BIT(h1, 10) << 20) | (BIT(h2, 11) << 19) | (BIT(h2, 13) << 18) |
                            (BITS(h1, 5, 0) << 12) | ((h2 & 0x7FF) << 1);
             if (cond_pass(c, BITS(h1, 9, 6))) { cpu_branch(c, c->insn_pc + 4 + sext(off, 21)); return 2; }
-            if (!c->fetch_wait) c->fev = FE_NOTTAKEN;   /* measured 2027-01: as the 16-bit form at 48 MHz, no fetch for nothing at 200 */
+            c->fev = FE_NTWIDE;                  /* fetch.c: whether its target is fetched for nothing */
             return 1;
         }
         if ((op & 0x7E) == 0x38) {               /* MSR */

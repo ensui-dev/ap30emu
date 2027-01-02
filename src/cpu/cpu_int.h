@@ -159,7 +159,7 @@ void cpu_bx_write_pc(core_t *c, uint32_t v);
  * step to its finish step, the ones within. */
 /* LDATA: a single load from another bank; DATA: any other access there */
 enum { FE_PLAIN, FE_LDATA, FE_LOAD, FE_DATA, FE_LOADM, FE_STORE, FE_STOREM, FE_NOTTAKEN,
-       FE_TAKEN, FE_RESET = FE_TAKEN + 2, FE_COUNT = FE_RESET + 2 };   /* TAKEN, RESET: + the new PC's halfword */
+       FE_TAKEN, FE_RESET = FE_TAKEN + 2, FE_NTWIDE = FE_RESET + 2, FE_COUNT };   /* TAKEN, RESET: + the new PC's halfword */
 #define FE_CYC 16                                /* the prefetch is idle well before */
 #define FS_MAX 256                               /* states between instructions (236 / 91 at 1 / 0 wait states) */
 #define FS_IN 256                                /* and within one (160 / 70) */

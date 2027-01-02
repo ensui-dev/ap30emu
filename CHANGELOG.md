@@ -10,8 +10,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 ### Changed
 
 * **Jumps and returns cost what they do on an AP30.** Table jumps (TBB, TBH), loads into the PC, returns with POP and, at 48 MHz, 32-bit conditional branches that aren't taken were too
-  cheap, by 0.5 to 5 cycles each. PUSH and POP in the RAM bank the code runs from take longer too. Measured one by one on a player. An app in MUNIX's virtual machine, which wasn't used for
-  the fit, now takes 97 % of the player's time at 50 MHz, not 87 %, and 93 % at 200 MHz, not 91 %. Saved states of earlier versions can't be loaded.
+  cheap, by 0.5 to 5 cycles each. At 200 MHz such a branch fetches its target for nothing if the RAM bank is idle. PUSH and POP in the RAM bank the code runs from take longer too. Measured one by one on a player. An app in MUNIX's virtual machine, which wasn't used for
+  the fit, now takes 97 % of the player's time at 50 MHz, not 87 %, and 96 % at 200 MHz, not 91 %. Saved states of earlier versions can't be loaded.
 * **Loads and stores cost more next to instruction fetches**, as on an AP30 at 200 MHz. A load from another RAM bank takes the fetch side a cycle, and the bank the code runs from
   idles around a row of loads (2 cycles before, 1 after) and after a store. MUNIX T44's JPEG block, which wasn't used for the fit, is now 1.5 % quicker than on the player at 200 MHz, not
   5.7 %. Firmware gets a little less done in the same time. Saved states of earlier versions can't be loaded.
