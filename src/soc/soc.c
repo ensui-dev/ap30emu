@@ -435,7 +435,7 @@ void soc_coreb_reset(soc_t *s, bool hold)
 enum { KEEP_CRU = 1, KEEP_GRF = 2, KEEP_GPIO = 4, KEEP_TIMER = 8, KEEP_WDT = 16, KEEP_BLOCKS = 32 };
 
 /* What a reset leaves as it was. SYSRESETREQ: the CRU and the GRF [measured on an AP30: MUNIX M13a's reboot found the USB as the
- * firmware had left it; T34 read GRF_INTER_CON0 as 0, its reset value is 1], the timers [T34: TIMER1 went on counting], the watchdog, which
+ * firmware had left it; T39 a spare field of the GRF], the timers [T39, T40: TIMER1 goes on counting; TIMER0 taken to do the same], the watchdog, which
  * runs on and can reset the next start [T40: WDT_CR as written before, the counter running], the GPIOs
  * [inferred from those]. VECTRESET resets no more than the core. The CRU's global soft reset and the watchdog's:
  * GRF and GPIO, not the timers [measured: MUNIX T39, T40; that the watchdog's resets the CRU is inferred from the timers]. The other blocks keep their registers over

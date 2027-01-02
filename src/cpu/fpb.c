@@ -3,7 +3,7 @@
 /*
  * Flash Patch and Breakpoint unit (FPB, 0xE0002000) and the ROM table that lists the debug units (0xE00FF000), one each per core.
  *
- * Measured on an AP30 (MUNIX T34, core A): the table marks SCS, DWT and FPB as present, ITM, TPIU and ETM as absent. How many
+ * The table marks SCS, DWT and FPB as present, ITM, TPIU and ETM as absent. How many
  * comparators the FPB has is not measured: six for instructions and two for literals, as the Cortex-M3 has it in every
  * configuration but the smallest, which has one DWT comparator and not the AP30's four. Registers: ARMv7-M Architecture
  * Reference Manual C1.11, Cortex-M3 r2p0 TRM 7.3. A reset clears the enable bits and keeps the rest (TRM; that a SYSRESETREQ
