@@ -7,6 +7,26 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ## [Unreleased]
 
+### Changed
+
+* **The USB controller can be a host**: it takes its role from the ID line, which the PHY only reads with GRF_UOC_CON2 bit 3 set (MUNIX T40). With the bit clear, no computer sees
+  the player, and neither does it see the boot loader after a restart, as every reset but a power cut keeps the bit. New hardware warnings `usb-host-role` and `loader-usb-role`.
+* Registers of the USB PHY and GRF_UOC_CON2 start with the values an AP30's firmware finds after a power cut (MUNIX T40), which differ from the TRM's in four places.
+* A watchdog that was on runs on over a SYSRESETREQ (MUNIX T40), so it can reset what starts next, the boot loader's USB mode included. It was stopped.
+* The watchdog's registers have the values after a reset that an AP30 shows (WDT_CR 0x0A, counter 0xFFFF; MUNIX T40), and its counter goes on at the new speed after a clock
+  change instead of starting its period again.
+* The watchdog's reset keeps the GRF and the GPIOs, as the clock unit's does, and no longer starts everything from its reset values (MUNIX T40).
+* Pulling the USB cable as on an AP30 (MUNIX M13a, one pull): the chip sees USB power for another 36 ms (`usb.vbus_fall`), and neither a suspend nor a session-end
+  interrupt comes. Up to 0.5.0 the power went at once, with both interrupts; `--set usb.vbus_fall=0 --set usb.pull_suspend=3ms` is close to that.
+* The warning `loader-usb-off` (the PHY suspended from the GRF) comes after the clock unit's and the watchdog's reset too, and with `--loader` (MUNIX T40, inferred).
+* With `--emmc` and a loader, a warning says when the dump holds another firmware than the one on the command line, as the dump's starts.
+* Save states from 0.5.0 don't load.
+
+### Fixed
+
+* `--emmc` with a dump of another firmware started the image given, which then read the rest of itself from the dump's firmware: a mix of both. Now the image takes the slot's
+  place for the run. With the same firmware in the dump, the slots start, updates in them (`--persist`) included.
+
 ## [0.5.0] - 2027-01-01
 
 Measured times: the processor, both storages, the DAC, Bluetooth and the FLAC accelerator as on a real player. And the real boot loader can run.

@@ -26,7 +26,8 @@
  *    bit is worked out when it is read, an event per frame exists only while the interrupt is unmasked;
  *  - suspend (ErlySusp + USBSusp) when the host leaves the bus idle for 3 ms after the pull-up comes on, as it does
  *    during its connect debounce [USB 2.0 7.1.7.3 / 7.1.7.6]; the stock firmware's attach detection waits for it.
- *    The same after a cable pull, 3 ms after the last SOF, if the pull-up is still on; the session ends at once [?].
+ *    Not after a cable pull: a player showed neither suspend nor session end, for a reason not known [measured: MUNIX
+ *    M13a, one pull]. usb.pull_suspend gives both, so long after the last SOF;
  * Not modelled: host mode, DMA, suspend / resume / remote wake-up by a host that stays connected, isochronous timing, LPM.
  * Every place where real hardware would lose data (FIFO overrun, a packet larger than the endpoint allows) is a
  * hardware warning.
@@ -231,9 +232,21 @@ static uint32_t daint(const usbotg_t *u)
     return r;
 }
 
+/* The controller's role. GUSBCFG bit 30 forces device, bit 29 host (not modelled further); else the ID input: GRF_UOC_CON1 bit 10
+ * if its bit 9 selects that [TRM ch4], else the PHY's ID line, which reads as a device's only with GRF_UOC_CON2 bit 3
+ * (utmi_idpullup) set [measured: MUNIX T40: with it clear GINTSTS bit 0 is 1, D+ isn't pulled up and no bus reset arrives] */
+static bool host_role(const usbotg_t *u)
+{
+    const uint32_t *g = u->soc->grf.reg;
+    if (u->gusbcfg & (1u << 30)) return false;
+    if (g[0xB4 / 4] & (1u << 9)) return !(g[0xB4 / 4] & (1u << 10));
+    return !(g[0xB8 / 4] & 8);
+}
+
 static uint32_t gintsts(const usbotg_t *u)
 {
-    uint32_t r = u->gintsts & GI_LATCHED;
+    uint32_t r = u->gintsts & GI_LATCHED & ~1u;
+    if (host_role(u)) r |= 1;                    /* CurMod */
     if (u->gotgint) r |= GI_OTGINT;
     if (u->rx_entries) r |= GI_RXFLVL;
     if (tx_empty_level(u, 0)) r |= GI_NPTXFEMP;
@@ -450,8 +463,8 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
     }
     switch (o) {
     case 0x000: {
-        bool vbus = board_vbus(u->soc->board);
-        r = (u->gotgctl & 0x0F0F) | (1u << 16) | (vbus ? (3u << 18) : 0);   /* B-device, session valid with VBUS */
+        bool vbus = board_vbus_line(u->soc->board);
+        r = (u->gotgctl & 0x0F0F) | (host_role(u) ? 0 : 1u << 16) | (vbus ? (3u << 18) : 0);   /* ConIDSts: 1 = B-device; session valid with VBUS */
         break;
     }
     case 0x004: r = u->gotgint; break;
@@ -558,6 +571,9 @@ static void usb_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         if (v & (1u << 8)) u->ginnak = false;
         if (v & (1u << 9)) u->goutnak = true;
         if (v & (1u << 10)) u->goutnak = false;
+        if (!(v & 2) && host_role(u))
+            emu_hwwarn(u->soc->emu, "usb-host-role", "usb: connecting as a device (DCTL.SftDiscon 0, pc 0x%08x), but the controller "
+                       "runs as a host: no computer will see it. GRF_UOC_CON2 bit 3 (utmi_idpullup) must be 1", c->insn_pc);
         break;
     case 0x810: u->diepmsk = v; break;
     case 0x814: u->doepmsk = v; break;
@@ -603,7 +619,17 @@ bool usbotg_pullup(soc_t *s)
 {
     usbotg_t *u = &g_usb;
     if (s->cru.softrst[0] & 7) return false;     /* controller, PHY or both held in reset */
-    return u->touched && !(u->dctl & 2) && !(u->pcgcctl & 1);
+    return u->touched && !(u->dctl & 2) && !(u->pcgcctl & 1) && !host_role(u);
+}
+
+void usbotg_role_changed(soc_t *s)
+{
+    usbotg_t *u = &g_usb;
+    u->gintsts |= 1u << 28;                      /* ConIDStsChng */
+    if (host_role(u)) u->enumerated = false;
+    emu_log(s->emu, LOG_DEBUG, "usb: the controller's role: %s", host_role(u) ? "host" : "device");
+    update(u);
+    kick(u, emu_now(s->emu));
 }
 
 void usbotg_bus_reset(soc_t *s, bool start)
@@ -641,16 +667,18 @@ static void idle_event(emu_t *e, void *arg)
 {
     usbotg_t *u = arg;
     (void)e;
+    u->gotgint |= 1u << 2;                       /* session end detected */
     if (usbotg_pullup(u->soc)) usbotg_bus_idle(u->soc);
+    update(u);
 }
 
 void usbotg_detach(soc_t *s)
 {
     usbotg_t *u = &g_usb;
     sof_catch_up(u, emu_now(s->emu));
-    if (u->enumerated) event_schedule(s->emu, &u->idle_ev, u->t_enum + u->sof_n * frame_ps(u) + 3 * PS_PER_MS);
+    emu_time_t idle = TM_USE(s->emu, PULL_SUSPEND);
+    if (u->enumerated && idle) event_schedule(s->emu, &u->idle_ev, u->t_enum + u->sof_n * frame_ps(u) + idle);
     u->enumerated = false;
-    u->gotgint |= 1u << 2;                       /* session end detected */
     update(u);
 }
 

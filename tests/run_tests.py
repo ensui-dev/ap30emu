@@ -1044,7 +1044,7 @@ class Power(unittest.TestCase):
         rc, log = run_script(POWER_CYCLES, "0.1s reset firmware\n0.2s reset\n", "0.3s")
         self.assertEqual(rc, 0, log)
         self.assertEqual(self.lines(log), ["00", "10", "20"], log)
-        self.assertEqual(log.count("this reset leaves as they were: CRU GRF GPIO timers"), 1, log)
+        self.assertEqual(log.count("this reset leaves as they were: CRU GRF GPIO timers watchdog"), 1, log)
         self.assertEqual(run_script(POWER_CYCLES, "0.1s reset now\n", "0.3s")[0], 1)
 
     def test_powered_off_ends_the_run(self):
@@ -1322,6 +1322,104 @@ WDT_THEN_LOADER = """
   str r1, [r0]
   b .
 """
+
+
+# sets GRF_UOC_CON2 bit 3 to %d, prints GINTSTS bit 0 (1 = the USB controller is a host), connects as a device and asks for the loader
+USB_ROLE = """
+  ldr r0, =0x500100B8          @ GRF_UOC_CON2
+  ldr r1, =0x00080000 + 8 * %d
+  str r1, [r0]
+  dsb
+  ldr r4, =0x60080000          @ USB controller
+  ldr r0, [r4, #0x14]
+  and r0, r0, #1
+  adds r0, #0x30
+  ldr r1, =0x400A0000          @ UART0
+  str r0, [r1]
+  movs r0, #10
+  str r0, [r1]
+  movs r0, #0
+  ldr r1, =0x60080804          @ DCTL: connect
+  str r0, [r1]
+  ldr r0, =0x5002004C          @ PMU_SYS_REG3
+  ldr r1, =0xFFFF18AF
+  str r1, [r0]
+  ldr r0, =0xE000ED0C          @ AIRCR
+  ldr r1, =0x05FA0004
+  str r1, [r0]
+  b .
+"""
+
+
+# prints the watchdog's control register and counter; the first time it then switches it on (2^20 cycles) and restarts the chip by
+# SYSRESETREQ; %d = 1: after a reset of the watchdog itself
+WDT_OVER_RESTART = """
+  ldr r4, =0x40120000          @ WDT
+  ldr r5, =0x5002004C          @ PMU_SYS_REG3, free for a marker here
+  ldr r6, =0x03080000          @ the count of starts: RAM keeps it
+  ldr r7, [r4]
+  ldr r1, =0x400A0000          @ UART0
+  and r0, r7, #1
+  adds r0, #0x30
+  str r0, [r1]
+  movs r0, #10
+  str r0, [r1]
+  ldr r0, [r6]
+  ldr r2, =0x57445431
+  cmp r0, r2
+  beq .
+  str r2, [r6]
+  cmp r7, #0xA                 @ after a reset
+  bne 9f
+  ldr r0, [r4, #8]
+  movw r2, #0xFFFF
+  cmp r0, r2
+  bne 9f
+  movs r0, #4
+  str r0, [r4, #4]
+  movs r0, #0x1D
+  str r0, [r4]
+  ldr r0, =0x40180000          @ CRU
+  ldr r1, =0x80008000          @ SOFTRST1 bit 15: the watchdog, on and off
+  movs r2, #%d
+  cbz r2, 1f
+  str r1, [r0, #0xC4]
+  movs r1, #0x80000000
+  str r1, [r0, #0xC4]
+1:dsb
+  ldr r0, =0xE000ED0C          @ AIRCR
+  ldr r1, =0x05FA0004
+  str r1, [r0]
+  b .
+9:ldr r1, =0x400A0000
+  movs r0, #0x58               @ X: wrong values
+  str r0, [r1]
+  movs r0, #10
+  str r0, [r1]
+  b .
+"""
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class WatchdogOverRestart(unittest.TestCase):
+    def test_it_runs_on_unless_it_is_reset_itself(self):
+        for clean in (0, 1):
+            with self.subTest(clean=clean):
+                rc, log = run_script(WDT_OVER_RESTART % clean, "0.5s quit\n")
+                self.assertNotIn("uart0> X", log)
+                self.assertEqual("system reset (watchdog)" in log, not clean, log[-1500:])
+                self.assertIn("uart0> %d" % (1 - clean), log)
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
+class UsbRole(unittest.TestCase):
+    def test_the_id_line_decides(self):
+        for bit in (1, 0):
+            with self.subTest(bit=bit):
+                rc, log = run_script(USB_ROLE % bit, "0.3s quit\n")
+                self.assertIn("uart0> %d" % (1 - bit), log)
+                for warning in ("connecting as a device", "reboot to the loader with GRF_UOC_CON2 bit 3"):
+                    (self.assertNotIn if bit else self.assertIn)(warning, log)
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_EMU, "binutils or build/ap30emu missing")
@@ -3146,7 +3244,15 @@ go: ldr r5, =0x400B0000
             self.assertEqual((rc, said), (0, ["L1", "L2"]), log)      # it runs again after its own soft reset
             self.assertEqual(go("--loader", code, "--fw2")[1], ["L2"])
             self.assertEqual(go("--loader", "builtin")[1], [])
-            self.assertEqual(go("--emmc", out, "--loader", "flash")[1], ["L1", "L2"])
+            rc, said, log = go("--emmc", out, "--loader", "flash")
+            self.assertEqual(said, ["L1", "L2"])
+            self.assertNotIn("starts the firmware in the dump", log)  # it is the same firmware
+            with open(out, "r+b") as f:
+                f.seek(0x2000 * 512 + 100)
+                was = f.read(1)
+                f.seek(-1, 1)
+                f.write(bytes([was[0] ^ 1]))
+            self.assertIn("starts the firmware in the dump, NOT", go("--emmc", out, "--loader", "flash")[2])
             with open(out, "r+b") as f:                               # the first copy is damaged: the second starts
                 f.seek(0x40 * 512)
                 f.write(b"\xff" * 512)
@@ -3288,6 +3394,14 @@ class Install(unittest.TestCase):
             self.assertEqual(go("--internal-dir", src, "--export-emmc", dump)[1], ["O"])
             self.assertEqual(go("--emmc", dump, "--install", new, "--export-emmc", out)[1], ["N"])
             self.assertEqual(fat_tree(out, 0x84040), host_tree(src))
+            other = os.path.join(d, "other")                           # a dump with another firmware: the one given starts, from its slot
+            p = subprocess.run([*EMU, new, "--headless", "--until", "0.01s", "--emmc", dump, "--export-emmc", other],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(re.findall(r"uart1> (\w)", p.stderr), ["N"])
+            self.assertIn("the dump holds another firmware", p.stderr)
+            with open(other, "rb") as a, open(out, "rb") as b:
+                self.assertEqual(a.read(0x84040 * 512), b.read(0x84040 * 512))
+            self.assertNotIn("another firmware", go("--emmc", dump)[2])
             with open(dump, "rb") as a, open(out, "rb") as b, open(new, "rb") as n:
                 x, y, im = a.read(0x84040 * 512), b.read(0x84040 * 512), n.read()
             im += bytes(-len(im) % 512)

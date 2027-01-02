@@ -43,6 +43,7 @@ typedef struct wdt {
     unsigned torr_active;
     emu_time_t start;                            /* last restart */
     emu_time_t held;                             /* time since then when its clock went off */
+    uint64_t done, hz;                           /* ticks counted before `start`, at other clocks; the clock now */
     bool irq_raised;
     event_t ev;
     struct soc *soc;
@@ -143,8 +144,9 @@ typedef struct soc {
     board_t *board;
     struct sdcard *card[2];                      /* 0 = microSD on SDMMC, 1 = internal SD-NAND on EMMC */
     bool card_present[2];
-    uint8_t usb_off_at_reset;                     /* SYSRESETREQ with the USB off: bit 0 clocks gated or held in reset
-                                                  * (CRU), bit 1 the PHY's GRF controls away from their reset values */
+    uint8_t usb_off_at_reset;                     /* a reset with the USB off: bit 0 (SYSRESETREQ) clocks gated or held in reset
+                                                  * (CRU), bit 1 the PHY's GRF controls away from their reset values,
+                                                  * bit 2 GRF_UOC_CON2 bit 3 at 0: the controller is a host */
     bool noted_coreb_cycle;
 
     /* boot */
@@ -262,6 +264,7 @@ void stub_init(soc_t *s, device_t *d, const char *name, uint32_t base, uint32_t 
 void usbotg_init(soc_t *s, device_t *d);   /* usbotg.c; the host's side in usbotg.h */
 void usbotg_reset(soc_t *s);
 void usbotg_soft_reset(soc_t *s, bool regs);     /* a change of its reset lines; regs: the controller's own */
+void usbotg_role_changed(soc_t *s);              /* after a write to the GRF bits that decide it */
 void usbotg_report(soc_t *s);
 
 /* tracing helper: log an access when the device's trace bit is set */

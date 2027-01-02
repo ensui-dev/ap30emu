@@ -69,6 +69,7 @@ unsigned board_battery_mv(const board_t *b);
 /* USB power present (GRF_SOC_USB_STATUS bits 1-3; the charger's status pin follows it) */
 void board_set_vbus(board_t *b, bool on);
 bool board_vbus(const board_t *b);
+bool board_vbus_line(const board_t *b);           /* whether the chip still sees USB power (usb.vbus_fall) */
 /* the charger has stopped (battery full, too hot or cold, a fault: its status pin doesn't tell which) */
 void board_set_charge_done(board_t *b, bool done);
 /* the USB host model follows the cable: vbus is called whenever VBUS is set (in / out), lines when the firmware works the

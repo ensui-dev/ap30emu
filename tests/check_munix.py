@@ -958,8 +958,8 @@ def check_t16(munix):
 def check_m13a(munix):
     """M13a: the player as a read-only USB disk at a PC. The controller's registers as the device showed them (MUNIX
     docs/m13a.md R1, tests/results/2026-12-22-m13a-ap30.toml), both disks found and read, a second enumeration after the
-    cable was out; in images with the PULL row, a cable pull as USB 2.0 7.1.7.6 has it (suspend 3 ms after the last
-    SOF; the device's times are not known yet). The rate is not compared: the device needs 3-4
+    cable was out; in images with the PULL row, a cable pull as on the device (R3: USB power reads 0 after 36.0 ms,
+    no suspend, no session end). The rate is not compared: the device needs 3-4
     times as long per packet, for a reason not known."""
     with tempfile.TemporaryDirectory() as d:
         sc, p, q = (os.path.join(d, x) for x in ("in.txt", "p.png", "q.png"))
@@ -976,9 +976,9 @@ def check_m13a(munix):
         "device 1209:0001 at high speed", "LUN 0: 442368 blocks of 512 bytes", "LUN 0: blocks 0-127 (64 KiB) in one READ",
         "LUN 1: blocks 0-127 (64 KiB) in one READ", "mass storage probe done") if log.count(w) != 2]
     pull = re.search(r"PULL.*", pulled)
-    susp = re.search(r"SUSP (\d+) ", pull.group(0)) if pull else None
-    if pull and not (susp and 2990 <= int(susp.group(1)) <= 3050):    # both stamps are taken in interrupt handlers
-        bad.append("cable pull: '%s', not suspend 3 ms after the last SOF" % pull.group(0))
+    m = re.search(r"SUSP - SESEND - VBUS (\d+) US", pull.group(0)) if pull else None
+    if pull and not (m and 35000 <= int(m[1]) <= 38000):         # read once a millisecond
+        bad.append("cable pull: '%s', not USB power gone after 36 ms and nothing else" % pull.group(0))
     if "HARDWARE" in log:
         bad.append("hardware warning")
     return not bad, "; ".join(bad) or ("the controller's registers as on the device; both disks read by the PC, again after "

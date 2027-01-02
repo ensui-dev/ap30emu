@@ -79,7 +79,9 @@ struct board {
     unsigned qhead, qcount;
     bool pins_warned;
     unsigned battery_mv;
-    bool vbus;
+    bool vbus;                                   /* the cable; the chip sees vbus_line, which falls later */
+    bool vbus_line;
+    event_t vbus_ev;
     bool charge_done;                            /* the charger has stopped, though there is USB power */
     bool wheel_a, wheel_b;                       /* where the wheel stands; what the pins see is in pin[] */
     /* contacts: the eight keys, Power, the wheel's phases. A bouncing one changes at `next` until `until` */
@@ -180,6 +182,7 @@ static void bounce_next(board_t *b, int i, emu_time_t now, emu_time_t length)
     b->contact[i].next = next < b->contact[i].until ? next : b->contact[i].until;
 }
 
+static void vbus_gone(emu_t *e, void *arg);
 static void bounce_tick(emu_t *e, void *arg)
 {
     board_t *b = arg;
@@ -237,6 +240,7 @@ board_t *board_new(soc_t *s)
     bt_init(&b->bt, s);
     usbaudio_init(&b->usbaudio, s);
     event_init(&b->bounce_ev, bounce_tick, b);
+    event_init(&b->vbus_ev, vbus_gone, b);
     b->rnd = 0x2545F491u;
     b->key_from = b->key_to = 1023;
     i2c_attach(s, 1, &b->dac.slave);             /* I2C1 route C: CS43198 at 0x66 */
@@ -384,6 +388,7 @@ bool board_powered_off(const board_t *b) { return b->powered_off && !b->vbus; }
 void board_supply_lost(board_t *b) { panel_power_on(b->panel, emu_now(b->soc->emu)); }
 void board_stay_off(board_t *b) { b->powered_off = true; }
 bool board_vbus(const board_t *b) { return b->vbus; }
+bool board_vbus_line(const board_t *b) { return b->vbus_line; }
 bool board_headphone(const board_t *b, unsigned jack) { return jack < 2 && b->hp[jack]; }
 bool board_sd(const board_t *b) { return b->sd; }
 
@@ -553,19 +558,31 @@ void board_set_battery_mv(board_t *b, unsigned mv)
 
 unsigned board_battery_mv(const board_t *b) { return b->battery_mv; }
 
+static void vbus_line(board_t *b, bool on)
+{
+    b->vbus_line = on;
+    uint32_t *st = &b->soc->grf.reg[0xE8 / 4];
+    *st = on ? (*st | 0xEu) : (*st & ~0xEu);
+    gpio_set_input(b->soc, CHARGER_BANK, CHARGER_PIN, !on || b->charge_done);
+}
+
+static void vbus_gone(emu_t *e, void *arg) { (void)e; vbus_line(arg, false); }
+
 void board_set_vbus(board_t *b, bool on)
 {
     if (on && board_powered_off(b)) emu_request_power_cycle(b->soc->emu, "USB power connected");
     b->vbus = on;
-    uint32_t *st = &b->soc->grf.reg[0xE8 / 4];
-    *st = on ? (*st | 0xEu) : (*st & ~0xEu);
-    gpio_set_input(b->soc, CHARGER_BANK, CHARGER_PIN, !on || b->charge_done);
+    if (!on && event_queued(&b->vbus_ev)) return;    /* falling already: a reset doesn't change that */
+    event_cancel(b->soc->emu, &b->vbus_ev);
+    emu_time_t fall = on || !b->vbus_line ? 0 : TM_USE(b->soc->emu, VBUS_FALL);
+    if (fall) event_schedule(b->soc->emu, &b->vbus_ev, emu_now(b->soc->emu) + fall);
+    else vbus_line(b, on);
     if (b->vbus_fn) b->vbus_fn(b->vbus_ctx, on);
 }
 void board_set_charge_done(board_t *b, bool done)
 {
     b->charge_done = done;
-    gpio_set_input(b->soc, CHARGER_BANK, CHARGER_PIN, !b->vbus || done);
+    gpio_set_input(b->soc, CHARGER_BANK, CHARGER_PIN, !b->vbus_line || done);
 }
 void board_on_usb(board_t *b, void (*vbus)(void *ctx, bool on), void (*lines)(void *ctx, uint64_t when), void *ctx)
 {
@@ -585,7 +602,7 @@ void board_set_gpio_trace(board_t *b, FILE *f) { b->gpio_trace = f; }
 void board_state(st_t *st, board_t *b)
 {
     ST_STRUCT(st, "board", b, ST_KEEP(board_t, soc), ST_KEEP(board_t, gpio_trace), ST_KEEP(board_t, panel),
-              ST_KEEP(board_t, wheel_ev.fn), ST_KEEP(board_t, wheel_ev.arg), ST_KEEP(board_t, bounce_ev.fn), ST_KEEP(board_t, bounce_ev.arg), ST_KEEP(board_t, dac), ST_KEEP(board_t, bt), ST_KEEP(board_t, usbaudio),
+              ST_KEEP(board_t, wheel_ev.fn), ST_KEEP(board_t, wheel_ev.arg), ST_KEEP(board_t, bounce_ev.fn), ST_KEEP(board_t, bounce_ev.arg), ST_KEEP(board_t, vbus_ev.fn), ST_KEEP(board_t, vbus_ev.arg), ST_KEEP(board_t, dac), ST_KEEP(board_t, bt), ST_KEEP(board_t, usbaudio),
               ST_KEEP(board_t, rtc), ST_KEEP(board_t, sink), ST_KEEP(board_t, sink_ctx),
               ST_KEEP(board_t, i2s_sink), ST_KEEP(board_t, i2s_ctx),
               ST_KEEP(board_t, vbus_fn), ST_KEEP(board_t, usb_lines_fn), ST_KEEP(board_t, vbus_ctx));

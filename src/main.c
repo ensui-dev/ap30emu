@@ -466,6 +466,26 @@ static void session_head(char *o, size_t n, int argc, char **argv, const config_
     if (usbip) (void)snprintf(o + k, n - k, "# --usbip: what the other computer did isn't recorded, so the playback differs.\n");
 }
 
+/* FW1 on the internal flash: does it hold this image; put it there */
+static bool slot_holds(disk_t *d, const uint8_t *im, size_t n)
+{
+    uint8_t sec[SECTOR];
+    for (size_t at = 0; at < n; at += SECTOR) {
+        disk_read(d, AP30_FW1_LBA + at / SECTOR, sec, 1);
+        if (memcmp(sec, im + at, n - at < SECTOR ? n - at : SECTOR)) return false;
+    }
+    return true;
+}
+
+static void slot_fill(disk_t *d, const uint8_t *im, size_t n)
+{
+    for (size_t at = 0; at < n; at += SECTOR) {
+        uint8_t sec[SECTOR] = { 0 };
+        memcpy(sec, im + at, n - at < SECTOR ? n - at : SECTOR);
+        disk_write(d, AP30_FW1_LBA + at / SECTOR, sec, 1);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *image = 0, *gpio_trace = 0, *logpath = 0;
@@ -877,13 +897,12 @@ bad:
     s->image = read_file(image, &s->image_size);
     if (!s->image) return fail("cannot read the firmware image '%s': %s", image, strerror(errno));
     s->boot_slot = fw2 ? 2 : 1;
-    s->boot_flash = !emmc_path || install;                  /* a dump's slots need not hold the image given */
+    s->boot_flash = !emmc_path || install;                  /* a dump: see below */
+    bool given = false;
     s->fw2_first = fw2;
     if (loader && load_path) return fail("--loader is for a start; a saved state brings its own loader, or none (--load-state)");
     loader = load_path || !*cfg.loader || !strcmp(cfg.loader, "builtin") ? 0 : cfg.loader;
     s->run_loader = loader != 0;
-    if (loader && emmc_path && !install)
-        emu_log(e, LOG_INFO, "boot ROM: the loader starts the firmware in the dump's slots, not %s", image);
 
     /* storage: internal SD-NAND and the microSD card, copy-on-write over read-only bases */
     char derr[300], cowpath[2][600] = { "", "" };
@@ -897,6 +916,13 @@ bad:
         fclose(f);
         disks[1] = disk_new("internal flash", n);
         if (disk_add_file(disks[1], 0, emmc_path, 0, n, derr, sizeof derr)) { fprintf(stderr, "ap30emu: %s\n", derr); return 1; }
+        /* a dump of another firmware: a loader starts that one. Else the image given goes into FW1 (below), as a firmware reads the
+         * rest of itself from there. The dump's own firmware: its slots start, with what --persist or an update changed in them */
+        if (!install && !load_path && !slot_holds(disks[1], s->image, s->image_size)) {
+            if (loader)
+                emu_log(e, LOG_WARN, "with --emmc the loader starts the firmware in the dump, NOT %s (--install FILE puts one in first)", image);
+            else if (!fw2) given = true;
+        } else if (!fw2) s->boot_flash = true;
     } else {
         disks[1] = disk_new("internal flash", AP30_FLASH_SECTORS);
         unsigned nfiles = 0;
@@ -958,17 +984,19 @@ bad:
             if (!idb_install(disks[1], f, n, derr, sizeof derr)) return fail("--loader: '%s': %s", loader, derr);
             free(f);
         }
+        if (k && given) {
+            if (s->image_size > (size_t)(AP30_FW2_LBA - AP30_FW1_LBA) * SECTOR) return fail("'%s' is larger than the firmware slot (30 MiB)", image);
+            slot_fill(disks[1], s->image, s->image_size);
+            s->boot_flash = true;
+            emu_log(e, LOG_INFO, "internal flash: the dump holds another firmware in FW1; %s takes its place in this run (the dump doesn't change)", image);
+        }
         if (k && install) {                      /* into the overlay: neither the dump nor the image given changes */
             size_t n = 0;
             uint8_t *im = read_file(install, &n);
             if (!im) return fail("cannot read the firmware image '%s' (--install): %s", install, strerror(errno));
             if (n > (size_t)(AP30_FW2_LBA - AP30_FW1_LBA) * SECTOR)
                 return fail("--install: '%s' is larger than the firmware slot (30 MiB)", install);
-            for (size_t at = 0; at < n; at += SECTOR) {
-                uint8_t sec[SECTOR] = { 0 };
-                memcpy(sec, im + at, n - at < SECTOR ? n - at : SECTOR);
-                disk_write(disks[1], AP30_FW1_LBA + at / SECTOR, sec, 1);
-            }
+            slot_fill(disks[1], im, n);
             free(im);
             emu_log(e, LOG_INFO, "internal flash: %s installed over FW1", install);
         }

@@ -432,17 +432,18 @@ void soc_coreb_reset(soc_t *s, bool hold)
 }
 
 /* ---- reset and boot -------------------------------------------------------------------------------------- */
-enum { KEEP_CRU = 1, KEEP_GRF = 2, KEEP_GPIO = 4, KEEP_TIMER = 8 };
+enum { KEEP_CRU = 1, KEEP_GRF = 2, KEEP_GPIO = 4, KEEP_TIMER = 8, KEEP_WDT = 16 };
 
 /* What a reset leaves as it was. SYSRESETREQ: the CRU and the GRF [measured on an AP30: MUNIX M13a's reboot found the USB as the
- * firmware had left it; T34 read GRF_INTER_CON0 as 0, its reset value is 1], the timers [T34: TIMER1 went on counting], the GPIOs
- * [inferred from those]. VECTRESET resets no more than the core. The CRU's global soft reset: GRF and GPIO [TRM ch3.4]. The
- * watchdog's reset enters where the power-on reset does [TRM fig. 3-5]: nothing. The other blocks very likely keep their state over
+ * firmware had left it; T34 read GRF_INTER_CON0 as 0, its reset value is 1], the timers [T34: TIMER1 went on counting], the watchdog, which
+ * runs on and can reset the next start [T40: WDT_CR as written before, the counter running], the GPIOs
+ * [inferred from those]. VECTRESET resets no more than the core. The CRU's global soft reset and the watchdog's:
+ * GRF and GPIO, not the timers [measured: MUNIX T40; that the watchdog's resets the CRU is inferred from the timers]. The other blocks very likely keep their state over
  * a SYSRESETREQ too, and core B and the DMA go on running; nobody has measured it, and here they are reset. */
 static unsigned kept(const emu_t *e)
 {
-    unsigned k = strstr(e->reset_why, "SYSRESETREQ") || strstr(e->reset_why, "VECTRESET") ? KEEP_CRU | KEEP_GRF | KEEP_GPIO | KEEP_TIMER :
-                 strstr(e->reset_why, "CRU global") ? KEEP_GRF | KEEP_GPIO : 0;
+    unsigned k = strstr(e->reset_why, "SYSRESETREQ") || strstr(e->reset_why, "VECTRESET") ? KEEP_CRU | KEEP_GRF | KEEP_GPIO | KEEP_TIMER | KEEP_WDT :
+                 strstr(e->reset_why, "CRU global") || strstr(e->reset_why, "watchdog") ? KEEP_GRF | KEEP_GPIO : 0;
     return e->warm_reset == WARM_CLEAN ? 0 : e->warm_reset == WARM_NO_GPIO ? k & ~(unsigned)KEEP_GPIO : k;
 }
 
@@ -510,7 +511,8 @@ static void reset_devices(soc_t *s, bool power_on)
         s->usb_off_at_reset = 0;
         if (sysreset && (gated(r, 0x07) || gated(r, 0x6A) || held(r, 0x00) || held(r, 0x01) || held(r, 0x02)))
             s->usb_off_at_reset |= 1;
-        if (sysreset && ((g[0xB4 / 4] & 1) || (g[0xB8 / 4] & 1) || !(g[0x98 / 4] & 4)))
+        if (!power_on && !(g[0xB8 / 4] & 8)) s->usb_off_at_reset |= 4;
+        if (!power_on && ((g[0xB4 / 4] & 1) || (g[0xB8 / 4] & 1) || !(g[0x98 / 4] & 4)))
             s->usb_off_at_reset |= 2;
     }
     if (!(keep & KEEP_CRU)) cru_reset(s);
@@ -521,11 +523,11 @@ static void reset_devices(soc_t *s, bool power_on)
     soc_highram_access(s);
     pmu_reset(s, power_on);
     if (!(keep & KEEP_TIMER)) timer_reset(s);
-    wdt_reset(s);
+    if (!(keep & KEEP_WDT)) wdt_reset(s);
     for (int i = 0; i < 3; i++) if (!(keep & KEEP_GPIO)) gpio_reset(&s->gpio[i]);
     if (keep)
-        emu_log(e, LOG_INFO, "this reset leaves as they were:%s%s%s%s (--warm-reset)", keep & KEEP_CRU ? " CRU" : "", keep & KEEP_GRF ? " GRF" : "",
-                keep & KEEP_GPIO ? " GPIO" : "", keep & KEEP_TIMER ? " timers" : "");
+        emu_log(e, LOG_INFO, "this reset leaves as they were:%s%s%s%s%s (--warm-reset)", keep & KEEP_CRU ? " CRU" : "", keep & KEEP_GRF ? " GRF" : "",
+                keep & KEEP_GPIO ? " GPIO" : "", keep & KEEP_TIMER ? " timers" : "", keep & KEEP_WDT ? " watchdog" : "");
     for (unsigned n = 0; n < 6; n++) uart_reset(s, n);
     if (!s->run_loader) uart_loader(s, TM_USE(e, LOADER_UART));
     saradc_reset(s);
@@ -697,6 +699,14 @@ bool soc_boot(soc_t *s)
      * is present and powers down when the cable is pulled; the panel keeps its last picture unless the backlight
      * was switched off first [measured: MUNIX M13a]. 0x18EF = one more start in that mode. */
     uint32_t mark = s->pmu.reg[0x4C / 4] & 0xFFFF;
+    if (mark == 0x18AF && (s->usb_off_at_reset & 4))
+        emu_hwwarn(e, "loader-usb-role", "reboot to the loader with GRF_UOC_CON2 bit 3 (utmi_idpullup) at 0: every reset but a "
+                   "power cut keeps it and the loader doesn't set it, so its USB runs as a host and no computer sees it");
+    if (mark == 0x18AF && (s->usb_off_at_reset & 3))
+        emu_hwwarn(e, "loader-usb-off", "reboot to the loader with the USB off:%s%s its USB stays dead [inferred]",
+                   (s->usb_off_at_reset & 1) ? " clocks gated or blocks held in reset (a SYSRESETREQ keeps the CRU);" : "",
+                   (s->usb_off_at_reset & 2) ? " the PHY suspended from the GRF (UOC_CON1 bit 0 or UOC_CON2 bit 0 set, or "
+                   "USBPHY_CON6 bit 2 clear), which every reset but a power cut keeps;" : "");
     if (s->run_loader && mark != 0x18BF) {
         if (s->fw2_first) { s->pmu.reg[0x4C / 4] = 0x18CF; s->fw2_first = false; }
         if (idb_start(s)) return e->core[0].state == CORE_RUN;
@@ -705,13 +715,6 @@ bool soc_boot(soc_t *s)
         e->exit_code = 2;
         return false;
     }
-    if (mark == 0x18AF && s->usb_off_at_reset)
-        emu_hwwarn(e, "loader-usb-off", "reboot to the loader with the USB off:%s%s the loader would find its USB dead "
-                   "(put them back to their reset values first, as the stock reboot does) [inferred]",
-                   (s->usb_off_at_reset & 1) ? " its clocks gated or held in reset (a SYSRESETREQ does not reset the "
-                   "CRU);" : "", (s->usb_off_at_reset & 2) ? " the PHY's GRF controls away from their reset values "
-                   "(GRF_UOC_CON1 bit 0 / GRF_UOC_CON2 bit 0 set or GRF_USBPHY_CON6 bit 2 clear; if a SYSRESETREQ "
-                   "keeps the GRF as it keeps the CRU, the PHY stays suspended);" : "");
     if (mark == 0x18AF || mark == 0x18EF || mark == 0x18BF) {
         emu_log(e, LOG_INFO, "loader: reboot-to-%s requested (PMU_SYS_REG3 0x%04x): stopping (USB modes not emulated)",
                 mark == 0x18BF ? "MaskROM" : "loader", mark);

@@ -68,11 +68,23 @@ static void sof(uint64_t frame_us)
     CHECK(line(), "again with the pull-up on");
     wr(GINTSTS, SOF);
     usbotg_detach(s);                            /* 1 us after a SOF */
-    CHECK((rd(GINTSTS) & (SUSP | 4)) == 4, "cable out: the session ends");
+    CHECK(!(rd(GINTSTS) & (SUSP | 4)), "cable out: nothing at once");
+    static bool second;
+    if (!second) {                               /* MUNIX M13a on a player: neither suspend nor session end */
+        second = true;
+        run_us(50000);
+        CHECK(!(rd(GINTSTS) & (SUSP | 4)), "no suspend, no session end after a pull");
+        char err[120];
+        CHECK(!timing_set(e->tm, "usb.pull_suspend", "3ms", err, sizeof err), "usb.pull_suspend");
+        wr(GINTMSK, 0); wr(GAHBCFG, 0);
+        wr(GINTSTS, 0xFFFFFFFFu);
+        return;
+    }
     run_us(2990);
     CHECK(!line() && !(rd(GINTSTS) & (SOF | SUSP)), "no more SOFs, no suspend yet");
     run_us(10);
-    CHECK(rd(GINTSTS) & SUSP, "suspend 3 ms after the last SOF");
+    CHECK(rd(GINTSTS) & SUSP, "suspend 3 ms after the last SOF, with usb.pull_suspend");
+    CHECK(rd(GINTSTS) & 4, "and the session ends");
     wr(GINTMSK, 0); wr(GAHBCFG, 0);
     wr(GINTSTS, 0xFFFFFFFFu); wr(0x004, 0xFFFFFFFFu);
 }

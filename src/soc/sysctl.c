@@ -41,6 +41,7 @@ static void grf_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     uint32_t m = v >> 16, old = s->grf.reg[off / 4];
     uint32_t nv = (old & ~m) | (v & m & 0xFFFF);
     s->grf.reg[off / 4] = nv;
+    if ((off == 0xB4 && ((old ^ nv) & 0x600u)) || (off == 0xB8 && ((old ^ nv) & 8u))) usbotg_role_changed(s);
     if (off == 0xC4 && ((old ^ nv) & 0xF040u)) {
         /* one more SRAM response cycle per access: bit 12 SYSRAM0, 13 SYSRAM1, 14 HIGHRAM0, 15 HIGHRAM1, 6 PMU-SRAM */
         s->sysram0->wait = (nv >> 12) & 1; s->sysram1->wait = (nv >> 13) & 1;
@@ -59,8 +60,10 @@ void grf_init(soc_t *s, device_t *d)
     d->read = grf_read; d->write = grf_write;
 }
 
-/* GRF_USBPHY_CON0-8 [TRM ch4; the others are 0]. CON6 bit 2: turn_off_diff_receiver (active low) */
-static const uint16_t grf_usbphy_reset[9] = { 0x8518, 0xE001, 0x82A7, 0x0200, 0x0002, 0, 0x0004, 0x68C0, 0x0020 };
+/* GRF_USBPHY_CON0-8. CON0-3 and 6 as a player's firmware finds them after a power cut [measured: MUNIX T40; the TRM's reset values
+ * of CON1, 2, 6 are 0xE001, 0x82A7, 4; whether the silicon or the boot ROM makes the difference isn't known], the others from TRM
+ * ch4. CON6 bit 2: turn_off_diff_receiver (active low) */
+static const uint16_t grf_usbphy_reset[9] = { 0x8518, 0xE007, 0x02A7, 0x0200, 0x0002, 0, 0x0005, 0x68C0, 0x0020 };
 
 void grf_reset(soc_t *s)
 {
@@ -69,6 +72,7 @@ void grf_reset(soc_t *s)
     s->sysram0->wait = s->sysram1->wait = s->highram0->wait = s->highram1->wait = s->pmusram->wait = 0;
     s->grf.reg[0xF8 / 4] = 0xDDDDDDDDu;
     for (unsigned i = 0; i < 9; i++) s->grf.reg[0x80 / 4 + i] = grf_usbphy_reset[i];
+    s->grf.reg[0xB8 / 4] = 0x8;                  /* GRF_UOC_CON2: utmi_idpullup on [measured: T40; TRM 0] */
 }
 
 /* ---- PMU ------------------------------------------------------------------------------ */

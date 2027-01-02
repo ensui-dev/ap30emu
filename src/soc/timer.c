@@ -176,12 +176,15 @@ void timer_reset(soc_t *s)
 /* ---- WDT ---------------------------------------------------------------------------------------- */
 static uint64_t wdt_period(wdt_t *w) { return 1ull << (16 + (w->torr_active & 15)); }
 
+static void wdt_restart(wdt_t *w, emu_time_t now) { w->start = now; w->held = 0; w->done = 0; w->hz = w->soc->cru.pclk_hz; }
+
 static void wdt_sched(wdt_t *w)
 {
     emu_t *e = w->soc->emu;
     event_cancel(e, &w->ev);
     if (!(w->cr & 1) || !w->soc->cru.pclk_hz || soc_gated(w->soc, 0x8F)) return;
-    event_schedule(e, &w->ev, w->start + ticks_to_ps(wdt_period(w), w->soc->cru.pclk_hz));
+    uint64_t p = wdt_period(w);
+    event_schedule(e, &w->ev, w->start + ticks_to_ps(p > w->done ? p - w->done : 0, w->soc->cru.pclk_hz));
 }
 
 static void wdt_fire(emu_t *e, void *arg)
@@ -195,7 +198,7 @@ static void wdt_fire(emu_t *e, void *arg)
         w->irq_raised = true;
         w->stat = 1;
         irq_set(e, 8, true);
-        w->start = w->ev.when;
+        wdt_restart(w, w->ev.when);
         wdt_sched(w);
         emu_log(e, LOG_DEBUG, "wdt: timeout, interrupt raised");
         return;
@@ -221,10 +224,11 @@ static uint32_t wdt_read(void *ctx, core_t *c, uint32_t off, int size)
     case 0x00: return w->cr;
     case 0x04: return w->torr;
     case 0x08: {
-        if (!(w->cr & 1) || !s->cru.pclk_hz) return (uint32_t)wdt_period(w);
+        if (!(w->cr & 1) || !s->cru.pclk_hz) return (uint32_t)(wdt_period(w) - 1);
         uint64_t n = soc_gated(s, 0x8F) ? ticks_since(0, w->held, s->cru.pclk_hz)
                                          : ticks_since(w->start, core_now(c), s->cru.pclk_hz), p = wdt_period(w);
-        return (uint32_t)(n >= p ? 0 : p - n);
+        n += w->done;
+        return (uint32_t)(n >= p ? 0 : p - 1 - n);
     }
     case 0x10: return w->stat;
     case 0x14:                                   /* EOI: read clears the interrupt */
@@ -245,15 +249,15 @@ static void wdt_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     case 0x00: {
         bool was = w->cr & 1;
         w->cr = (w->cr & 1) | (v & 0x1F);        /* enable cannot be cleared once set */
-        if ((w->cr & 1) && !was) { w->start = core_now(c); w->torr_active = w->torr; }
+        if ((w->cr & 1) && !was) { w->torr_active = w->torr; wdt_restart(w, core_now(c)); }
         wdt_sched(w);
         break;
     }
     case 0x04: w->torr = v & 15; break;
     case 0x0C:
         if ((v & 0xFF) == 0x76) {
-            w->start = core_now(c);
             w->torr_active = w->torr;
+            wdt_restart(w, core_now(c));
             w->irq_raised = false;               /* a restart after the interrupt avoids the reset, and clears it */
             w->stat = 0;
             irq_set(s->emu, 8, false);
@@ -277,7 +281,9 @@ void wdt_reset(soc_t *s)
 {
     wdt_t *w = &s->wdt;
     event_cancel(s->emu, &w->ev);
-    w->cr = 0; w->torr = 0; w->torr_active = 0; w->stat = 0; w->irq_raised = false;
+    w->cr = 0xA;                                 /* [measured: MUNIX T40; the counter reads 0xFFFF] */
+    w->start = w->held = 0; w->done = w->hz = 0;
+    w->torr = 0; w->torr_active = 0; w->stat = 0; w->irq_raised = false;
     irq_set(s->emu, 8, false);
 }
 
@@ -285,7 +291,9 @@ void wdt_clock_changed(soc_t *s)
 {
     wdt_t *w = &s->wdt;
     if (!(w->cr & 1)) return;
-    /* keep the elapsed fraction simple: restart the period from now at the new clock */
-    w->start = s->emu->now;
+    /* it goes on counting from where it is, at the new clock */
+    uint64_t t = soc_gated(s, 0x8F) ? ticks_since(0, w->held, w->hz) : ticks_since(w->start, s->emu->now, w->hz), done = w->done + t;
+    wdt_restart(w, s->emu->now);
+    w->done = done;
     wdt_sched(w);
 }

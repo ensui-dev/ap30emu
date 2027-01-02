@@ -128,6 +128,10 @@ static const def_t D[TM_COUNT] = {
     [TM_PC_DEBOUNCE] = { "usb.pc_debounce", 't', 97 * MS, 0, LONGEST, false, "guessed", "a PC's usual order of size", "--usb pc: from plugging in to the bus reset" },
     [TM_PC_RESET] = { "usb.pc_reset", 't', 50 * MS, 0, LONGEST, false, "guessed", "a PC's usual order of size", "the bus reset" },
     [TM_PC_RECOVERY] = { "usb.pc_recovery", 't', 10 * MS, 0, LONGEST, false, "documented", "USB 2.0, 7.1.7.5", "from it to the first request" },
+    [TM_VBUS_FALL] = { "usb.vbus_fall", 't', 36 * MS, 0, LONGEST, false, "measured", "MUNIX M13a, one pull, read every ms",
+        "from pulling the cable until the chip sees no USB power" },
+    [TM_PULL_SUSPEND] = { "usb.pull_suspend", 't', 0, 0, LONGEST, false, "measured", "MUNIX M13a, one pull",
+        "suspend and session-end interrupts so long after the last SOF when the cable is pulled; 0 = neither, as on the AP30" },
 };
 
 static const struct { const char *name, *set, *what; } PRESETS[] = {
