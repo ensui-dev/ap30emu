@@ -81,7 +81,7 @@ static unsigned int_status1(uint8_t rp[5])
 {
     i2c_tx(I2C1, rp, 5, true, false);
     wr(I2C1 + 0x08, (1u << 24) | 0x66);
-    wr(I2C1 + 0x00, 1 | (2 << 1) | 8);           /* receive with a repeated START */
+    wr(I2C1 + 0x00, 1 | (1 << 1) | 8);           /* mode 1 with a repeated START: sends MRXADDR (mode 2 does not, MUNIX T43) */
     i2c_wait(I2C1, 16);
     wr(I2C1 + 0x14, 1);
     i2c_wait(I2C1, 8);
@@ -100,32 +100,38 @@ static double phase_us(uint32_t base, uint32_t bit)
     return (double)(e->now - t0) / (double)PS_PER_US;
 }
 
+/* the phases at 375 kHz against an AP30's (MUNIX T43's log): START and STOP 4.13 us, 5 bytes 131.08, a read of 2 bytes' time 55.00. They
+ * include what T43 itself takes to start a phase and see its end: in ap30emu it reads 4.33 for a START of 2.6 */
+#define T43_OWN 1.7
 static void i2c_times(void)
 {
-    const uint32_t d = rd(I2C1 + 0x04);
-    const double bit = ((d >> 16) + (d & 0xFFFF) + 2) * 8e6 / (double)s->cru.pclk_hz + 0.196;
+    const uint32_t was = rd(I2C1 + 0x04), half = s->cru.pclk_hz / 6000000u - 1;   /* SCL = pclk / (16 * (half + 1)) */
+    CHECK(s->cru.pclk_hz % 6000000u == 0, "I2C: the APB clock allows 375 kHz");
+    wr(I2C1 + 0x04, half << 16 | half);
     wr(I2C1 + 0x00, 1);
     wr(I2C1 + 0x00, 1 | 8);
     double t = phase_us(I2C1, 16);
-    CHECK(fabs(t - bit) < 0.3, "I2C: a START takes one bit, with the clock line's rise");
+    CHECK(fabs(t - (4.13 - T43_OWN)) < 0.6, "I2C: a START takes an AP30's time");
     wr(I2C1 + 0x100, 0x0B000166);                /* the DAC with W, register 01000B, one byte */
     wr(I2C1 + 0x104, 0x00000001);
     wr(I2C1 + 0x10, 5);
     t = phase_us(I2C1, 4);
-    CHECK(fabs(t - 45 * bit) < 0.3, "I2C: 5 bytes take 45 bits");
+    CHECK(fabs(t - (131.08 - T43_OWN)) < 0.6, "I2C: 5 bytes take an AP30's time");
     wr(I2C1 + 0x00, 1 | 16);
-    (void)phase_us(I2C1, 32);
+    t = phase_us(I2C1, 32);
+    CHECK(fabs(t - (4.13 - T43_OWN)) < 0.6, "I2C: a STOP takes an AP30's time");
     wr(I2C1 + 0x00, 1 | (1 << 1) | 8);           /* mode 1, no register byte valid */
     (void)phase_us(I2C1, 16);
     wr(I2C1 + 0x08, (1u << 24) | 0x66);
     wr(I2C1 + 0x0C, 0);
     wr(I2C1 + 0x14, 1);
     t = phase_us(I2C1, 8);
-    CHECK(fabs(t - 18 * bit) < 0.3, "I2C: a read without a register address takes 2 bytes' time (MUNIX T22)");
+    CHECK(fabs(t - (55.0 - T43_OWN)) < 0.6, "I2C: a read without a register address takes 2 bytes' time");
     CHECK((rd(I2C1 + 0x200) & 0xFF) == 1, "I2C: and gives the register's value");
     wr(I2C1 + 0x00, 1 | 16);
     (void)phase_us(I2C1, 32);
     wr(I2C1 + 0x00, 1);
+    wr(I2C1 + 0x04, was);
 }
 
 int main(void)
@@ -325,7 +331,7 @@ int main(void)
     uint8_t rp[5] = { 0x66, 0x0F, 0x00, 0x00, 0x00 };
     i2c_tx(I2C1, rp, 5, true, false);
     wr(I2C1 + 0x08, (1u << 24) | 0x66);          /* MRXADDR: 0x66, valid */
-    wr(I2C1 + 0x00, 1 | (2 << 1) | 8);           /* receive with a repeated START */
+    wr(I2C1 + 0x00, 1 | (1 << 1) | 8);           /* mode 1 with a repeated START: sends MRXADDR (mode 2 does not, MUNIX T43) */
     i2c_wait(I2C1, 16);
     wr(I2C1 + 0x14, 1);
     i2c_wait(I2C1, 8);
