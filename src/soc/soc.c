@@ -432,17 +432,17 @@ void soc_coreb_reset(soc_t *s, bool hold)
 }
 
 /* ---- reset and boot -------------------------------------------------------------------------------------- */
-enum { KEEP_CRU = 1, KEEP_GRF = 2, KEEP_GPIO = 4, KEEP_TIMER = 8, KEEP_WDT = 16 };
+enum { KEEP_CRU = 1, KEEP_GRF = 2, KEEP_GPIO = 4, KEEP_TIMER = 8, KEEP_WDT = 16, KEEP_BLOCKS = 32 };
 
 /* What a reset leaves as it was. SYSRESETREQ: the CRU and the GRF [measured on an AP30: MUNIX M13a's reboot found the USB as the
  * firmware had left it; T34 read GRF_INTER_CON0 as 0, its reset value is 1], the timers [T34: TIMER1 went on counting], the watchdog, which
  * runs on and can reset the next start [T40: WDT_CR as written before, the counter running], the GPIOs
  * [inferred from those]. VECTRESET resets no more than the core. The CRU's global soft reset and the watchdog's:
- * GRF and GPIO, not the timers [measured: MUNIX T40; that the watchdog's resets the CRU is inferred from the timers]. The other blocks very likely keep their state over
- * a SYSRESETREQ too, and core B and the DMA go on running; nobody has measured it, and here they are reset. */
+ * GRF and GPIO, not the timers [measured: MUNIX T39, T40; that the watchdog's resets the CRU is inferred from the timers]. The other blocks keep their registers over
+ * a SYSRESETREQ too, and core B and the DMA go on running [measured: MUNIX T39 on I2C0, UART0, SPI0, PWM1, the mailbox, the VOP, DMAC1 and the USB; the others inferred]. */
 static unsigned kept(const emu_t *e)
 {
-    unsigned k = strstr(e->reset_why, "SYSRESETREQ") || strstr(e->reset_why, "VECTRESET") ? KEEP_CRU | KEEP_GRF | KEEP_GPIO | KEEP_TIMER | KEEP_WDT :
+    unsigned k = strstr(e->reset_why, "SYSRESETREQ") || strstr(e->reset_why, "VECTRESET") ? KEEP_CRU | KEEP_GRF | KEEP_GPIO | KEEP_TIMER | KEEP_WDT | KEEP_BLOCKS :
                  strstr(e->reset_why, "CRU global") || strstr(e->reset_why, "watchdog") ? KEEP_GRF | KEEP_GPIO : 0;
     return e->warm_reset == WARM_CLEAN ? 0 : e->warm_reset == WARM_NO_GPIO ? k & ~(unsigned)KEEP_GPIO : k;
 }
@@ -451,8 +451,8 @@ static void field(uint32_t *reg, uint32_t mask, uint32_t v) { *reg = (*reg & ~ma
 
 /* what the boot loader sets on every boot, whatever was there before: the PLL for 48 MHz, the clocks of UART1 (24 MHz) and the
  * SAR-ADC (/ 24), the pins of the internal flash, UART1's TX and POWERHOLD (its level: board_reset), the SAR-ADC's reference. No other pin
- * or clock. Its UART1 settings and its time are not modelled. Core B held: an assumption after a SYSRESETREQ. */
-static void loader_handoff(soc_t *s)
+ * or clock. Its UART1 settings and its time are not modelled. Core B stays as it is after a SYSRESETREQ [measured: MUNIX T39]. */
+static void loader_handoff(soc_t *s, bool coreb_runs)
 {
     cru_t *r = &s->cru;
     uint32_t *g = s->grf.reg;
@@ -468,7 +468,7 @@ static void loader_handoff(soc_t *s)
     }
     r->clksel[7] |= 0x8000;                      /* eMMC from the crystal [measured: MUNIX M6a]; the real loader does both */
     r->clksel[10] |= 0x8000;
-    r->softrst[3] |= 0x4;
+    if (!coreb_runs) r->softrst[3] |= 0x4;
     field(&r->clksel[9], 0xFF, 0x40);
     field(&r->clksel[6], 0xFF, 23);
     field(&g[0x00 / 4], 0xFFFF, 0x5555);         /* GPIO0A, 0B, 1B3: eMMC */
@@ -517,7 +517,7 @@ static void reset_devices(soc_t *s, bool power_on)
     }
     if (!(keep & KEEP_CRU)) cru_reset(s);
     if (!(keep & KEEP_GRF)) grf_reset(s);
-    loader_handoff(s);
+    loader_handoff(s, keep & KEEP_BLOCKS);
     bus_clocks(s);
     soft_reset_holds(s);
     soc_highram_access(s);
@@ -526,10 +526,13 @@ static void reset_devices(soc_t *s, bool power_on)
     if (!(keep & KEEP_WDT)) wdt_reset(s);
     for (int i = 0; i < 3; i++) if (!(keep & KEEP_GPIO)) gpio_reset(&s->gpio[i]);
     if (keep)
-        emu_log(e, LOG_INFO, "this reset leaves as they were:%s%s%s%s%s (--warm-reset)", keep & KEEP_CRU ? " CRU" : "", keep & KEEP_GRF ? " GRF" : "",
-                keep & KEEP_GPIO ? " GPIO" : "", keep & KEEP_TIMER ? " timers" : "", keep & KEEP_WDT ? " watchdog" : "");
-    for (unsigned n = 0; n < 6; n++) uart_reset(s, n);
+        emu_log(e, LOG_INFO, "this reset leaves as they were:%s%s%s%s%s%s (--warm-reset)", keep & KEEP_CRU ? " CRU" : "", keep & KEEP_GRF ? " GRF" : "",
+                keep & KEEP_GPIO ? " GPIO" : "", keep & KEEP_TIMER ? " timers" : "", keep & KEEP_WDT ? " watchdog" : "",
+                keep & KEEP_BLOCKS ? " blocks coreB" : "");
+    if (!(keep & KEEP_BLOCKS)) for (unsigned n = 0; n < 6; n++) uart_reset(s, n);
+    else if (!s->run_loader) uart_reset(s, 1);
     if (!s->run_loader) uart_loader(s, TM_USE(e, LOADER_UART));
+    if (!(keep & KEEP_BLOCKS)) {
     saradc_reset(s);
     pwm_reset(s);
     vop_reset(s);
@@ -547,6 +550,7 @@ static void reset_devices(soc_t *s, bool power_on)
     accel_reset(s);
     for (unsigned i = 0; i < s->nstubs; i++) memset(s->stubs[i].reg, 0, sizeof s->stubs[i].reg);
     cpu_hold(&e->core[1]);
+    }
     board_reset(s->board);
     if (power_on) board_supply_lost(s->board);
     soc_clocks_changed(s);

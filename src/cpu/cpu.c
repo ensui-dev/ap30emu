@@ -116,6 +116,11 @@ static void rom_store(core_t *c, uint32_t addr, int size, uint32_t v)
                  size * 2, size == 4 ? v : v & ((1u << (8 * size)) - 1), addr, c->insn_pc);
 }
 
+static inline bool is_apb(uint32_t addr)
+{
+    return (addr >= 0x40000000u && addr < 0x40190000u) || (addr >= 0x50010000u && addr < 0x50040000u);
+}
+
 /* one access; a bus error raises nothing here, *bad is its address */
 static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, bool write, uint32_t *bad)
 {
@@ -217,6 +222,17 @@ static bus_result_t bus_try(core_t *c, uint32_t addr, int size, uint32_t *v, boo
         if (c->emu->nwp) dbg_access(c->emu, c, 0, 0, addr, size, write);
         uint32_t off = addr - d->base;
         bool lost = d->clock_off && emu_clock_off(c->emu, d, off, *v, write, c->insn_pc);
+        if (write && c->emu->apb_until && is_apb(addr)) {   /* (cru_write) */
+            emu_t *e = c->emu;
+            bool i2c = !strncmp(d->name, "i2c", 3), next = e->apb_next;
+            e->apb_next = false;
+            if (core_now(c) >= e->apb_until) e->apb_until = 0;
+            else if (!d->in_reset && !lost && (i2c || next)) {
+                lost = true;
+                emu_hwwarn(e, "store-after-divider", "%s: the store of 0x%08x to +0x%03x is lost: the APB divider has just changed (CRU CLKSEL1 bits 9:8; "
+                           "MUNIX T39): wait 2 us (pc 0x%08x)", d->name, *v, off, c->insn_pc);
+            }
+        }
         if (write) {
             if (d->in_reset) emu_reset_store(c->emu, &d->lost_noted, d->name, off, *v, c->insn_pc);
             else if (d->write && !lost) d->write(d->ctx, c, off, *v, size);
@@ -275,10 +291,6 @@ static unsigned exc_tailchain_cycles(const core_t *c) { return 7 + 2 * c->fetch_
 static unsigned exc_exit_cycles(const core_t *c) { return 11 + c->fetch_wait; }
 
 /* APB peripherals (memory_map.md: 0x40000000-0x4018FFFF on pclk_logic; GRF / PMU / GPIO2 at 0x5001-0x5003) */
-static inline bool is_apb(uint32_t addr)
-{
-    return (addr >= 0x40000000u && addr < 0x40190000u) || (addr >= 0x50010000u && addr < 0x50040000u);
-}
 
 bool mem_read_slow(core_t *c, uint32_t addr, int size)
 {

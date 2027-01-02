@@ -12,6 +12,7 @@
 /* ---- CRU ------------------------------------------------------------------------- */
 typedef struct cru {
     uint32_t apll_con[3], mode_con, clksel[13], fracdiv[2], gate[10], softrst[4], stclk[2], glb_cnt_th;
+    emu_time_t source_at;                        /* the system clock changed its source or divider last */
     emu_time_t lock_at;                          /* PLL lock bit rises at this time */
     uint64_t pll_hz, sys_hz, coreb_hz, pclk_hz;
 } cru_t;

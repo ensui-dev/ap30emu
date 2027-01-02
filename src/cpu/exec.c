@@ -1093,6 +1093,7 @@ static __attribute__((noinline)) unsigned branch_misc(core_t *c, uint32_t h1, ui
             switch (BITS(h2, 7, 4)) {
             case 2: c->excl_valid = false; return 1;     /* CLREX */
             case 4: case 5:                              /* DSB DMB: wait for the write buffer, and so for its bus error */
+                if (c == &c->emu->core[0]) c->emu->apb_next = false;   /* (cru_write) */
                 if ((c->late >> LATE_BUS & 1) && c->late_due[LATE_BUS] > c->cycles + 1)
                     c->stall += (uint32_t)(c->late_due[LATE_BUS] - c->cycles - 1);
                 return 1;

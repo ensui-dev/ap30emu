@@ -9,6 +9,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Changed
 
+* **A SYSRESETREQ leaves every block as it was**, and core B and the DMA run on over it (MUNIX T39). They were reset. Firmware that restarts itself has to stop them first. As
+  before, the watchdog's and the clock unit's reset clear all but the GRF and the GPIOs; `--warm-reset clean` clears everything.
+* **Stores right after a change of the APB divider are lost** (MUNIX T39): in the I2C controllers for 2 µs (new timing `clock.apb_settle`), elsewhere the next one, if the system
+  clock changed just before and no DSB comes between. New hardware warning `store-after-divider`. A change of the divider to 1 isn't modelled yet.
 * microSD reads follow a second measurement of the same card (MUNIX T42). It keeps the last two 2 MiB parts ready, not four. Waking up takes 386 µs instead of 365, after 4.5 ms
   without work instead of 5. Each read is 22 µs quicker, unless it comes within 34 µs of the last data: new timing `storage.microsd.read_again`. Saved states of earlier versions
   can't be loaded.

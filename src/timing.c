@@ -34,6 +34,8 @@ static const def_t D[TM_COUNT] = {
         "core cycles from a buffered store to its bus fault; off = at once, with its address" },
     [TM_PLL_LOCK] = { "clock.pll_lock", 'c', 328, 0, 1000000000, false, "measured", "an early AP30 measurement, no public record",
         "reference cycles until the main PLL has locked" },
+    [TM_APB_SETTLE] = { "clock.apb_settle", 't', 2 * US, 0, LONGEST, false, "fitted", "MUNIX T39: lost at once, never after another 1 us",
+        "stores to the I2C controllers are lost for so long after the APB divider changed; 0 = none, in no block" },
     [TM_AUDIO_PLL_LOCK] = { "clock.audio_pll_lock", 't', 200 * US, 0, LONGEST, false, "documented", "RKNanoD TRM",
         "until the audio PLL has locked" },
     [TM_PD_HIGH_DOWN] = { "power.core_b_down", 't', 1400000, 0, LONGEST, false, "measured", "MUNIX M3",

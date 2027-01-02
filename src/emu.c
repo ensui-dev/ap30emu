@@ -370,6 +370,8 @@ void emu_state(st_t *st, emu_t *e)
     st_bytes(st, "emu resets", &e->resets, sizeof e->resets);
     st_bytes(st, "emu reset", &e->reset_pending, sizeof e->reset_pending);
     st_bytes(st, "emu reset why", e->reset_why, sizeof e->reset_why);
+    st_bytes(st, "emu apb until", &e->apb_until, sizeof e->apb_until);
+    st_bytes(st, "emu apb next", &e->apb_next, sizeof e->apb_next);
     st_bytes(st, "emu reset power", &e->reset_power, sizeof e->reset_power);
     st_bytes(st, "emu bus hung", &e->bus_hung, sizeof e->bus_hung);
     st_bytes(st, "emu hwwarn", e->hwwarn, sizeof e->hwwarn);

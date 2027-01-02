@@ -86,6 +86,17 @@ static void cru_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
         soc_coreb_reset(s, nv & (1u << 2));
     if (off >= 0xC0 && off <= 0xCC)
         soc_soft_resets(s, (off - 0xC0) / 4, old, nv);
+    /* Stores right after the APB divider changed are lost [measured: MUNIX T39]: in the I2C controllers for a while; in the other blocks only if the
+     * system clock changed just before, only the first one (of three to the GRF), and not after a DSB, so the one that waits behind the
+     * divider's in the write buffer [inferred; why isn't known]. T39 went from 8 to 2. A change to 1 isn't modelled yet:
+     * the official firmware does that at every start and stores to the CRU at once */
+    emu_time_t settle = TM(s->emu, APB_SETTLE);
+    if (off == 0x10 && ((old ^ nv) & 1)) r->source_at = core_now(c);
+    if (off == 0x18 && ((old ^ nv) & 0x300) && (nv & 0x300) && settle) {
+        s->emu->apb_until = core_now(c) + settle;
+        s->emu->apb_next = r->source_at && core_now(c) - r->source_at < settle;
+        timing_use(s->emu, TM_APB_SETTLE, settle);
+    }
     if (off <= 0x18)
         soc_clocks_changed(s);
     if (off == 0x20 || off == 0x0C)               /* CLKSEL3 (I2S1 clock), MODE_CON (acodec PLL select) */

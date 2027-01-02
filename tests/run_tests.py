@@ -2334,6 +2334,22 @@ class Breakpoints(unittest.TestCase):
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class WarmReset(unittest.TestCase):
+    def test_restart_as_on_an_ap30(self):
+        """MUNIX T39: a SYSRESETREQ keeps the blocks and core B runs on; stores right after the APB divider changed are lost"""
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "restart.c"))))
+            # bits 0 I2C0, 1 UART0, 2 core B counts, 3 core B held. Lost: bits 0, 1 the two stores to the GRF, 2 I2C; with the clock's source, + DSB, the divider alone, + a pause
+            for mode, want in (([], (0x7, 0x8, 0x0445)), (["--warm-reset", "clean"], (0x8, 0x8, 0x0445)), (["--set", "clock.apb_settle=0"], (0x7, 0x8, 0))):
+                for engine in ([], ["--no-jit"]):
+                    p = subprocess.run([*EMU, img, "--headless", "--until", "150ms", "--watch", "0x03080000,0x03080004,0x03080008", *mode, *engine],
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+                    last = dict(re.findall(r"watch (0x0308000[048]): 0x\w+ -> (0x0001\w+)", p.stderr))
+                    self.assertEqual(tuple(int(last.get("0x0308000%d" % k, "0"), 16) & 0xFFFF for k in (0, 4, 8)), want, (mode, p.stderr[-3000:]))
+                    self.assertEqual("the APB divider has just changed" in p.stderr, want[2] != 0)
+
     def test_what_a_reset_by_the_firmware_keeps(self):
         # SYSRESETREQ: CRU (bits 0, 1), GRF (2, 3), GPIO (4), timers (5); the CRU's soft reset: GRF and GPIO. Bits 8-11: the loader's settings
         with tempfile.TemporaryDirectory() as d:
