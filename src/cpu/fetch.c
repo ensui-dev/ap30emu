@@ -18,6 +18,8 @@ typedef struct {
     int8_t end;                                  /* when the bank is free */
     int8_t ifetch;                               /* it was a fetch: data waits one cycle more */
     int8_t sb;                                   /* when the write buffer is free */
+    int8_t last;                                 /* the last instruction: 1 a pipelined load from another bank; from the code's: 3 the first
+                                                  * of a row, with its pause in end, 2 a later one */
     int8_t pos;                                  /* the next instruction's halfword in its word */
 } fu_t;
 
@@ -37,6 +39,7 @@ static void settle(fu_t *f)
     if (f->sb <= 1) f->sb = 0;
     if (f->end <= 0) f->ifetch = 0;              /* data comes in an instruction's cycle 1 at the earliest */
     if (f->end <= 0) f->end = 0;
+    if (f->last == 3 && (f->ifetch || !f->end)) f->last = 2;   /* its pause is over or used: nothing to take back */
 }
 
 /* the prefetch until cycle t: a word whenever the buffer has room and the bank is free */
@@ -69,22 +72,43 @@ static unsigned start(fu_t *f, unsigned hw, int w)
 static unsigned finish(fu_t *f, unsigned ev, int n, int w)
 {
     int n0 = n;
+    const bool piped = (ev == FE_LDATA || ev == FE_LOAD) && n == 1 + w;   /* right behind another load */
+    const int last = f->last;
+    f->last = 0;
+    if (last == 1 && !piped) f->end = (int8_t)(max(f->end, 0) + 1);
     switch (ev) {
-    case FE_DATA:                                /* data elsewhere: only the write buffer matters */
+    case FE_LDATA:                               /* a load from another bank */
+        n += max(f->sb - 1, 0);
+        if (w) {                                 /* it takes the fetch side a cycle, a row of pipelined ones at its start and its end */
+            run(f, 1, w);
+            if (piped) f->last = 1;
+            else f->end = (int8_t)(max(f->end, 1) + 1);
+        }
+        break;
+    case FE_DATA:                                /* other data elsewhere: only the write buffer matters */
         n += max(f->sb - 1, 0);
         break;
-    case FE_LOAD: case FE_LOADM: {               /* data from the code's bank: its last cycles, the next word after it */
-        /* a single load in the other two cases of ld_cost [fitted: MUNIX T10 R3's J3 / J4, T22's K1-K3]: pipelined (1 cycle
-         * + w) it waits 2 cycles more after a fetch; alone before a NOP (2 + w) it goes at once at w = 0, 3 cycles later at 1 */
-        const bool piped = ev == FE_LOAD && n == 1 + w, alone = ev == FE_LOAD && n == 2 + w;
-        int occ = ev == FE_LOAD ? 1 + w : max(n - 2, 1 + w), t = max(n - occ, 1);
+    case FE_LOAD: {                              /* from the code's bank: its last cycles */
+        /* The bank idles around a row of such loads, 2 cycles between a fetch and the first and 1 after it, but not when the next one
+         * follows directly. Loops then take their accesses, 1 + w cycles each, and 3 more per row. Within a row a fetch that came
+         * between costs 1 + w. Before a NOP (2 + w cycles) 2 before it at w = 1, none at 0 */
+        const bool alone = n == 2 + w, row = piped && last >= 2;
+        if (row && last == 3 && !f->ifetch && f->end > 0) f->end--;
+        int occ = 1 + w, t = max(n - occ, 1);
         if (f->sb > t) { n += f->sb - t; t = f->sb; }
         run(f, t, w);
-        /* left alone, the bank serves the fetch side, for nothing when the buffer is full: a load that doesn't follow
-         * data directly waits for one such access, 1 + w cycles [measured: MUNIX T10 R3 at w = 0 / 1, dependent loads
-         * (J6) 4.12 / 5.90 cycles, 3 / 4 from another RAM; that it is a fetch is inferred] */
-        int s = piped ? max(f->end + 2 * f->ifetch, t) : alone ? max(f->end, t + 3 * w)
-                      : max(f->end + f->ifetch, t + (f->end >= t && !f->ifetch ? 0 : 1 + w));
+        int s = max(f->end + (alone ? 2 * w : row ? 1 + w : 2) * f->ifetch, t);
+        n += s - t;
+        f->end = (int8_t)(s + occ + !(row || alone));
+        f->ifetch = 0;
+        f->last = alone ? 0 : row ? 2 : 3;
+        break;
+    }
+    case FE_LOADM: {                             /* several words: not measured apart, as the first fit had it */
+        int occ = max(n - 2, 1 + w), t = max(n - occ, 1);
+        if (f->sb > t) { n += f->sb - t; t = f->sb; }
+        run(f, t, w);
+        int s = max(f->end + f->ifetch, t + (f->end >= t && !f->ifetch ? 0 : 1 + w));
         n += s - t;
         f->end = (int8_t)(s + occ);
         f->ifetch = 0;
@@ -94,10 +118,16 @@ static unsigned finish(fu_t *f, unsigned ev, int n, int w)
         int t = 1;
         if (f->sb > t) { n += f->sb - t; t = f->sb; }
         run(f, t, w);
-        if (core_b) n++;                         /* core B's own RAMs: a cycle more, for the store and for the bank [fitted: MUNIX
+        if (!core_b) {                           /* and the bank idles a cycle after it; a multiple store's the same [inferred] */
+            f->sb = (int8_t)(max(f->end, t) + (ev == FE_STORE ? 1 : max(n0 - 1, 1)));
+            f->end = (int8_t)(f->sb + 1);
+            f->ifetch = 0;
+            break;
+        }
+        n++;                                     /* core B's own RAMs: a cycle more, for the store and for the bank [fitted: MUNIX
                                                   * T45 at four clock settings; core A's rows don't have it] */
-        f->end = f->sb = (int8_t)(max(f->end, t + 1) + core_b + (ev == FE_STORE ? 1 : max(n0 - 1, 1)));   /* [fitted: T10's H7 and
-                                                  * J5, T22's K4-K6; a multiple store's the same, inferred] */
+        f->end = f->sb = (int8_t)(max(f->end, t + 1) + 1 + (ev == FE_STORE ? 1 : max(n0 - 1, 1)));   /* [fitted: T45; a multiple
+                                                  * store's: inferred] */
         f->ifetch = 0;
         break;
     }
@@ -164,7 +194,9 @@ void fetch_init(void)
                 for (unsigned ev = 0; ev < FE_COUNT; ev++)
                     for (unsigned n = 1; n < FE_CYC; n++) {
                         fu_t f = in[di];
-                        unsigned x = finish(&f, ev, (int)n, w);
+                        /* no instruction is quicker than this: no states for what can't happen */
+                        int least = ev == FE_LOAD ? 1 + w : ev == FE_LOADM ? 3 + w : ev == FE_STOREM || ev == FE_TAKEN || ev == FE_TAKEN + 1 ? 2 : 1;
+                        unsigned x = finish(&f, ev, max((int)n, least), w);
                         t->finish[ev][n][di] = (struct fs_step){ (uint8_t)find(all, &na, FS_MAX, &f), (uint8_t)x };
                     }
         }

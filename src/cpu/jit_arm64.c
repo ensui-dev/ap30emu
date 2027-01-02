@@ -637,14 +637,14 @@ static void emit_ffinish(unsigned ev)
     fs_look(cx.ft->finish[ev], X3);
     fs_tail();
 }
-/* W13 = the entries from FE_DATA to ev when the guest address in W0 lies in the code's bank, else 0 */
+/* W13 = the entries from FE_DATA (a load: FE_LDATA) to ev when the guest address in W0 lies in the code's bank, else 0 */
 static void emit_bank(unsigned ev)
 {
     movw(X13, cx.fbase);
     rrr(OP_SUB, X13, X0, X13, 0);
     movw(X3, cx.fsz);
     rrr(OP_SUBS, ZR, X13, X3, 0);
-    movw(X13, (ev - FE_DATA) * FE_CYC * FS_IN);
+    movw(X13, (ev - (ev == FE_LOAD ? FE_LDATA : FE_DATA)) * FE_CYC * FS_IN);
     ins(0x1A800000u | (ZR << 16) | (CC << 12) | (X13 << 5) | X13);   /* CSEL W13, W13, WZR, CC */
 }
 /* a taken branch, all its cycles: to the target in W2 */
@@ -819,7 +819,7 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
                     n = d->wbmode || p->kind == LS_LOAD_WB ? 2 : 1;
                 else n = 3;
             }
-            const uint16_t v[4] = { FLAST(FE_DATA, n), FLAST(FE_DATA, n + 1), FLAST(FE_LOAD, n), FLAST(FE_LOAD, n + 1) };
+            const uint16_t v[4] = { FLAST(FE_LDATA, n), FLAST(FE_LDATA, n + 1), FLAST(FE_LOAD, n), FLAST(FE_LOAD, n + 1) };
             last = fetch_run_last(cx.ftn, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : (int)alone - (int)n);
             emit_flast(last, false);
             goto timed;
@@ -845,7 +845,7 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         for (unsigned i = 0; i < nnd; i++) patch(nd[i], bp);
         rrr(OP_ADD, X6, X6, X15, 0);             /* + the region's wait */
         emit_bank(FE_LOAD);
-        emit_ffinish(FE_DATA);
+        emit_ffinish(FE_LDATA);
     timed:
         if (p->stamp) {
             ldst(3, false, false, XCYC, XC, OFF(ls_end));

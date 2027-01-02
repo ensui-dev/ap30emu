@@ -9,6 +9,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Changed
 
+* **Loads and stores cost more next to instruction fetches**, as on an AP30 at 200 MHz. A load from another RAM bank takes the fetch side a cycle, and the bank the code runs from
+  idles around a row of loads (2 cycles before, 1 after) and after a store. MUNIX T44's JPEG block, which wasn't used for the fit, is now 1.5 % quicker than on the player at 200 MHz, not
+  5.7 %. Firmware gets a little less done in the same time. Saved states of earlier versions can't be loaded.
 * **The microSD card reads written places more slowly**, as the measured card does: 185 µs more for a read command that starts where something was once written, and 370 µs on top
   before the first cluster (boot area and FAT). Songs therefore load a little more slowly than before. New timings `storage.microsd.read_written` and `storage.microsd.read_written_low`;
   0 for both gives the old card. Saved states of earlier versions can't be loaded.

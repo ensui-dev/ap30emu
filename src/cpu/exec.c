@@ -222,7 +222,7 @@ static unsigned ld_cost(core_t *c, unsigned t, uint32_t addr, unsigned n, unsign
     if (c->far_at == c->cycles && (c->cycles != c->ls_end || c->ls_kind != LS_LOAD)) k += c->far_alone;
     c->ls_kind = wb ? LS_LOAD_WB : LS_LOAD;
     c->ls_rt = (uint8_t)t;
-    c->fev = in_code_bank(c, addr) ? FE_LOAD : FE_DATA;
+    c->fev = in_code_bank(c, addr) ? FE_LOAD : FE_LDATA;
     return k;
 }
 

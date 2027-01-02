@@ -592,7 +592,7 @@ static void emit_fstart(bool wide)
     b1(0xC1); b1(0xE8); b1(8);                   /* shr eax, 8 */
     b1(0x49); b1(0x01); b1(0xC4);                /* add r12, rax */
 }
-_Static_assert(FS_IN == 256 && FE_CYC == 16 && FS_MAX == 256 && FE_LOAD - FE_DATA == 1 && FE_STORE - FE_DATA == 3,
+_Static_assert(FS_IN == 256 && FE_CYC == 16 && FS_MAX == 256 && FE_LOAD - FE_LDATA == 1 && FE_STORE - FE_DATA == 2,
                "the shifts below");
 /* and ends after edx cycles: event ev, + edi table entries. Clobbers rax, rdx */
 static void emit_ffinish(unsigned ev)
@@ -607,14 +607,14 @@ static void emit_ffinish(unsigned ev)
     mov_rdx(cx.ft->finish[ev]);
     fs_tail();
 }
-/* edi = the entries from FE_DATA to ev when the guest address in r10d lies in the code's bank, else 0 */
+/* edi = the entries from FE_DATA (a load: FE_LDATA) to ev when the guest address in r10d lies in the code's bank, else 0 */
 static void emit_bank(unsigned ev)
 {
     b1(0x44); b1(0x89); b1(0xD7);                /* mov edi, r10d */
     b1(0x81); b1(0xEF); b4(cx.fbase);            /* sub edi, fbase */
     b1(0x81); b1(0xFF); b4(cx.fsz);              /* cmp edi, fsz */
     b1(0x19); b1(0xFF);                          /* sbb edi, edi */
-    b1(0x81); b1(0xE7); b4((ev - FE_DATA) * FE_CYC * FS_IN);   /* and edi, entries */
+    b1(0x81); b1(0xE7); b4((ev - (ev == FE_LOAD ? FE_LDATA : FE_DATA)) * FE_CYC * FS_IN);   /* and edi, entries */
 }
 
 /* returns true when the instruction ends the block (a loaded PC) */
@@ -805,7 +805,7 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
                     n = d->wbmode || p->kind == LS_LOAD_WB ? 2 : 1;
                 else n = 3;
             }
-            const uint16_t v[4] = { FLAST(FE_DATA, n), FLAST(FE_DATA, n + 1), FLAST(FE_LOAD, n), FLAST(FE_LOAD, n + 1) };
+            const uint16_t v[4] = { FLAST(FE_LDATA, n), FLAST(FE_LDATA, n + 1), FLAST(FE_LOAD, n), FLAST(FE_LOAD, n + 1) };
             last = fetch_run_last(cx.ftn, p->step, k0, wide, v, p->kind == LSK_NONE ? 0 : (int)alone - (int)n);
             emit_flast(last, false);
             goto timed;
@@ -833,7 +833,7 @@ static void emit_ldst(const struct ldst *d, uint32_t next, struct slow *sl, stru
         for (unsigned i = 0; i < ndep; i++) p8(dep[i]);
         b1(0x01); b1(0xC2);                      /* add edx, eax: + the region's wait */
         emit_bank(FE_LOAD);
-        emit_ffinish(FE_DATA);
+        emit_ffinish(FE_LDATA);
     timed:
         if (p->stamp) {
             b1(0x4C); op1(0x89, 4, OFF(ls_end)); /* mov [ls_end], r12 */

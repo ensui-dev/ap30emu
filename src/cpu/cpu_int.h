@@ -157,11 +157,12 @@ void cpu_bx_write_pc(core_t *c, uint32_t v);
 /* The fetch unit (fetch.c): what an instruction did, for core_t.fev; the costs by fetch-unit state (core_t.fs), one
  * table per response cycle of the code's RAM. fs numbers the states between instructions; from an instruction's start
  * step to its finish step, the ones within. */
-enum { FE_PLAIN, FE_DATA, FE_LOAD, FE_LOADM, FE_STORE, FE_STOREM, FE_NOTTAKEN,
+/* LDATA: a single load from another bank; DATA: any other access there */
+enum { FE_PLAIN, FE_LDATA, FE_LOAD, FE_DATA, FE_LOADM, FE_STORE, FE_STOREM, FE_NOTTAKEN,
        FE_TAKEN, FE_RESET = FE_TAKEN + 2, FE_COUNT = FE_RESET + 2 };   /* TAKEN, RESET: + the new PC's halfword */
 #define FE_CYC 16                                /* the prefetch is idle well before */
-#define FS_MAX 256                               /* states between instructions (148 / 47 at 1 / 0 wait states) */
-#define FS_IN 256                                /* and within one (90 / 35) */
+#define FS_MAX 256                               /* states between instructions (236 / 91 at 1 / 0 wait states) */
+#define FS_IN 256                                /* and within one (160 / 70) */
 struct fs_step { uint8_t fs, add; };             /* the next state, the cycles it adds */
 extern struct fetch_tab {
     struct fs_step start[2][FS_MAX];             /* [32-bit instruction] waits for its words */
@@ -195,7 +196,7 @@ static inline unsigned fetch_finish(core_t *c, unsigned cyc)
 {
     struct fs_step s = fetch_tab_of(c)->finish[c->fev][cyc < FE_CYC ? cyc : FE_CYC - 1][c->fs];
     c->fs = s.fs;
-    if (c->fev >= FE_DATA && c->fev <= FE_STOREM) c->ls_end = c->cycles + cyc + s.add;
+    if (c->fev >= FE_LDATA && c->fev <= FE_STOREM) c->ls_end = c->cycles + cyc + s.add;
     return s.add;
 }
 /* exception entry and return: the fetch starts anew, its time is in their cycles */
