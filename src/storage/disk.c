@@ -22,12 +22,16 @@ typedef struct extent {
     char path[256];
 } extent_t;
 
+typedef struct erased { uint64_t start, n, fill; } erased_t;
+
 struct disk {
     char name[32];
     uint64_t nsect;
     layer_t overlay, synth;
     extent_t *ext;
     unsigned next, ext_cap;
+    erased_t *er;                                /* hides synth and extents; of two that overlap the later one counts */
+    unsigned ner;
 };
 
 static void layer_init(layer_t *l, uint64_t nsect)
@@ -77,6 +81,7 @@ void disk_free(disk_t *d)
     layer_free(&d->overlay);
     layer_free(&d->synth);
     for (unsigned i = 0; i < d->next; i++) compat_close(d->ext[i].fd);
+    free(d->er);
     free(d->ext);
     free(d);
 }
@@ -108,9 +113,32 @@ int disk_add_file(disk_t *d, uint64_t start, const char *path, uint64_t file_off
 #define SYNTH_BYTES (CHUNK_BYTES + CHUNK_SECT / 8)
 static bool synth_has(const uint8_t *c, unsigned s) { return (c[CHUNK_BYTES + s / 8] >> (s % 8)) & 1; }
 
+static const erased_t *erased_at(const disk_t *d, uint64_t lba)
+{
+    for (unsigned i = d->ner; i-- > 0; )
+        if (lba - d->er[i].start < d->er[i].n) return &d->er[i];
+    return 0;
+}
+
+static void erased_add(disk_t *d, erased_t e)
+{
+    unsigned k = 0;
+    for (unsigned i = 0; i < d->ner; i++)        /* those it covers go */
+        if (d->er[i].start < e.start || d->er[i].start + d->er[i].n > e.start + e.n) d->er[k++] = d->er[i];
+    d->ner = k;
+    erased_t *l = k ? &d->er[k - 1] : 0;
+    if (l && l->fill == e.fill && l->start + l->n == e.start) { l->n += e.n; return; }   /* a long stretch in pieces */
+    erased_t *p = realloc(d->er, (k + 1) * sizeof *p);
+    if (!p) abort();
+    d->er = p;
+    d->er[d->ner++] = e;
+}
+
 /* one sector from the layers below the overlay */
 static void base_read(disk_t *d, uint64_t lba, uint8_t *buf)
 {
+    const erased_t *x = erased_at(d, lba);
+    if (x) { memset(buf, (int)x->fill, SECTOR); return; }
     uint8_t *c = layer_chunk(&d->synth, lba / CHUNK_SECT);
     if (c && synth_has(c, (unsigned)(lba % CHUNK_SECT))) { memcpy(buf, c + (lba % CHUNK_SECT) * SECTOR, SECTOR); return; }
     for (int i = (int)d->next - 1; i >= 0; i--) {
@@ -177,10 +205,28 @@ void disk_write(disk_t *d, uint64_t lba, const void *buf, unsigned n)
     }
 }
 
+void disk_erase(disk_t *d, uint64_t lba, uint64_t n, uint8_t fill)
+{
+    if (lba >= d->nsect) return;
+    if (n > d->nsect - lba) n = d->nsect - lba;
+    if (!n) return;
+    for (uint64_t c = lba / CHUNK_SECT; c <= (lba + n - 1) / CHUNK_SECT; c++) {
+        uint8_t **lf = d->overlay.leaf[c / LEAF];
+        if (!lf) { c |= LEAF - 1; continue; }    /* nothing written in all of these */
+        uint8_t *k = lf[c % LEAF];
+        if (!k) continue;
+        uint64_t a = c * CHUNK_SECT, from = lba > a ? lba - a : 0, to = lba + n - a < CHUNK_SECT ? lba + n - a : CHUNK_SECT;
+        if (!from && to == CHUNK_SECT) { free(k); lf[c % LEAF] = 0; d->overlay.nchunks--; }
+        else memset(k + from * SECTOR, fill, (to - from) * SECTOR);
+    }
+    erased_add(d, (erased_t){ lba, n, fill });
+}
+
 bool disk_written(disk_t *d, uint64_t lba)
 {
     if (lba >= d->nsect) return false;
     if (layer_chunk(&d->overlay, lba / CHUNK_SECT)) return true;
+    if (erased_at(d, lba)) return false;
     uint8_t *c = layer_chunk(&d->synth, lba / CHUNK_SECT), buf[SECTOR];
     if (c && synth_has(c, (unsigned)(lba % CHUNK_SECT))) return true;
     for (int i = (int)d->next - 1; i >= 0; i--) {
@@ -267,7 +313,8 @@ uint64_t disk_base_id(disk_t *d)
     return h;
 }
 
-#define COW_MAGIC "AP30COW1"
+#define COW_MAGIC  "AP30COW1"
+#define COW_MAGIC2 "AP30COW2"                    /* the same, then the erased areas: their number, each start, n, fill */
 
 int disk_load_overlay(disk_t *d, const char *path, char *err, int errlen)
 {
@@ -280,7 +327,7 @@ int disk_load_overlay_below(disk_t *d, const char *path, uint64_t base_id, uint6
     if (!f) return 0;
     char magic[8];
     uint64_t hdr[3];
-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, COW_MAGIC, 8) || fread(hdr, sizeof hdr, 1, f) != 1) {
+    if (fread(magic, 1, 8, f) != 8 || (memcmp(magic, COW_MAGIC, 8) && memcmp(magic, COW_MAGIC2, 8)) || fread(hdr, sizeof hdr, 1, f) != 1) {
         snprintf(err, (size_t)errlen, "%s: not an ap30emu overlay file", path);
         fclose(f);
         return -1;
@@ -306,7 +353,17 @@ int disk_load_overlay_below(disk_t *d, const char *path, uint64_t base_id, uint6
         if (*slot) free(*slot); else d->overlay.nchunks++;
         *slot = c;
     }
+    uint64_t ner = 0;
+    bool ok = memcmp(magic, COW_MAGIC2, 8) || fread(&ner, sizeof ner, 1, f) == 1;
+    for (uint64_t i = 0; i < ner && ok; i++) {
+        erased_t x;
+        ok = fread(&x, sizeof x, 1, f) == 1 && x.start < d->nsect && x.n <= d->nsect - x.start;
+        if (!ok || x.start >= limit) continue;
+        if (x.n > limit - x.start) x.n = limit - x.start;
+        erased_add(d, x);
+    }
     fclose(f);
+    if (!ok) { snprintf(err, (size_t)errlen, "%s: truncated or damaged", path); return -1; }
     return 1;
 }
 
@@ -317,13 +374,18 @@ int disk_save_overlay(disk_t *d, const char *path, char *err, int errlen)
     FILE *f = fopen(tmp, "wb");
     if (!f) { snprintf(err, (size_t)errlen, "%s: %s", tmp, strerror(errno)); return -1; }
     uint64_t hdr[3] = { d->nsect, disk_base_id(d), d->overlay.nchunks };
-    fwrite(COW_MAGIC, 1, 8, f);
+    fwrite(d->ner ? COW_MAGIC2 : COW_MAGIC, 1, 8, f);
     fwrite(hdr, sizeof hdr, 1, f);
     for (uint64_t c = 0; c < d->overlay.nleaf * LEAF; c++) {
         uint8_t *k = layer_chunk(&d->overlay, c);
         if (!k) continue;
         fwrite(&c, sizeof c, 1, f);
         fwrite(k, CHUNK_BYTES, 1, f);
+    }
+    if (d->ner) {
+        uint64_t ner = d->ner;
+        fwrite(&ner, sizeof ner, 1, f);
+        fwrite(d->er, sizeof *d->er, d->ner, f);
     }
     if (fclose(f)) { snprintf(err, (size_t)errlen, "%s: write failed", tmp); return -1; }
     if (compat_rename_replace(tmp, path)) { snprintf(err, (size_t)errlen, "%s: %s", path, strerror(errno)); return -1; }
@@ -341,6 +403,17 @@ void disk_state(st_t *st, disk_t *d)
         st_fail(st, "%s: saved with other contents (another image, dump or card folder)", d->name);
         return;
     }
+    uint64_t ner = d->ner;
+    st_bytes(st, "erased areas", &ner, sizeof ner);
+    if (st->err) return;
+    if (st->load) {
+        if (ner > 1u << 24) { st_fail(st, "%s: bad erased areas", d->name); return; }
+        free(d->er);
+        d->er = ner ? calloc(ner, sizeof *d->er) : 0;
+        d->ner = d->er ? (unsigned)ner : 0;
+        if (d->ner != ner) { st_fail(st, "out of memory"); return; }
+    }
+    if (ner) st_bytes(st, "erased area", d->er, ner * sizeof *d->er);
     st_bytes(st, "disk chunks", &n, sizeof n);
     if (st->err) return;
     if (!st->load) {

@@ -560,6 +560,47 @@ int main(void)
         CHECK(r1[7] == 0x5A && r2[7] == 0, "only that part is taken");
         disk_free(p); disk_free(o);
     }
+    for (int inner = 0; inner < 2; inner++) {    /* erasing: microSD (reads 0 after it), the internal storage (reads FF, SCR bit 55) */
+        disk_t *p = disk_new("erase", 8192), *o = disk_new("erase", 8192);
+        disk_add_file(p, 0, backing, 0, 8192, err, sizeof err); disk_add_file(o, 0, backing, 0, 8192, err, sizeof err);
+        sdcard_t *c = calloc(1, sizeof *c);
+        sdcard_init(c, "erase", p);
+        if (inner) sdcard_set_ap30_internal(c);
+        c->state = 4; c->ccs = !inner;
+        uint32_t u = inner ? 512 : 1, rs[4];
+        bool bz; int dd;
+        uint8_t w[512], got[512];
+        const uint8_t gone = inner ? 0xff : 0;
+        memset(w, 0x5A, sizeof w);
+        disk_write(p, 130, w, 1); disk_write(p, 400, w, 1); disk_write(p, 600, w, 1);
+        sdcard_cmd(c, 38, 0, rs, &bz, &dd);
+        CHECK(!bz && (rs[0] & 1u << 28), "erase: CMD38 alone is a sequence error");
+        sdcard_cmd(c, 32, 200 * u, rs, &bz, &dd); sdcard_cmd(c, 33, 100 * u, rs, &bz, &dd); sdcard_cmd(c, 38, 0, rs, &bz, &dd);
+        CHECK(!bz && (rs[0] & 1u << 27), "erase: the end before the start");
+        sdcard_cmd(c, 32, 100 * u, rs, &bz, &dd); sdcard_cmd(c, 16, 512, rs, &bz, &dd);
+        CHECK(rs[0] & 1u << 13, "erase: another command between resets it");
+        disk_read(p, 130, got, 1);
+        CHECK(got[9] == 0x5A, "erase: nothing erased so far");
+        sdcard_cmd(c, 32, 100 * u, rs, &bz, &dd); sdcard_cmd(c, 33, 599 * u, rs, &bz, &dd); sdcard_cmd(c, 38, 0, rs, &bz, &dd);
+        CHECK(bz && !(rs[0] & 0xFFFF2000u), "erase: done, the card is busy");
+        bool all = true;
+        for (unsigned at = 100; at < 600; at++) { disk_read(p, at, got, 1); all = all && got[0] == gone && !memcmp(got, got + 1, 511); }
+        CHECK(all, "erase: every sector of it reads as the SCR says");
+        disk_read(p, 600, got, 1);
+        CHECK(got[9] == 0x5A, "erase: the next one is kept");
+        CHECK(!disk_written(p, 130) && !disk_written(p, 400) && disk_written(p, 600), "erase: as never written");
+        CHECK(disk_save_overlay(p, cow, err, sizeof err) == 0 && disk_load_overlay(o, cow, err, sizeof err) == 1, "erase: kept in the overlay file");
+        disk_read(o, 300, got, 1);
+        CHECK(got[7] == gone && !disk_written(o, 300), "erase: and back");
+        disk_write(p, 300, w, 1);
+        disk_read(p, 300, got, 1);
+        CHECK(got[9] == 0x5A && disk_written(p, 300), "erase: written again");
+        disk_read(p, 301, got, 1);
+        CHECK(got[9] == gone, "erase: its neighbour stays erased");
+        disk_erase(p, 0, ~0ull, gone);
+        CHECK(disk_overlay_bytes(p) == 0, "erase: a whole disk takes no memory");
+        free(c); disk_free(p); disk_free(o);
+    }
     unlink(img); unlink(f1); unlink(f2); rmdir(sub); rmdir(tree);
 
     unlink(backing); unlink(cow); rmdir(dir);

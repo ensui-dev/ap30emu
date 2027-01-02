@@ -31,6 +31,8 @@ void disk_synth_write(disk_t *d, uint64_t lba, const void *buf, unsigned n);   /
 void disk_read(disk_t *d, uint64_t lba, void *buf, unsigned n);
 void disk_write(disk_t *d, uint64_t lba, const void *buf, unsigned n);
 uint64_t disk_overlay_bytes(const disk_t *d);
+/* n sectors from lba on lose their contents: they read as `fill` and count as never written until the next write */
+void disk_erase(disk_t *d, uint64_t lba, uint64_t n, uint8_t fill);
 /* has the sector ever been written? Known for what the firmware wrote (to the 64 KiB around it) and for generated content
  * and files; in an image of a whole disk a 4 KiB page of nothing but 00 or FF counts as never written */
 bool disk_written(disk_t *d, uint64_t lba);

@@ -12,6 +12,10 @@ enum { ST_IDLE, ST_READY, ST_IDENT, ST_STBY, ST_TRAN, ST_DATA, ST_RCV, ST_PRG, S
 #define R1_READY_FOR_DATA   (1u << 8)
 #define R1_ERROR            (1u << 19)
 #define R1_WP_VIOLATION     (1u << 26)
+#define R1_ERASE_PARAM      (1u << 27)
+#define R1_ERASE_SEQ_ERROR  (1u << 28)
+#define R1_WP_ERASE_SKIP    (1u << 15)
+#define R1_ERASE_RESET      (1u << 13)
 
 void sdcard_init(sdcard_t *c, const char *name, disk_t *d)
 {
@@ -69,6 +73,7 @@ void sdcard_power_cycle(sdcard_t *c)
     c->app_cmd = c->ccs = c->hs = c->width4 = c->selected = c->inactive = false;
     c->rca = 0;
     c->acmd41_polls = 0;
+    c->erase_step = 0;
     c->status_err = 0;
     c->data_dir = DATA_NONE;
     c->buffer_page = 0;
@@ -228,6 +233,10 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
     if (c->inactive || c->hung) return RESP_NONE;
     bool acmd = c->app_cmd;
     c->app_cmd = false;
+    if (c->erase_step && idx != 13 && (acmd || (idx != 32 && idx != 33 && idx != 38))) {   /* another command between: start again */
+        c->erase_step = 0;
+        c->status_err |= R1_ERASE_RESET;
+    }
     if (acmd) {
         switch (idx) {
         case 6:                                  /* SET_BUS_WIDTH */
@@ -373,16 +382,32 @@ int sdcard_cmd(sdcard_t *c, unsigned idx, uint32_t arg, uint32_t resp[4], bool *
         c->state = ST_RCV;
         *data_dir = DATA_WRITE;
         return RESP_SHORT;
-    case 32: case 33:                            /* ERASE_WR_BLK_START / END: accepted, erase is a no-op */
+    case 32: case 33: {                          /* ERASE_WR_BLK_START / END: the first and the last sector */
         if (c->state != ST_TRAN) break;
+        uint64_t at = c->ccs ? arg : arg / 512;
+        if (at >= disk_sectors(c->disk)) { c->status_err |= R1_OUT_OF_RANGE; c->erase_step = 0; }
+        else if (idx == 32) { c->erase_from = at; c->erase_step = 1; }
+        else if (!c->erase_step) c->status_err |= R1_ERASE_SEQ_ERROR;
+        else { c->erase_to = at; c->erase_step = 2; }
         resp[0] = r1(c);
         return RESP_SHORT;
-    case 38:
+    }
+    case 38: {                                   /* ERASE (and DISCARD, arg 1: the same here) */
         if (c->state != ST_TRAN) break;
+        bool go = c->erase_step == 2 && c->erase_from <= c->erase_to;
+        if (c->erase_step != 2) c->status_err |= R1_ERASE_SEQ_ERROR;
+        else if (!go) c->status_err |= R1_ERASE_PARAM;
+        else if (c->read_only) { c->status_err |= R1_WP_ERASE_SKIP; go = false; }
+        c->erase_step = 0;
         resp[0] = r1(c);
+        if (!go) return RESP_SHORT;
+        /* SCR bit 55: what an erased sector reads as. That it is as quick to read as one never written is an assumption */
+        disk_erase(c->disk, c->erase_from, c->erase_to - c->erase_from + 1, c->scr_reg[1] & 0x80 ? 0xff : 0);
+        c->buffer_page = 0;
         c->state = ST_PRG;
         *busy = true;
         return RESP_SHORT;
+    }
     case 55:                                     /* APP_CMD */
         if (c->state != ST_IDLE && (arg >> 16) != c->rca) break;
         c->app_cmd = true;

@@ -48,6 +48,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Added
 
+* **Erasing works** (CMD32, 33 and 38) on the microSD card and the internal storage. The sectors lose their contents, where before the command was accepted and did nothing. They read
+  as the card's SCR register says: 00 on the microSD card, FF on the internal storage. Wrong order, wrong range and a write-protected card give the SD specification's error bits. On the
+  microSD card erased places are as quick to read as never-written ones; that is an assumption, not measured. Saved states of earlier versions can't be loaded.
 * `--usb pc:read=LIST`: the built-in PC reads on from every disk in the sizes given, as a file copy does, and logs the rate and the time of each part. For comparing with a real computer.
 * `storage.microsd.read_place`: more time for every microSD read command, as in the slower areas of a measured card (about 180 or 550 µs more; 0 by default).
 * `tools/damagecard.py` damages the file system in a card image: cluster chains that loop or end too early, files that share clusters, folders that contain themselves, a broken

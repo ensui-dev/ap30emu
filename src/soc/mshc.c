@@ -480,6 +480,7 @@ static void cmd_done(emu_t *e, void *arg)
             r[0], data ? m->bytcnt : 0, (unsigned long long)card_hz(m), bus_width(m));
     if (idx == 3 && rt != RESP_NONE) m->identified = true;
     if (idx == 0) m->identified = false;
+    if (busy && idx == 38) emu_log(e, LOG_INFO, "%s: sectors %llu to %llu erased", c->name, (unsigned long long)c->erase_from, (unsigned long long)c->erase_to);
     if (busy) {
         m->data_busy = true;
         emu_time_t end = e->now + 20 * PS_PER_US;    /* a stop doesn't shorten the programming still running */

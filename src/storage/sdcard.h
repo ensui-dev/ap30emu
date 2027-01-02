@@ -29,6 +29,8 @@ typedef struct sdcard {
     uint16_t rca;
     uint32_t rca_seed;                           /* each CMD3 publishes a new RCA (SD spec 4.2.2) */
     unsigned acmd41_polls;                       /* the card reports busy for the first polls */
+    uint64_t erase_from, erase_to;               /* CMD32 / 33 */
+    uint8_t erase_step;                          /* 1 after CMD32, 2 after CMD33 */
     uint32_t status_err;                         /* error bits for the next R1 */
     /* current data transfer */
     int data_dir;
