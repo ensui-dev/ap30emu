@@ -53,6 +53,7 @@ typedef struct sdcard {
 #define SDCARD_REGION 4096                       /* sectors: 2 MiB [measured: reads 1 MiB apart, every second one slow] */
 #define SDCARD_REGIONS 2                         /* kept [measured: MUNIX T42, reads at 1 to 8 places in turn: quick at 2, slow from 3 on] */
     uint64_t region_ps, wake_ps, wake_after;
+    uint64_t place_ps;                           /* added to every read command: a slower area of the card */
     uint64_t again_ps;                           /* busy for so long after data: a read command that comes sooner waits [inferred: T38 reads 102 us
                                                   * after a pause and 125 without one, T42 with more work in between is never slowed] */
     uint64_t region[SDCARD_REGIONS];             /* number + 1, the last used first */

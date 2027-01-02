@@ -57,6 +57,8 @@ static const char USAGE[] =
         "  --trace-dev NAME[,NAME]   log every register access to these devices (usb, mailbox, i2s, ...)\n"
         "  --usb pc|charger    what the USB cable leads to: a PC that enumerates the player, or a charger\n"
         "                      (default; power only)\n"
+        "  --usb pc:read=LIST  the PC also reads from every disk, as a file copy does, and logs how long it took: 20\n"
+        "                      reads of each size in LIST (KiB, 1 to 128), e.g. 4,16,64 or 4,120x50 for 50 of each\n"
         "  --usbip [ADDR:]PORT export the player's USB device to a real computer over USB/IP (bus id 1-1;\n"
         "                      127.0.0.1 unless ADDR is given); headless runs then keep to wall time\n"
         "  --headphone-35 / --headphone-44 / --microsd   plugged / inserted from the start\n"
@@ -786,8 +788,14 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(a, "--vbus")) vbus = true;
         else if (!strcmp(a, "--usb") && v) {
-            if (strcmp(v, "pc") && strcmp(v, "charger")) return fail("--usb: pc or charger, not \"%s\"", v);
-            usb_end = v; i++;
+            if (!strncmp(v, "pc:read=", 8)) {
+                if (usbhost_read_series(v + 8))
+                    return fail("--usb pc:read=: sizes in KiB from 1 to 128, such as 4,16,64x50, not \"%s\"", v + 8);
+                usb_end = "pc";
+            } else if (strcmp(v, "pc") && strcmp(v, "charger"))
+                return fail("--usb: pc, pc:read=SIZES or charger, not \"%s\"", v);
+            else usb_end = v;
+            i++;
         }
         else if (!strcmp(a, "--stop-on-reset")) stop_on_reset = true;
         else if (a[0] == '-') goto bad;

@@ -9,6 +9,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Changed
 
+* **Reading over USB takes about as long as on an AP30** with `--usb pc` and `--usbip`: a PC that got no packet asks again after 24 µs (new timing `usb.pc_retry`), not 2. Fitted to
+  one laptop's recorded transfers (reads of 4 to 120 KiB from the internal storage, within 8 %); MUNIX M13a's rate, not used for that, comes out right too. Other computers may differ.
 * **A SYSRESETREQ leaves every block as it was**, and core B and the DMA run on over it (MUNIX T39). They were reset. Firmware that restarts itself has to stop them first. As
   before, the watchdog's and the clock unit's reset clear all but the GRF and the GPIOs; `--warm-reset clean` clears everything.
 * **Stores right after a change of the APB divider are lost** (MUNIX T39): in the I2C controllers for 2 µs (new timing `clock.apb_settle`), elsewhere the next one, if the system
@@ -40,6 +42,8 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Added
 
+* `--usb pc:read=LIST`: the built-in PC reads on from every disk in the sizes given, as a file copy does, and logs the rate and the time of each part. For comparing with a real computer.
+* `storage.microsd.read_place`: more time for every microSD read command, as in the slower areas of a measured card (about 180 or 550 µs more; 0 by default).
 * `tools/damagecard.py` damages the file system in a card image: cluster chains that loop or end too early, files that share clusters, folders that contain themselves, a broken
   boot sector, FAT or root folder; FAT32 and exFAT. Each damage has a file or folder of its own, so the others show whether the firmware carries on.
 * With `--loader`, the boot ROM's time before the loader runs, 41 ms (MUNIX T38, T40): new timing `loader.boot_rom`.

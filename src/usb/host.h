@@ -16,6 +16,10 @@ typedef struct usbhost usbhost_t;
 /* probe: the built-in PC (configure, probe mass storage); else export mode for USB/IP: address the device, read
  * its descriptors and leave the rest to the client */
 usbhost_t *usbhost_new(struct soc *s, bool probe);
+
+/* the built-in PC reads on after its probe, as a file copy does: COUNT reads of each of the sizes (KiB) in LIST
+ * ("4,16,64,120" or "4,16x50"), one after another from every disk. 0: a list it can read */
+int usbhost_read_series(const char *list);
 void usbhost_free(usbhost_t *h);
 void usbhost_report(usbhost_t *h);
 

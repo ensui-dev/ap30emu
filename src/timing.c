@@ -76,6 +76,8 @@ static const def_t D[TM_COUNT] = {
         "for so long" },
     [TM_SD_READ_AGAIN] = { "storage.microsd.read_again", 't', 34 * US, 0, LONGEST, false, "fitted", "MUNIX T38 and T42, one card",
         "a read command that comes sooner after the last data waits for the rest of it" },
+    [TM_SD_READ_PLACE] = { "storage.microsd.read_place", 't', 0, 0, LONGEST, false, "measured", "one card, read over USB at ten places",
+        "added to every read command: that card's slower areas took about 180 or 550 us more" },
     [TM_SD_READ_PAGE] = { "storage.microsd.read_same_page", 't', 0, 0, LONGEST, false, "measured", "MUNIX T22: no such buffer",
         "instead of these in the 4 KiB page read last; 0 = no such buffer" },
     [TM_SD_GAP] = { "storage.microsd.block_gap", 't', 550000, 0, LONGEST, false, "fitted", "MUNIX T11",
@@ -136,6 +138,8 @@ static const def_t D[TM_COUNT] = {
     [TM_PC_DEBOUNCE] = { "usb.pc_debounce", 't', 97 * MS, 0, LONGEST, false, "guessed", "a PC's usual order of size", "--usb pc: from plugging in to the bus reset" },
     [TM_PC_RESET] = { "usb.pc_reset", 't', 50 * MS, 0, LONGEST, false, "guessed", "a PC's usual order of size", "the bus reset" },
     [TM_PC_RECOVERY] = { "usb.pc_recovery", 't', 10 * MS, 0, LONGEST, false, "documented", "USB 2.0, 7.1.7.5", "from it to the first request" },
+    [TM_PC_RETRY] = { "usb.pc_retry", 't', 24 * US, 0, LONGEST, false, "fitted", "a recording of one laptop reading from an AP30",
+        "how soon the PC asks again after the player had no packet ready" },
     [TM_VBUS_FALL] = { "usb.vbus_fall", 't', 36 * MS, 0, LONGEST, false, "measured", "MUNIX M13a, one pull, read every ms",
         "from pulling the cable until the chip sees no USB power" },
     [TM_PULL_SUSPEND] = { "usb.pull_suspend", 't', 0, 0, LONGEST, false, "measured", "MUNIX M13a, one pull",
@@ -329,6 +333,7 @@ void timing_apply(emu_t *e)
         c->wake_ps = k ? 0 : t[TM_SD_READ_WAKE];
         c->wake_after = t[TM_SD_WAKE_AFTER];
         c->again_ps = k ? 0 : t[TM_SD_READ_AGAIN];
+        c->place_ps = k ? 0 : t[TM_SD_READ_PLACE];
         c->buffer_ps = k ? 0 : t[TM_SD_READ_PAGE];
         c->block_gap_ps = t[k ? TM_INT_GAP : TM_SD_GAP];
         c->busy_ps = t[k ? TM_INT_WRITE : TM_SD_WRITE];

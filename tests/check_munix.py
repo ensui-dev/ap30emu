@@ -842,12 +842,11 @@ def check_t11(munix):
     the others the task sleeps while a transfer runs. The device's driver did so in steps of 200 us, so its small reads
     landed on whole steps: at most 12 % slower. Later drivers wake with the transfer's end and are quicker, but never
     quicker than spinning. On the device each of its microSD commands took about 0.6 ms more than T22 and T38 measured since, on the
-    same card (not explained: another place on it, or how the test ran), so it runs with the card's times as T11 gave them."""
+    same card (the place: areas of it read more slowly), so it runs with a slow area's times."""
     device = {"INTERNAL": (8000, 16000, 18287, 19350, 19696), "MICROSD": (4007, 11173, 17262, 19722, 19940)}
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "p.png")
-        rc, log = run(os.path.join(munix, "build/t11/T11.IMG"), "56s", extra=["--microsd", "--dump-frame", "55s:" + p, "--set", "storage.microsd.read_hs=650us",
-                                                                          "--set", "storage.microsd.read_region=0", "--set", "storage.microsd.read_wake=0", "--set", "storage.microsd.read_again=0"])
+        rc, log = run(os.path.join(munix, "build/t11/T11.IMG"), "56s", extra=["--microsd", "--dump-frame", "55s:" + p, "--set", "storage.microsd.read_place=550us"])
         text = screentext.screen_text(p, munix) if os.path.exists(p) else ""
     bad = [] if "TUNING  DONE" in text else ["not done"]
     for name, want in device.items():
@@ -959,8 +958,8 @@ def check_m13a(munix):
     """M13a: the player as a read-only USB disk at a PC. The controller's registers as the device showed them (MUNIX
     docs/m13a.md R1, tests/results/2026-12-22-m13a-ap30.toml), both disks found and read, a second enumeration after the
     cable was out; in images with the PULL row, a cable pull as on the device (R3: USB power reads 0 after 36.0 ms,
-    no suspend, no session end). The rate is not compared: the device needs 3-4
-    times as long per packet, for a reason not known."""
+    no suspend, no session end). The rate is not compared here:
+    it depends on the computer (usb.pc_retry)."""
     with tempfile.TemporaryDirectory() as d:
         sc, p, q = (os.path.join(d, x) for x in ("in.txt", "p.png", "q.png"))
         with open(sc, "w") as f:

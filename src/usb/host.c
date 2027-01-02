@@ -3,8 +3,9 @@
 /*
  * Built-in USB host (see host.h). Timing follows the USB 2.0 specification where it sets one: 100 ms attach
  * debounce (7.1.7.3) with the bus idle, so the device suspends after 3 ms (7.1.7.6), 50 ms root-port reset (7.1.7.5, TDRSTR), 10 ms reset recovery (TRSTRCY), 2 ms after
- * SET_ADDRESS (9.2.6.3). A packet takes its high-speed wire time; a NAKed transaction is tried again as soon as
- * the device side changes (an endpoint enabled, FIFO written), or after 1 ms, as a host controller keeps polling.
+ * SET_ADDRESS (9.2.6.3). A packet takes its high-speed wire time. A NAKed transaction is tried again every
+ * usb.pc_retry, as a host controller keeps polling: the first try after the device side changed (an endpoint enabled,
+ * FIFO written) gets through.
  * When the firmware switches the data lines to the board's USB audio chip (board.c), the RKNanoD's side sees an idle bus
  * and the PC a different device. That chip runs its own firmware: its identity is logged, as read from an AP30,
  * and the PC can play a file through it (usbaudio.c).
@@ -52,6 +53,7 @@ struct usbhost {
     xfer_t x;
     emu_time_t t_attach;
     uint64_t naks;
+    emu_time_t t_nak;                            /* when the running transfer was first told "not yet" */
     bool probe;                                  /* built-in PC: configure and probe; else export (USB/IP) */
     bool ready;                                  /* export: addressed, descriptors read */
     unsigned ep_mps[2][16];                      /* [in][ep] from the configuration descriptor */
@@ -74,14 +76,23 @@ struct usbhost {
     unsigned max_lun, lun, tries;
     uint32_t tag;
     int mstep;
-    uint8_t cbw[31], csw[13], data[65536];   /* data: up to the 64 KiB multi-block READ */
+    uint8_t cbw[31], csw[13], data[131072];  /* data: up to the largest READ of a series */
     uint8_t blk0[512];                           /* block 0 of the LUN, to check the multi-block READ against */
     uint32_t bs, nblocks;
     emu_time_t rd_start;
     unsigned data_len;
     bool data_in;
     void (*cmd_done)(usbhost_t *h, int status);
+
+    /* a series of reads (usbhost_read_series) */
+    unsigned rs_size, rs_n;                      /* which size, which read of it */
+    uint32_t rs_lba;
+    emu_time_t rs_cmd, rs_cbw, rs_dat;           /* this command's start, the end of its CBW and of its data */
+    emu_time_t rs_sum[3], rs_min, rs_max, rs_t0; /* CBW, data, CSW */
 };
+
+#define RS_SIZES 8u
+static struct { unsigned kib[RS_SIZES], sizes, count; } g_series;    /* the command line's, not part of a state */
 
 #define LOGI(h, ...) emu_log((h)->e, LOG_INFO, "usb host: " __VA_ARGS__)
 #define LOGD(h, ...) emu_log((h)->e, LOG_DEBUG, "usb host: " __VA_ARGS__)
@@ -210,6 +221,7 @@ static void transact(usbhost_t *h)
     }
     if (r == USB_NAK) {
         h->naks++;
+        if (!h->waiting) h->t_nak = emu_now(h->e);
         h->waiting = true;
         emu_time_t limit = x->kind == X_CTRL ? 5 * PS_PER_S : 30 * PS_PER_S;
         if (!x->no_timeout && emu_now(h->e) - x->start > limit) {
@@ -301,6 +313,7 @@ static void bot_read_csw(usbhost_t *h, int res)
 static void bot_data_done(usbhost_t *h, int res)
 {
     h->data_len = h->x.done;
+    h->rs_dat = emu_now(h->e);
     if (res == R_STALL) {                        /* clear the halt, then the CSW */
         control(h, 0x02, 0x01, 0, (uint16_t)(h->data_in ? 0x80 | h->msc_in : h->msc_out), 0, 0, bot_read_csw,
                 20 * PS_PER_US);
@@ -312,6 +325,7 @@ static void bot_data_done(usbhost_t *h, int res)
 static void bot_cbw_done(usbhost_t *h, int res)
 {
     if (res) { h->cmd_done(h, -1); return; }
+    h->rs_cbw = emu_now(h->e);
     unsigned len = h->cbw[8] | h->cbw[9] << 8 | h->cbw[10] << 16 | (unsigned)h->cbw[11] << 24;
     if (!len) { bot_read_csw(h, 0); return; }
     if (h->data_in) bulk(h, true, (unsigned)h->msc_in, h->data, len, bot_data_done);
@@ -331,6 +345,7 @@ static void scsi(usbhost_t *h, const uint8_t *cb, unsigned cblen, unsigned len, 
     h->data_in = in;
     h->data_len = 0;
     h->cmd_done = fn;
+    h->rs_cmd = emu_now(h->e);
     bulk(h, false, (unsigned)h->msc_out, h->cbw, 31, bot_cbw_done);
 }
 
@@ -354,6 +369,87 @@ static void log_block0(usbhost_t *h)
 }
 
 static void msc_next(usbhost_t *h, int status);
+static void series_next(usbhost_t *h, int status);
+
+/* one READ(10) of the series */
+static void series_read(usbhost_t *h)
+{
+    uint32_t n = g_series.kib[h->rs_size] * 1024u / h->bs;
+    if (n > h->nblocks - h->rs_lba) h->rs_lba = 0;
+    uint32_t a = h->rs_lba;
+    uint8_t rd[10] = { 0x28, 0, (uint8_t)(a >> 24), (uint8_t)(a >> 16), (uint8_t)(a >> 8), (uint8_t)a, 0,
+                       (uint8_t)(n >> 8), (uint8_t)n, 0 };
+    h->rs_lba += n;
+    scsi(h, rd, 10, n * h->bs, true, series_next);
+}
+
+static bool series_start(usbhost_t *h)
+{
+    if (!g_series.sizes || h->bs != 512) return false;
+    for (unsigned i = 0; i < g_series.sizes; i++)
+        if (g_series.kib[i] * 2u > h->nblocks) { LOGI(h, "LUN %u: read series: the disk is smaller than %u KiB", h->lun, g_series.kib[i]); return false; }
+    h->rs_size = h->rs_n = 0;
+    h->rs_lba = h->nblocks > 4096 ? 2048 : 0;
+    memset(h->rs_sum, 0, sizeof h->rs_sum);
+    h->rs_min = ~(emu_time_t)0;
+    h->rs_max = 0;
+    h->rs_t0 = emu_now(h->e);
+    series_read(h);
+    return true;
+}
+
+static void msc_lun_done(usbhost_t *h);
+static void series_next(usbhost_t *h, int status)
+{
+    emu_time_t now = emu_now(h->e), data = h->rs_dat - h->rs_cbw;
+    unsigned kib = g_series.kib[h->rs_size], n = g_series.count;
+    if (status || h->data_len != kib * 1024u) {
+        LOGI(h, "LUN %u: read series: a READ of %u KiB failed (status %d, %u bytes)", h->lun, kib, status, h->data_len);
+        msc_lun_done(h);
+        return;
+    }
+    h->rs_sum[0] += h->rs_cbw - h->rs_cmd;
+    h->rs_sum[1] += data;
+    h->rs_sum[2] += now - h->rs_dat;
+    if (data < h->rs_min) h->rs_min = data;
+    if (data > h->rs_max) h->rs_max = data;
+    if (++h->rs_n == n) {
+        double us = (double)PS_PER_US * n;
+        LOGI(h, "LUN %u: %u reads of %u KiB: %.2f MB/s; command %.0f, data %.0f (%.0f to %.0f), status %.0f us", h->lun, n,
+             kib, (double)n * kib * 1024 / ((double)(now - h->rs_t0) / (double)PS_PER_US), (double)h->rs_sum[0] / us,
+             (double)h->rs_sum[1] / us, (double)h->rs_min / (double)PS_PER_US, (double)h->rs_max / (double)PS_PER_US,
+             (double)h->rs_sum[2] / us);
+        if (++h->rs_size == g_series.sizes) { msc_lun_done(h); return; }
+        h->rs_n = 0;
+        memset(h->rs_sum, 0, sizeof h->rs_sum);
+        h->rs_min = ~(emu_time_t)0;
+        h->rs_max = 0;
+        h->rs_t0 = now;
+    }
+    series_read(h);
+}
+
+int usbhost_read_series(const char *list)
+{
+    memset(&g_series, 0, sizeof g_series);
+    g_series.count = 20;
+    for (const char *p = list; ; p++) {
+        char *end;
+        unsigned long v = strtoul(p, &end, 10);
+        if (end == p || *p < '0' || *p > '9' || !v || v > 128 || g_series.sizes == RS_SIZES) return -1;
+        g_series.kib[g_series.sizes++] = (unsigned)v;
+        p = end;
+        if (*p == 'x') {
+            v = strtoul(p + 1, &end, 10);
+            if (end == p + 1 || p[1] < '0' || p[1] > '9' || !v || v > 100000 || *end) return -1;
+            g_series.count = (unsigned)v;
+            return 0;
+        }
+        if (!*p) return 0;
+        if (*p != ',') return -1;
+    }
+}
+
 static void msc_lun_done(usbhost_t *h)
 {
     if (h->lun < h->max_lun) {
@@ -413,7 +509,7 @@ static void msc_next(usbhost_t *h, int status)
     case 4: {
         if (status) { LOGI(h, "LUN %u: READ of block 0 failed (status %d)", h->lun, status); msc_lun_done(h); break; }
         log_block0(h);
-        uint32_t n = h->bs >= 512 && h->bs <= sizeof h->data ? (uint32_t)(sizeof h->data / h->bs) : 0;
+        uint32_t n = h->bs >= 512 && h->bs <= 65536u ? (uint32_t)(65536u / h->bs) : 0;
         if (n > h->nblocks) n = h->nblocks;
         if (n < 2 || h->data_len < 512) { msc_lun_done(h); break; }
         memcpy(h->blk0, h->data, 512);
@@ -423,7 +519,7 @@ static void msc_next(usbhost_t *h, int status)
         break;
     }
     case 5: {
-        uint32_t n = (uint32_t)(sizeof h->data / h->bs);
+        uint32_t n = (uint32_t)(65536u / h->bs);
         if (n > h->nblocks) n = h->nblocks;
         double s = (double)(emu_now(h->e) - h->rd_start) / (double)PS_PER_S;
         if (status || h->data_len != n * h->bs)
@@ -433,6 +529,7 @@ static void msc_next(usbhost_t *h, int status)
             LOGI(h, "LUN %u: blocks 0-%u (%u KiB) in one READ, %s, %.2f ms (%.1f MB/s)", h->lun, n - 1,
                  n * h->bs / 1024, memcmp(h->data, h->blk0, 512) ? "block 0 DIFFERS from the single read" :
                  "block 0 as read alone", s * 1e3, s > 0 ? n * h->bs / s / 1e6 : 0.0);
+        if (!status && series_start(h)) break;
         msc_lun_done(h);
         break;
     }
@@ -723,7 +820,10 @@ static void kick(void *arg, uint64_t when)
         return;
     }
     if (h->busy && h->waiting) {
-        emu_time_t t = (emu_time_t)when + 2 * PS_PER_US;
+        /* the PC asks again every usb.pc_retry after the first "not yet"; its next question after the change counts */
+        emu_time_t p = TM_USE(h->e, PC_RETRY), t = (emu_time_t)when;
+        if (!p) p = 1;
+        t = t > h->t_nak ? h->t_nak + (t - h->t_nak + p - 1) / p * p : h->t_nak + p;
         if (!event_queued(&h->ev) || h->ev.when > t) at(h, t);
     }
 }
@@ -800,7 +900,7 @@ void usbhost_state(st_t *st)
         return;
     }
     static const done_fn fns[] = { 0, bot_csw_done, bot_read_csw, bot_data_done, bot_cbw_done, msc_next, max_lun_done,
-                                   enum_next };
+                                   enum_next, series_next };
     const unsigned nfns = sizeof fns / sizeof fns[0];
     struct { uint32_t xfn, cmd, buf; uint32_t speed; } v = { 0, 0, 0, g_speed };
     if (!st->load) {
@@ -818,6 +918,11 @@ void usbhost_state(st_t *st)
     st_bytes(st, "usb host links", &v, sizeof v);
     if (!st->load || st->err) return;
     if (v.xfn >= nfns || v.cmd >= nfns || v.buf > sizeof *h) { st_fail(st, "usb host: bad links"); return; }
+    if (fns[v.cmd] == series_next && (h->rs_size >= g_series.sizes || h->rs_n >= g_series.count ||
+                                      h->data_len > g_series.kib[h->rs_size] * 1024u)) {
+        st_fail(st, "saved in the middle of --usb pc:read=: this run needs the same list");
+        return;
+    }
     h->x.fn = fns[v.xfn];
     h->cmd_done = fns[v.cmd];
     h->x.buf = v.buf ? (uint8_t *)h + v.buf - 1 : 0;

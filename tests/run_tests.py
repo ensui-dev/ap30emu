@@ -2436,6 +2436,40 @@ class Usb(unittest.TestCase):
         self.assertIn("usb host: mass storage probe done", log)
         self.assertNotIn("hardware warning", log.lower())
 
+    def test_pc_reads_a_series(self):
+        # --usb pc:read=: the sizes in turn, from a state saved in the middle too; a PC that asks less often is slower;
+        # a size the disk doesn't have is left out with a word, a list that makes no sense is refused
+        body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "usbdev.c"))
+        with tempfile.TemporaryDirectory() as d:
+            img, st = os.path.join(d, "t.img"), os.path.join(d, "s.state")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(body))
+            go = lambda *args: subprocess.run([*EMU, img, "--headless", "--vbus"] + list(args), capture_output=True,
+                                              text=True, timeout=120)
+            line = r"^\[ *([0-9.]+)\] info  usb host: LUN 0: (\d+ reads of \d+ KiB): .* data (\d+) \(.*$"
+            a = go("--until", "0.6s", "--usb", "pc:read=4,16x6")
+            rows = re.findall(line, a.stderr, re.M)
+            self.assertEqual([x[1] for x in rows], ["6 reads of 4 KiB", "6 reads of 16 KiB"], a.stderr[-2000:])
+            self.assertLess(int(rows[0][2]), int(rows[1][2]))
+            self.assertNotIn("hardware warning", a.stderr.lower())
+            mid = float(rows[0][0]) + 0.002
+            go("--until", "%gs" % (mid + 0.001), "--usb", "pc:read=4,16x6", "--save-state", "%gs:%s" % (mid, st))
+            b = go("--until", "0.4s", "--usb", "pc:read=4,16x6", "--load-state", st)
+            self.assertEqual(re.findall(line, b.stderr, re.M), rows[1:], b.stderr[-2000:])
+            p = go("--until", "0.1s", "--usb", "pc", "--load-state", st)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("this run needs the same list", p.stderr)
+            slow = go("--until", "1s", "--usb", "pc:read=4,16x6", "--set", "usb.pc_retry=900us")
+            slow = re.findall(line, slow.stderr, re.M)
+            self.assertGreater(int(slow[1][2]), int(rows[1][2]) * 1.2)
+            c = go("--until", "0.4s", "--usb", "pc:read=64")
+            self.assertIn("read series: the disk is smaller than 64 KiB", c.stderr)
+            self.assertIn("mass storage probe done", c.stderr)
+            for bad in ("", "0", "4,", "4x", "4x0", "129", "4k", "-4", "1,2,3,4,5,6,7,8,9"):
+                p = go("--until", "0.01s", "--usb", "pc:read=" + bad)
+                self.assertNotEqual(p.returncode, 0, bad)
+                self.assertIn("--usb pc:read=", p.stderr)
+
     def test_data_lines_switched_to_the_audio_chip_and_back(self):
         """GPIO0_14 low hands the cable to the board's USB audio chip: the PC finds that, not the RKNanoD; high again and
         the RKNanoD's device comes up. The same from a state saved in between."""
