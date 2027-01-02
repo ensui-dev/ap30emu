@@ -37,6 +37,8 @@ static int copy(void)                            /* did its interrupt arrive? */
     CHECK(R(DST) == R(SRC) && (RAW_TFR & 1));
     for (volatile int i = 0; i < 20; i++) { }
     int came = (ISPR & DMA_IRQ) != 0;
+    ICPR = DMA_IRQ;                              /* the channel still asks: what is pending stays (ARM DUI 0552A, 4.2.9) */
+    CHECK(((ISPR & DMA_IRQ) != 0) == came);
     R(0x60000338u) = 1;                          /* the cause cleared, then what is pending */
     ICPR = DMA_IRQ;
     CHECK(!(ISPR & DMA_IRQ));

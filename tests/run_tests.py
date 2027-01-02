@@ -4283,6 +4283,116 @@ class TestLibrary(unittest.TestCase):
             self.assertEqual(exfat_tree(card, 8192), tree)
 
 
+class DamagedCard(unittest.TestCase):
+    """tools/damagecard.py: each damage is there, and everything else on the card is as it was"""
+    TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "damagecard.py")
+
+    def tool(self, *args):
+        return subprocess.run([sys.executable, self.TOOL, *args], capture_output=True, text=True, timeout=120)
+
+    def card(self, d, fs):
+        src, img, card = (os.path.join(d, n) for n in ("src", "t.img", fs + ".img"))
+        if not os.path.exists(src):
+            for i in range(9):
+                os.makedirs(os.path.join(src, "Artist %d" % i, "An album"))
+                for k in range(3):
+                    with open(os.path.join(src, "Artist %d" % i, "An album", "Song number %d.wav" % k), "wb") as f:
+                        f.write(bytes([i * 3 + k + 1]) * (200000 + i))
+            with open(img, "wb") as f:
+                f.write(mkfw.image("b ."))
+        p = subprocess.run([*EMU, img, "--headless", "--until", "0.01s", "--sd-dir", src, "--sd-fs", fs, "--export-sd", card], capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return card
+
+    def test_files_and_folders(self):
+        sys.path.insert(0, os.path.dirname(self.TOOL))
+        try:
+            import damagecard
+        finally:
+            sys.path.pop(0)
+        for fs in ("fat32", "exfat"):
+            with self.subTest(fs), tempfile.TemporaryDirectory() as d:
+                card, bad, again, lst = self.card(d, fs), *(os.path.join(d, n) for n in ("bad.img", "again.img", "list"))
+                before = os.stat(card)
+                for out in (bad, again):
+                    p = self.tool(card, out, "--list", lst)
+                    self.assertEqual((p.returncode, p.stderr), (0, ""), p.stdout)
+                self.assertEqual(os.stat(card).st_mtime_ns, before.st_mtime_ns)
+                with open(bad, "rb") as a, open(again, "rb") as b:
+                    self.assertEqual(a.read(24 << 20), b.read(24 << 20))
+                with open(lst, encoding="utf-8") as f:
+                    done = {k: (path, text) for k, path, text in (x.split("\t") for x in f.read().splitlines())}
+                self.assertEqual(set(done), set(damagecard.FILE_KINDS) | set(damagecard.DIR_KINDS))
+                with open(card, "rb") as f, open(bad, "rb") as g:
+                    v, w = damagecard.Volume(f), damagecard.Volume(g)
+                    old = {e.path: e for e in v.walk()}
+                    new = {}
+                    for e in w.walk():
+                        new.setdefault(e.path, e)
+                    hit = [path for path, _ in done.values()]
+                    # all that isn't named is there with its contents
+                    for path, e in old.items():
+                        if e.is_dir or any(path == h or path.startswith(h + "/") for h in hit):
+                            continue
+                        self.assertIn(path, new)
+                        got = b"".join(w.get(w.where(c), w.csize) for c in w.of(new[path]))[:e.size]
+                        self.assertEqual(got, bytes([got[0]]) * e.size, path)
+                        self.assertEqual(new[path].size, e.size)
+                    need = lambda e: (e.size + v.csize - 1) // v.csize    # noqa: E731
+                    at = lambda k: new[done[k][0]]                        # noqa: E731
+                    ends = {"loop": at("loop").first, "endless": at("endless").first, "short": w.eoc, "free": 0, "bad": w.badmark, "outside": w.clusters + 1000}
+                    for k, to in ends.items():
+                        c = w.of(at(k))
+                        self.assertLess(len(c), need(old[done[k][0]]), k)
+                        self.assertEqual(w.next(c[-1]), to, k)
+                    self.assertEqual(at("endless").size, 1 << 40 if fs == "exfat" else 0xFFFFFFFF)
+                    other = done["crossed"][1].split("the clusters of ")[1].rstrip(")")
+                    self.assertTrue(set(w.of(at("crossed"))) & set(w.of(new[other])))
+                    self.assertEqual(at("first-zero").first, 0)
+                    self.assertEqual(at("first-outside").first, w.clusters + 1000)
+                    self.assertTrue(at("file-as-dir").is_dir)
+                    c = w.of(at("dir-loop"))
+                    self.assertEqual(w.next(c[-1]), c[0])
+                    self.assertTrue(all(b[0] for _, b in w.slots(c)))
+                    e = at("dir-self")
+                    self.assertEqual(e.first, e.parent.first if e.parent else w.root)
+
+    @unittest.skipUnless(shutil.which("fsck.exfat"), "no fsck.exfat")
+    def test_only_what_is_asked(self):
+        """a checksum made right again: the standard tool finds nothing but the damage asked for"""
+        with tempfile.TemporaryDirectory() as d:
+            card = self.card(d, "exfat")
+            for kind, words in ((None, "clean"), ("short", "less clusters"), ("bad", "BAD cluster"), ("checksum", "checksum")):
+                img, vol = os.path.join(d, "x%s.img" % kind), os.path.join(d, "vol")
+                if kind:
+                    self.assertEqual(self.tool(card, img, "--only", kind).returncode, 0)
+                with open(img if kind else card, "rb") as f, open(vol, "wb") as g:
+                    f.seek(8192 * 512)
+                    g.write(f.read(64 << 20))
+                    g.truncate(os.path.getsize(card) - 8192 * 512)
+                p = subprocess.run(["fsck.exfat", "-n", vol], capture_output=True, text=True, timeout=60)
+                self.assertIn(words, p.stdout + p.stderr)
+                self.assertEqual(p.returncode == 0, kind is None)
+
+    def test_whole_and_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            for fs in ("fat32", "exfat"):
+                card = self.card(d, fs)
+                seen = set()
+                for kind in ("boot-none", "boot-cluster0", "boot-huge", "fat-noise", "root-noise"):
+                    out = os.path.join(d, fs + kind)
+                    p = self.tool(card, out, "--whole", kind)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    with open(out, "rb") as f:
+                        seen.add(f.read(24 << 20))
+                self.assertEqual(len(seen), 5)
+            p = self.tool(os.path.join(d, "fat32boot-none"), os.path.join(d, "n"))
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("neither FAT32 nor exFAT", p.stderr)
+            self.assertIn("exists already", self.tool(card, out).stderr)
+            self.assertIn("unknown kind 'lop'", self.tool(card, os.path.join(d, "m"), "--only", "lop").stderr)
+
+
 class BlinkTrace(unittest.TestCase):
     def test_decode(self):
         import tempfile

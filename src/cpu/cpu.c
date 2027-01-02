@@ -1089,6 +1089,7 @@ static void scs_write32(core_t *c, uint32_t off, uint32_t v)
     if (off >= 0x280 && off < 0x2C0) {
         for (unsigned i = 0, base = (off - 0x280) * 8; i < 32 && base + i < IRQ_LINES; i++) if (v >> i & 1) irq_late_drop(c, base + i);
         bits_apply(c, c->pending, 0x280, off, v, false);
+        repend_lines(c);                         /* a source that still asks: the state doesn't change (ARM DUI 0552A, 4.2.9) */
         goto upd;
     }
     if (off >= 0x400 && off < 0x400 + IRQ_LINES) {

@@ -27,10 +27,14 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Added
 
+* `tools/damagecard.py` damages the file system in a card image: cluster chains that loop or end too early, files that share clusters, folders that contain themselves, a broken
+  boot sector, FAT or root folder; FAT32 and exFAT. Each damage has a file or folder of its own, so the others show whether the firmware carries on.
 * With `--loader`, the boot ROM's time before the loader runs, 41 ms (MUNIX T38, T40): new timing `loader.boot_rom`.
 
 ### Fixed
 
+* Clearing a pending interrupt in the NVIC (ICPR) does nothing while its source still asks (ARM DUI 0552A, 4.2.9); it went away. With it, a watchdog warning that nobody acknowledged
+  before a SYSRESETREQ comes again as soon as the next start enables it.
 * GRF_PVTM_CON1 takes all 32 bits written to it; the upper half was taken for write enables (TRM).
 * `--emmc` with a dump of another firmware started the image given, which then read the rest of itself from the dump's firmware: a mix of both. Now the image takes the slot's
   place for the run. With the same firmware in the dump, the slots start, updates in them (`--persist`) included.
