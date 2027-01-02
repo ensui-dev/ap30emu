@@ -32,8 +32,10 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 * The warning `loader-usb-off` (the PHY suspended from the GRF) comes after the clock unit's and the watchdog's reset too, and with `--loader` (MUNIX T40, inferred).
 * With `--emmc` and a loader, a warning says when the dump holds another firmware than the one on the command line, as the dump's starts.
 * The USB controller's DCTL and DSTS have an AP30's values after a reset of the block (MUNIX T40): DCTL 2, so a player isn't connected until its firmware says so.
-* I2C takes an AP30's time (MUNIX T22: 164 us for a write to a DAC register, 204 for a read; here 153 and 213): each bit takes 0.2 us longer than the divider says
-  (`i2c.scl_rise`), and a read without a register address sends the chip's address once, not twice (inferred from the time).
+* I2C takes an AP30's time (MUNIX T22: 164 us for a write to a DAC register, 204 for a read; up to 0.5.0 153 and 213). Each phase has its own (MUNIX T43: START, bytes, STOP and the
+  second START of a read, within about 1 us at 375 and 100 kHz), the clock line's rise counts once it is longer than the divider's step (`i2c.scl_rise`), and a read without a register
+  address sends the chip's address once, not twice (inferred from the time).
+* I2C's receive-only mode (2) sends no address, whatever MRXADDR says (MUNIX T43). Without a chip that was addressed before, it reads FF and reports a success.
 * Save states from before don't load.
 
 ### Added
@@ -44,6 +46,7 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Fixed
 
+* A timer started with a count of 0 never ends, as on an AP30 (MUNIX T43). It ended at once.
 * Clearing a pending interrupt in the NVIC (ICPR) does nothing while its source still asks (ARM DUI 0552A, 4.2.9); it went away. With it, a watchdog warning that nobody acknowledged
   before a SYSRESETREQ comes again as soon as the next start enables it.
 * GRF_PVTM_CON1 takes all 32 bits written to it; the upper half was taken for write enables (TRM).

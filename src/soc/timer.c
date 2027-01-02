@@ -54,7 +54,7 @@ static void timer_sched(timer_ch_t *t)
 {
     emu_t *e = t->soc->emu;
     event_cancel(e, &t->ev);
-    if (!(t->ctrl & 1) || timer_gated(t)) return;
+    if (!(t->ctrl & 1) || timer_gated(t) || !t->load) return;   /* started with 0 it never ends [measured: MUNIX T43] */
     event_schedule(e, &t->ev, t->start + ticks_to_ps(t->load, TIMER_HZ));
 }
 

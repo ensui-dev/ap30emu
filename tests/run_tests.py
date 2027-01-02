@@ -2381,6 +2381,24 @@ class WarmReset(unittest.TestCase):
 
 
 @unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
+class I2cTime(unittest.TestCase):
+    def test_phases_receive_only_and_a_timer_of_zero(self):
+        """MUNIX T43 at 375 kHz: START and STOP 4.13 us, one byte 29.8, six 156.3. Mode 2 reads FF from an empty bus without an address and without a NAK;
+        a timer started with 0 never ends, one with 2400 does"""
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "t.img")
+            with open(img, "wb") as f:
+                f.write(mkfw.image(c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "i2ctime.c"))))
+            p = subprocess.run([*EMU, img, "--headless", "--until", "100ms", "--watch", ",".join("0x%08x" % (0x03080000 + 4 * k) for k in range(5))],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        got = {int(a, 16) & 0xFF: int(v, 16) for a, v in re.findall(r"watch (0x030800[01]\w): 0x\w+ -> (0x\w+)", p.stderr)}
+        for off, us in ((0, 4.13), (4, 29.8), (8, 156.3), (12, 4.13)):
+            self.assertAlmostEqual(got.get(off, 0) / 24, us, delta=1.6, msg=p.stderr[-2000:])
+        self.assertEqual(got.get(16), 0x120FF, p.stderr[-2000:])
+
+
+@unittest.skipUnless(asm.TOOLS and HAVE_GCC and HAVE_EMU, "arm-none-eabi-gcc or build/ap30emu missing")
 class DmaTime(unittest.TestCase):
     def test_a_copy_takes_three_cycles_a_word_on_one_master_or_in_one_ram(self):
         body = c_body(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dmatime.c"))

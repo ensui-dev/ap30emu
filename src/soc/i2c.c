@@ -8,8 +8,7 @@
  * MRXCNT (writing starts the phase), IEN / IPD (write 1 to clear), FCNT,
  * TXDATA0-7, RXDATA0-7 (32 bytes each way, little-endian bytes in words).
  * Transmit mode sends TXDATA bytes as they are, so the first byte after a START
- * is the address byte. A transfer takes 9 SCL periods per byte, each longer than
- * CLKDIV says by the time the clock line takes to rise (i2c.scl_rise, fitted).
+ * is the address byte. A transfer takes 9 SCL periods per byte and what phase_ps() adds.
  * The receive modes with a register address (1, 3) send only the address with R when
  * no register byte is valid [inferred: MUNIX T22's read takes 2 bytes' time, not the
  * 3 the TRM's text means: 204.0 us computed, 204 measured].
@@ -46,11 +45,18 @@ static i2c_t g_i2c[3];
 
 static void update_irq(i2c_t *b) { irq_set(b->soc->emu, b->irq, (b->ipd & b->ien & 0x7F) != 0); }
 
-static emu_time_t byte_ps(i2c_t *b)
+/* The controller works in steps of CLKDIV + 1 APB clocks, 8 for each half of a bit. What each phase takes [fitted: MUNIX T43 at 375 and 100 kHz]:
+ * START 6 steps, a repeated one within a read 22, STOP 11, a run of bytes 10 besides its bits, and a fixed time whatever the clock. SCL is looked at
+ * a step after its release: a slower rise holds the bit up, which a byte shows at 375 kHz and not at 100 [inferred] */
+enum { PH_START, PH_BYTES, PH_STOP, PH_AGAIN };
+static emu_time_t phase_ps(i2c_t *b, unsigned bytes, int ph)
 {
+    static const struct { uint8_t steps; uint16_t ns; } cost[] = { { 6, 1600 }, { 10, 1300 }, { 11, 600 }, { 22, 900 } };
     uint64_t pclk = b->soc->cru.pclk_hz ? b->soc->cru.pclk_hz : 24000000u;
-    uint64_t scl_cycles = ((b->clkdiv >> 16) + 1 + (b->clkdiv & 0xFFFF) + 1) * 8ull;
-    return (emu_time_t)(9 * scl_cycles * PS_PER_S / pclk) + 9 * TM_USE(b->soc->emu, I2C_RISE);
+    uint64_t lo = (b->clkdiv & 0xFFFF) + 1, hi = (b->clkdiv >> 16) + 1;
+    uint64_t clocks = (bytes * 9ull * 16 + cost[ph].steps) * (lo + hi) / 2;
+    emu_time_t step = (emu_time_t)(hi * PS_PER_S / pclk), rise = TM_USE(b->soc->emu, I2C_RISE);
+    return (emu_time_t)(clocks * PS_PER_S / pclk) + cost[ph].ns * (PS_PER_US / 1000) + (rise > step ? bytes * 9 * (rise - step) : 0);
 }
 
 static void phase_done(emu_t *e, void *arg)
@@ -64,7 +70,7 @@ static void phase_done(emu_t *e, void *arg)
     update_irq(b);
 }
 
-static void finish_in(i2c_t *b, core_t *c, uint32_t ipd, unsigned bytes)
+static void finish_in2(i2c_t *b, core_t *c, uint32_t ipd, unsigned bytes, bool again)
 {
     if (b->stuck) {
         if (!b->warned_stuck) {
@@ -79,9 +85,11 @@ static void finish_in(i2c_t *b, core_t *c, uint32_t ipd, unsigned bytes)
         emu_log(b->soc->emu, LOG_DEBUG, "i2c%u: NAK (fcnt %u)", b->n, b->fcnt);
     }
     b->pending_ipd |= ipd;
-    emu_time_t t = core_now(c) + (bytes ? bytes * byte_ps(b) : byte_ps(b) / 9);
+    emu_time_t t = core_now(c) + phase_ps(b, bytes, bytes ? PH_BYTES : ipd & IPD_STOP ? PH_STOP : PH_START) + (again ? phase_ps(b, 0, PH_AGAIN) : 0);
     if (!event_queued(&b->ev) || b->ev.when < t) event_schedule(b->soc->emu, &b->ev, t);
 }
+
+static void finish_in(i2c_t *b, core_t *c, uint32_t ipd, unsigned bytes) { finish_in2(b, c, ipd, bytes, false); }
 
 /* an address byte on the bus: find the slave, ask for ACK */
 static bool address(i2c_t *b, uint8_t byte)
@@ -142,6 +150,7 @@ static void transmit(i2c_t *b, core_t *c)
 static void receive(i2c_t *b, core_t *c)
 {
     unsigned mode = (b->con >> 1) & 3, n = b->mrxcnt & 0x3F, wire = 0;
+    bool again = false;
     if (n > 32) n = 32;
     if ((mode == 1 || mode == 3) && !(b->mrxraddr & (7u << 24))) {
         if (!address(b, (uint8_t)(b->mrxaddr | 1))) { finish_in(b, c, IPD_NAK, 1); return; }
@@ -155,15 +164,13 @@ static void receive(i2c_t *b, core_t *c)
                 if (!send(b, (uint8_t)(b->mrxraddr >> (8 * k)), false)) { finish_in(b, c, IPD_NAK, wire + 1); return; }
                 wire++;
             }
-        if (!address(b, (uint8_t)(sa | 1))) { finish_in(b, c, IPD_NAK, wire + 1); return; }
+        again = true;
+        if (!address(b, (uint8_t)(sa | 1))) { finish_in2(b, c, IPD_NAK, wire + 1, again); return; }
         wire++;
-    } else if (b->mrxaddr & (1u << 24) && !b->addressed) {
-        if (!address(b, (uint8_t)(b->mrxaddr | 1))) { finish_in(b, c, IPD_NAK, 1); return; }
-        wire++;
-    }
+    }                                            /* (mode 2 sends no address, whatever MRXADDR says [measured: MUNIX T43]) */
     for (unsigned i = 0; i < n; i++) b->rx[i] = recv(b);
     b->fcnt = n;
-    finish_in(b, c, IPD_MBRF | IPD_BRF, wire + n);
+    finish_in2(b, c, IPD_MBRF | IPD_BRF, wire + n, again);
 }
 
 static uint32_t i2c_read(void *ctx, core_t *c, uint32_t off, int size)

@@ -120,7 +120,7 @@ static const def_t D[TM_COUNT] = {
         "a volume change that stood still without a clock goes on so long after the clock is back" },
     [TM_BOOT_ROM] = { "loader.boot_rom", 't', 41 * MS, 0, LONGEST, false, "fitted", "MUNIX T38, T40: what the reset takes longer on an AP30",
         "with --loader: from a reset until the boot ROM starts the loader" },
-    [TM_I2C_RISE] = { "i2c.scl_rise", 't', 196 * US / 1000, 0, LONGEST, false, "fitted", "MUNIX T22: a DAC register write 164 us, a read 204",
+    [TM_I2C_RISE] = { "i2c.scl_rise", 't', 311 * US / 1000, 0, LONGEST, false, "fitted", "MUNIX T43: a byte 25.3 us at 375 kHz, 89.8 at 100",
         "I2C: each bit takes so much longer than CLKDIV says (the controller waits for the slowly rising clock line)" },
     [TM_LOADER_UART] = { "loader.uart_tail", 't', 1700 * US, 0, LONGEST, false, "fitted", "1.3 to 2.9 ms on the device",
         "UART1 is still sending the boot loader's last line; 0 = UART1 as after a reset" },
