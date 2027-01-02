@@ -78,6 +78,10 @@ static const def_t D[TM_COUNT] = {
         "a read command that comes sooner after the last data waits for the rest of it" },
     [TM_SD_READ_PLACE] = { "storage.microsd.read_place", 't', 0, 0, LONGEST, false, "measured", "one card, read over USB at ten places",
         "added to every read command: that card's slower areas took about 180 or 550 us more" },
+    [TM_SD_READ_WRITTEN] = { "storage.microsd.read_written", 't', 185 * US, 0, LONGEST, false, "measured", "one card, over USB and in a reader",
+        "added when something was once written where the read starts" },
+    [TM_SD_READ_LOW] = { "storage.microsd.read_written_low", 't', 370 * US, 0, LONGEST, false, "measured", "one card, over USB and in a reader",
+        "added to that before the first cluster: boot area and FAT" },
     [TM_SD_READ_PAGE] = { "storage.microsd.read_same_page", 't', 0, 0, LONGEST, false, "measured", "MUNIX T22: no such buffer",
         "instead of these in the 4 KiB page read last; 0 = no such buffer" },
     [TM_SD_GAP] = { "storage.microsd.block_gap", 't', 550000, 0, LONGEST, false, "fitted", "MUNIX T11",
@@ -334,6 +338,8 @@ void timing_apply(emu_t *e)
         c->wake_after = t[TM_SD_WAKE_AFTER];
         c->again_ps = k ? 0 : t[TM_SD_READ_AGAIN];
         c->place_ps = k ? 0 : t[TM_SD_READ_PLACE];
+        c->written_ps = k ? 0 : t[TM_SD_READ_WRITTEN];
+        c->low_ps = k ? 0 : t[TM_SD_READ_LOW];
         c->buffer_ps = k ? 0 : t[TM_SD_READ_PAGE];
         c->block_gap_ps = t[k ? TM_INT_GAP : TM_SD_GAP];
         c->busy_ps = t[k ? TM_INT_WRITE : TM_SD_WRITE];

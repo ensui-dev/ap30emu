@@ -465,6 +465,14 @@ void sdcard_data_end(sdcard_t *c)
     c->ext_len = 0;
 }
 
+/* what a read command takes more because of what lies where it starts */
+uint64_t sdcard_written_ps(sdcard_t *c, bool *written, bool *low)
+{
+    *written = (c->written_ps || c->low_ps) && disk_written(c->disk, c->lba);
+    *low = *written && c->low_ps && c->lba < disk_first_cluster(c->disk);
+    return (*written ? c->written_ps : 0) + (*low ? c->low_ps : 0);
+}
+
 uint64_t sdcard_read_more_ps(sdcard_t *c, uint64_t now, bool *region, bool *wake)
 {
     uint64_t want = c->lba / SDCARD_REGION + 1, have = want;
@@ -541,7 +549,7 @@ void sdcard_state(st_t *st, sdcard_t *c)
     ST_STRUCT(st, "card", c, ST_KEEP(sdcard_t, disk), ST_KEEP(sdcard_t, other), ST_KEEP(sdcard_t, on_cut), ST_KEEP(sdcard_t, on_write),
               ST_KEEP(sdcard_t, cb_ctx), ST_KEEP(sdcard_t, busy_ps), ST_KEEP(sdcard_t, busy_sector_ps),
               ST_KEEP(sdcard_t, long_ps), ST_KEEP(sdcard_t, long_every), ST_KEEP(sdcard_t, long_seed),
-              ST_KEEP(sdcard_t, region_ps), ST_KEEP(sdcard_t, wake_ps), ST_KEEP(sdcard_t, wake_after), ST_KEEP(sdcard_t, again_ps), ST_KEEP(sdcard_t, place_ps), ST_KEEP(sdcard_t, tidy_ps), ST_KEEP(sdcard_t, rest_ps), ST_KEEP(sdcard_t, tidy_after),
+              ST_KEEP(sdcard_t, region_ps), ST_KEEP(sdcard_t, wake_ps), ST_KEEP(sdcard_t, wake_after), ST_KEEP(sdcard_t, again_ps), ST_KEEP(sdcard_t, place_ps), ST_KEEP(sdcard_t, written_ps), ST_KEEP(sdcard_t, low_ps), ST_KEEP(sdcard_t, tidy_ps), ST_KEEP(sdcard_t, rest_ps), ST_KEEP(sdcard_t, tidy_after),
               ST_KEEP(sdcard_t, abort_lose));
     if (c->second != was) swap_disks(c);
 }

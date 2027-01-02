@@ -177,6 +177,45 @@ void disk_write(disk_t *d, uint64_t lba, const void *buf, unsigned n)
     }
 }
 
+bool disk_written(disk_t *d, uint64_t lba)
+{
+    if (lba >= d->nsect) return false;
+    if (layer_chunk(&d->overlay, lba / CHUNK_SECT)) return true;
+    uint8_t *c = layer_chunk(&d->synth, lba / CHUNK_SECT), buf[SECTOR];
+    if (c && synth_has(c, (unsigned)(lba % CHUNK_SECT))) return true;
+    for (int i = (int)d->next - 1; i >= 0; i--) {
+        const extent_t *e = &d->ext[i];
+        if (lba < e->start || lba >= e->start + e->n) continue;
+        if (e->start) return true;               /* a file on the card, not an image of it */
+        for (uint64_t s = lba & ~7ull; s < (lba | 7) + 1; s++) {
+            disk_read(d, s, buf, 1);
+            if ((buf[0] != 0 && buf[0] != 0xff) || memcmp(buf, buf + 1, SECTOR - 1)) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static uint32_t le(const uint8_t *p, unsigned n) { return n ? p[0] | le(p + 1, n - 1) << 8 : 0; }
+
+uint64_t disk_first_cluster(disk_t *d)
+{
+    uint8_t b[SECTOR];
+    uint64_t vol = 0;
+    for (int part = 0; part < 2; part++) {
+        disk_read(d, vol, b, 1);
+        if (b[510] != 0x55 || b[511] != 0xaa) return 0;
+        if (!memcmp(b + 3, "EXFAT   ", 8)) return b[108] == 9 ? vol + le(b + 88, 4) : 0;
+        if (le(b + 11, 2) == SECTOR && b[13] && !(b[13] & (b[13] - 1)) && le(b + 14, 2) && (b[16] == 1 || b[16] == 2)) {
+            uint64_t fat = le(b + 22, 2) ? le(b + 22, 2) : le(b + 36, 4);
+            return vol + le(b + 14, 2) + b[16] * fat + (le(b + 17, 2) * 32 + SECTOR - 1) / SECTOR;
+        }
+        vol = le(b + 454, 4);                    /* the first partition */
+        if (!vol) return 0;
+    }
+    return 0;
+}
+
 uint64_t disk_overlay_bytes(const disk_t *d) { return d->overlay.nchunks * (uint64_t)CHUNK_BYTES; }
 
 int disk_export(disk_t *d, const char *path, char *err, int errlen)

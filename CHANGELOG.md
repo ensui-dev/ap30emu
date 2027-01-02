@@ -9,6 +9,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Changed
 
+* **The microSD card reads written places more slowly**, as the measured card does: 185 µs more for a read command that starts where something was once written, and 370 µs on top
+  before the first cluster (boot area and FAT). Songs therefore load a little more slowly than before. New timings `storage.microsd.read_written` and `storage.microsd.read_written_low`;
+  0 for both gives the old card. Saved states of earlier versions can't be loaded.
 * **Reading over USB takes about as long as on an AP30** with `--usb pc` and `--usbip`: a PC that got no packet asks again after 24 µs (new timing `usb.pc_retry`), not 2. Fitted to
   one laptop's recorded transfers (reads of 4 to 120 KiB from the internal storage, within 8 %); MUNIX M13a's rate, not used for that, comes out right too. Other computers may differ.
 * **A SYSRESETREQ leaves every block as it was**, and core B and the DMA run on over it (MUNIX T39). They were reset. Firmware that restarts itself has to stop them first. As

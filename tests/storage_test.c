@@ -616,6 +616,27 @@ int main(void)
             free(c);
         }
         sdcard_t *c = calloc(1, sizeof *c);
+        {                                        /* written or not, before the first cluster or not */
+            disk_t *w = disk_new("levels", 1 << 20);
+            uint8_t sec[512] = { 0 };
+            bool wr, low;
+            c->disk = w; c->written_ps = 185; c->low_ps = 370;
+            CHECK(sdcard_written_ps(c, &wr, &low) == 0 && !wr && !low, "card: an empty card is quick everywhere");
+            sec[510] = 0x55; sec[511] = 0xaa;
+            memcpy(sec + 3, "EXFAT   ", 8); sec[108] = 9; sec[89] = 8;     /* clusters from 2048 on */
+            disk_synth_write(w, 0, sec, 1);
+            CHECK(disk_first_cluster(w) == 2048 && sdcard_written_ps(c, &wr, &low) == 555 && low, "card: a boot sector is slowest");
+            memset(sec, 0, sizeof sec);
+            disk_write(w, 1024, sec, 1); disk_write(w, 4096, sec, 1);
+            c->lba = 1024;
+            CHECK(sdcard_written_ps(c, &wr, &low) == 555, "card: zeros were written too");
+            c->lba = 4096;
+            CHECK(sdcard_written_ps(c, &wr, &low) == 185 && wr && !low, "card: written data");
+            c->lba = 9000;
+            CHECK(sdcard_written_ps(c, &wr, &low) == 0, "card: never written");
+            disk_free(w);
+            c->disk = 0; c->lba = 0;
+        }
         c->region_ps = 255; c->wake_ps = 365; c->wake_after = 5000;
         bool region, wake;
         uint64_t now = 100000, sum = 0;

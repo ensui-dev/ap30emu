@@ -54,6 +54,9 @@ typedef struct sdcard {
 #define SDCARD_REGIONS 2                         /* kept [measured: MUNIX T42, reads at 1 to 8 places in turn: quick at 2, slow from 3 on] */
     uint64_t region_ps, wake_ps, wake_after;
     uint64_t place_ps;                           /* added to every read command: a slower area of the card */
+    /* a read command that starts where something was once written takes written_ps more, and low_ps on top of it below the
+     * first cluster (boot area, FAT) [measured: one card, in a computer's reader and over the player's USB] */
+    uint64_t written_ps, low_ps;
     uint64_t again_ps;                           /* busy for so long after data: a read command that comes sooner waits [inferred: T38 reads 102 us
                                                   * after a pause and 125 without one, T42 with more work in between is never slowed] */
     uint64_t region[SDCARD_REGIONS];             /* number + 1, the last used first */
@@ -122,6 +125,7 @@ bool sdcard_write_byte(sdcard_t *c, uint8_t b);
 void sdcard_data_end(sdcard_t *c);
 /* how long the card programs after the write command that just ended; how: 0 the usual time, 1 one of its own pauses, 2 a script's */
 /* a read command starts at lba now: what the address table and waking up add to its access time */
+uint64_t sdcard_written_ps(sdcard_t *c, bool *written, bool *low);
 uint64_t sdcard_read_more_ps(sdcard_t *c, uint64_t now, bool *region, bool *wake);
 uint64_t sdcard_prog_ps(sdcard_t *c, int *how);
 /* the card's busy phase after a write / erase ended (DAT0 high again): prg -> tran */

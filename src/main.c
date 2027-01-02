@@ -107,8 +107,8 @@ static const char USAGE[] =
         "  --timing-report     log at the end which timings the run used, how much time they took, and which of them are guesses\n"
         "  --list-timings      all of them with the AP30's value, this command line's, and how well it is known\n"
         "  --sd-read-latency US  microSD read access time before a command's first block, in microseconds, for every read\n"
-        "                      alike (default: measured on one card, longer for a part not read lately and after a pause;\n"
-        "                      'm6a' names the default, too)\n"
+        "                      alike (default: measured on one card, longer for a part not read lately, after a pause and for\n"
+        "                      places once written; 'm6a' names the default, too)\n"
         "  --sd-write-busy US[+PER][:LONG:EVERY[:SEED]]  how long the microSD programs after a write command, in\n"
         "                      microseconds: US and PER for each sector; LONG instead for every EVERY-th write command\n"
         "                      from the start of the run, with SEED at random, once in EVERY on average (default\n"
@@ -574,7 +574,8 @@ int main(int argc, char **argv)
                 if (!us || *end || us > 1000000) return fail("--sd-read-latency: m6a or microseconds (1 to 1000000), not \"%s\"", v);
                 if (add_set("storage.microsd.read=%luus", us) || add_set("storage.microsd.read_hs=%luus", us) ||
                     add_set("storage.microsd.read_clocks=0") ||
-                    add_set("storage.microsd.read_region=0") || add_set("storage.microsd.read_wake=0") ||
+                    add_set("storage.microsd.read_region=0") || add_set("storage.microsd.read_written=0") ||
+                    add_set("storage.microsd.read_written_low=0") || add_set("storage.microsd.read_wake=0") ||
                     add_set("storage.microsd.read_again=0"))
                     return fail("%s: too many settings", a);
             }
