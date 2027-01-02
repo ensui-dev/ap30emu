@@ -2824,7 +2824,7 @@ class Timings(unittest.TestCase):
             "storage.internal.tidy_after": "0"})
         self.assertEqual(self.changed("--sd-read-latency", "100"), {
             "storage.microsd.read": "100us", "storage.microsd.read_hs": "100us", "storage.microsd.read_clocks": "0",
-            "storage.microsd.read_region": "0", "storage.microsd.read_wake": "0"})
+            "storage.microsd.read_region": "0", "storage.microsd.read_wake": "0", "storage.microsd.read_again": "0"})
         self.assertEqual(self.changed("--dwt-delay", "7", "--late-bus-faults", "off"), {"cpu.watch_delay": "7", "cpu.bus_fault_delay": "off"})
 
     def writes(self, script="", *extra):

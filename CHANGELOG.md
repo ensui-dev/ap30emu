@@ -9,6 +9,9 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
 
 ### Changed
 
+* microSD reads follow a second measurement of the same card (MUNIX T42). It keeps the last two 2 MiB parts ready, not four. Waking up takes 386 µs instead of 365, after 4.5 ms
+  without work instead of 5. Each read is 22 µs quicker, unless it comes within 34 µs of the last data: new timing `storage.microsd.read_again`. Saved states of earlier versions
+  can't be loaded.
 * **The USB controller can be a host**: it takes its role from the ID line, which the PHY only reads with GRF_UOC_CON2 bit 3 set (MUNIX T40). With the bit clear, no computer sees
   the player, and neither does it see the boot loader after a restart, as every reset but a power cut keeps the bit. New hardware warnings `usb-host-role` and `loader-usb-role`.
 * Registers of the USB PHY and GRF_UOC_CON2 start with the values an AP30's firmware finds after a power cut (MUNIX T40), which differ from the TRM's in four places.

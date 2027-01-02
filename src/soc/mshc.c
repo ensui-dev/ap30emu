@@ -409,6 +409,7 @@ static void start_data(mshc_t *m, int dir, emu_time_t now)
         }
         if (c && !m->which) {
             bool region, wake;
+            if (now - c->last_use < c->again_ps) timing_use(m->soc->emu, TM_SD_READ_AGAIN, c->again_ps - (now - c->last_use));
             acc += sdcard_read_more_ps(c, now, &region, &wake);
             if (region) timing_use(m->soc->emu, TM_SD_READ_REGION, c->region_ps);
             timing_use(m->soc->emu, TM_SD_WAKE_AFTER, 0);

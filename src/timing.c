@@ -60,18 +60,20 @@ static const def_t D[TM_COUNT] = {
         "the write that sets it off is busy for so much longer" },
     [TM_INT_TIDY_REST] = { "storage.internal.tidy_rest", 't', 52 * MS, 0, LONGEST, false, "fitted", "MUNIX T28",
         "and the next write in that block for so much" },
-    [TM_SD_READ] = { "storage.microsd.read", 't', 248 * US, 0, LONGEST, false, "inferred", "MUNIX T38, and the difference between the speeds in M6a",
+    [TM_SD_READ] = { "storage.microsd.read", 't', 226 * US, 0, LONGEST, false, "inferred", "MUNIX T38, and the difference between the speeds in M6a",
         "microSD: before a read command's first block, default speed" },
-    [TM_SD_READ_HS] = { "storage.microsd.read_hs", 't', 93 * US, 0, LONGEST, false, "fitted", "MUNIX T38, one card",
+    [TM_SD_READ_HS] = { "storage.microsd.read_hs", 't', 71 * US, 0, LONGEST, false, "fitted", "MUNIX T38 and T42, one card",
         "the same in high-speed mode" },
     [TM_SD_READ_CLOCKS] = { "storage.microsd.read_clocks", 'c', 198, 0, 1000000000, false, "fitted", "MUNIX M6a",
         "card clocks added to both" },
     [TM_SD_READ_REGION] = { "storage.microsd.read_region", 't', 255 * US, 0, LONGEST, false, "fitted", "MUNIX T38, one card",
         "added when the read starts in a 2 MiB part of the card that it hasn't read lately" },
-    [TM_SD_READ_WAKE] = { "storage.microsd.read_wake", 't', 365 * US, 0, LONGEST, false, "fitted", "MUNIX T38, one card",
+    [TM_SD_READ_WAKE] = { "storage.microsd.read_wake", 't', 386 * US, 0, LONGEST, false, "fitted", "MUNIX T38 and T42, one card",
         "added when the card has been idle" },
-    [TM_SD_WAKE_AFTER] = { "storage.microsd.read_wake_after", 't', 5 * MS, 0, LONGEST, false, "guessed", "MUNIX T38: between 1 and 10 ms",
+    [TM_SD_WAKE_AFTER] = { "storage.microsd.read_wake_after", 't', 4500 * US, 0, LONGEST, false, "measured", "MUNIX T42: between 4 and 5 ms",
         "for so long" },
+    [TM_SD_READ_AGAIN] = { "storage.microsd.read_again", 't', 34 * US, 0, LONGEST, false, "fitted", "MUNIX T38 and T42, one card",
+        "a read command that comes sooner after the last data waits for the rest of it" },
     [TM_SD_READ_PAGE] = { "storage.microsd.read_same_page", 't', 0, 0, LONGEST, false, "measured", "MUNIX T22: no such buffer",
         "instead of these in the 4 KiB page read last; 0 = no such buffer" },
     [TM_SD_GAP] = { "storage.microsd.block_gap", 't', 550000, 0, LONGEST, false, "fitted", "MUNIX T11",
@@ -324,6 +326,7 @@ void timing_apply(emu_t *e)
         c->region_ps = k ? 0 : t[TM_SD_READ_REGION];
         c->wake_ps = k ? 0 : t[TM_SD_READ_WAKE];
         c->wake_after = t[TM_SD_WAKE_AFTER];
+        c->again_ps = k ? 0 : t[TM_SD_READ_AGAIN];
         c->buffer_ps = k ? 0 : t[TM_SD_READ_PAGE];
         c->block_gap_ps = t[k ? TM_INT_GAP : TM_SD_GAP];
         c->busy_ps = t[k ? TM_INT_WRITE : TM_SD_WRITE];

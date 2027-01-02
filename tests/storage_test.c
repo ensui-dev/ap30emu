@@ -631,6 +631,18 @@ int main(void)
         CHECK(sdcard_read_more_ps(c, now + 5000, &region, &wake) == 365 && wake && !region, "card: waking up after a pause, its last parts still there");
         c->lba = 0;
         CHECK(sdcard_read_more_ps(c, now + 10, &region, &wake) == 255, "card: a part read long ago is loaded again");
+        c->again_ps = 30;
+        c->lba = 0;
+        CHECK(sdcard_read_more_ps(c, now + 10, &region, &wake) == 20 && sdcard_read_more_ps(c, now + 30, &region, &wake) == 0, "card: still busy right after data");
+        c->again_ps = 0;
+        for (int places = 1; places <= 4; places++) {    /* in turn, 4 MiB apart: two are kept (MUNIX T42) */
+            for (int i = 0; i < 40; i++) {
+                c->last_use = now;
+                c->lba = 8192u * (unsigned)(10 + i % places);
+                uint64_t ps = sdcard_read_more_ps(c, now + 10, &region, &wake);
+                if (i >= places) CHECK(ps == (places > 2 ? 255u : 0u), "card: the last two parts are kept");
+            }
+        }
         free(c);
     }
 

@@ -847,7 +847,7 @@ def check_t11(munix):
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "p.png")
         rc, log = run(os.path.join(munix, "build/t11/T11.IMG"), "56s", extra=["--microsd", "--dump-frame", "55s:" + p, "--set", "storage.microsd.read_hs=650us",
-                                                                          "--set", "storage.microsd.read_region=0", "--set", "storage.microsd.read_wake=0"])
+                                                                          "--set", "storage.microsd.read_region=0", "--set", "storage.microsd.read_wake=0", "--set", "storage.microsd.read_again=0"])
         text = screentext.screen_text(p, munix) if os.path.exists(p) else ""
     bad = [] if "TUNING  DONE" in text else ["not done"]
     for name, want in device.items():

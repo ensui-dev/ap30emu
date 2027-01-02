@@ -49,10 +49,12 @@ typedef struct sdcard {
     uint64_t buffer_page;                        /* page number + 1, 0 = empty */
     /* the card loads its address table in parts of SDCARD_REGION and keeps the last few: a read command in a part that
      * isn't loaded takes region_ps more [fitted: MUNIX T38; that it is the address table is inferred]. After
-     * wake_after without data the next read command takes wake_ps more, once [measured: T38] */
+     * wake_after without data the next read command takes wake_ps more, once [measured: T38, T42] */
 #define SDCARD_REGION 4096                       /* sectors: 2 MiB [measured: reads 1 MiB apart, every second one slow] */
-#define SDCARD_REGIONS 4                         /* kept [assumed] */
+#define SDCARD_REGIONS 2                         /* kept [measured: MUNIX T42, reads at 1 to 8 places in turn: quick at 2, slow from 3 on] */
     uint64_t region_ps, wake_ps, wake_after;
+    uint64_t again_ps;                           /* busy for so long after data: a read command that comes sooner waits [inferred: T38 reads 102 us
+                                                  * after a pause and 125 without one, T42 with more work in between is never slowed] */
     uint64_t region[SDCARD_REGIONS];             /* number + 1, the last used first */
     uint64_t last_use;                           /* when data was last moved or programmed */
     bool buffer_hit;                             /* the read command in progress started in the buffer */

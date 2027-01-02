@@ -572,7 +572,8 @@ int main(int argc, char **argv)
                 if (!us || *end || us > 1000000) return fail("--sd-read-latency: m6a or microseconds (1 to 1000000), not \"%s\"", v);
                 if (add_set("storage.microsd.read=%luus", us) || add_set("storage.microsd.read_hs=%luus", us) ||
                     add_set("storage.microsd.read_clocks=0") ||
-                    add_set("storage.microsd.read_region=0") || add_set("storage.microsd.read_wake=0"))
+                    add_set("storage.microsd.read_region=0") || add_set("storage.microsd.read_wake=0") ||
+                    add_set("storage.microsd.read_again=0"))
                     return fail("%s: too many settings", a);
             }
             i++;
@@ -1014,8 +1015,9 @@ bad:
          * 24 / 48 MHz, emulated 183 / 175) and 3.15 us between blocks (T11 at 256 sectors per command, spinning:
          * 19696 KiB/s measured, 19697 emulated). The microSD (one card,
          * 512 GB, high-speed mode at 50 MHz): MUNIX T38 read 1 sector at a time, next / 1 MiB further on, 125 / 126 and 381 us by
-         * turns, 365 us more after a pause of 10 ms to 1 s and 8 sectors in 278 us; T22 the same without pauses. So 93 us + 198
-         * card clocks, 255 us for a 2 MiB part not read lately, 365 us to wake up. Default speed wasn't measured since: 155 us more,
+         * turns, 102 after a pause of 1 ms, 490 after 10 ms to 1 s, and 8 sectors in 278 us; T42 200 reads a row, never at once after
+         * the last one: 120 us by its slower code, 384 more after 5 ms, 251 more from 3 places in turn on. So 71 us + 198 card clocks, up to
+         * 34 us more right after data, 255 us for a 2 MiB part not read lately, 386 us to wake up. Default speed: 155 us more,
          * the difference in M6a [inferred]. The older M6a and T11 on the same card, from sector 0x10000 on, were slower: 730 us for
          * one sector, 1 ms for 8, by T11's rates; not explained. 0.55 us between blocks fits T11's long reads (128 and 256 sectors per
          * command). --sd-read-latency US replaces it all by one time. */
