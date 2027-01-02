@@ -206,6 +206,8 @@ static bool dp_op(core_t *c, unsigned op, uint32_t n, uint32_t m, bool sc, uint3
  * - A multiple load: 2 + n + the hand-over, a multiple store 1 + n, hidden as for a single one; a multiple load
  *   directly after it 1 more (H9, PUSH + POP of 8 registers, 19.99 / 20.99). LDRD / STRD the same [inferred]. Only
  *   single accesses overlap (Cortex-M3 TRM), so a single load after a multiple one takes 3 [inferred].
+ * - A load into the PC: 6 cycles, 7 from the code's bank; POP / LDM with the PC: 5 + n + the hand-over; TBB / TBH: 8 from
+ *   the code's bank (measured 2027-01).
  * The JITs emit the same rules inline. */
 static bool in_code_bank(const core_t *c, uint32_t addr) { return addr - c->fetch_base < c->fetch_size; }
 
@@ -288,7 +290,7 @@ static __attribute__((noinline)) unsigned pop16(core_t *c, uint32_t hw)
         if (list & (1u << i))
             c->r[i] = v[i];
     if (list & 0x8000) {
-        unsigned k = multi_cost(c, true, a - 4, 4 + cnt);
+        unsigned k = multi_cost(c, true, a - 4, 5 + cnt);
         cpu_bx_write_pc(c, v[15]);
         return k;
     }
@@ -467,6 +469,8 @@ static unsigned op16_08(core_t *c, uint32_t hw, uint32_t h2)
                 cpu_bx_write_pc(c, t);
             } else {
                 cpu_bx_write_pc(c, RD(c, m));
+                /* right behind the load of its register: a cycle more at 48 MHz, none at 200 (measured 2027-01, POP {.., LR} + BX LR) */
+                if (!c->fetch_wait && c->cycles == c->ls_end && (c->ls_kind == LS_MULTI ? m == 14 : c->ls_kind >= LS_LOAD && c->ls_rt == m)) return 3;
             }
             return 2;
         }
@@ -851,7 +855,7 @@ static __attribute__((noinline)) unsigned ldst_multiple(core_t *c, uint32_t h1, 
             if (list & (1u << i))
                 c->r[i] = v[i];
         if (list & 0x8000) {
-            unsigned k = multi_cost(c, true, a - 4, 4 + cnt);
+            unsigned k = multi_cost(c, true, a - 4, 5 + cnt);
             cpu_bx_write_pc(c, v[15]);
             return k;
         }
@@ -936,8 +940,10 @@ static __attribute__((noinline)) unsigned ldst_dual_excl(core_t *c, uint32_t h1,
             } else {
                 if (!mem_read(c, base + (c->r[m] << 1), 2, &v)) return 0;
             }
+            uint32_t at = base + (c->r[m] << op3);
             cpu_branch(c, c->insn_pc + 4 + 2 * v);
-            return 3;
+            return 7 + in_code_bank(c, at);      /* measured 2027-01, a table in the code: TBH 8.00 / 10.00 with its words aligned; elsewhere
+                                                  * [inferred from LDR PC] */
         }
         if (op3 == 4 || op3 == 5) {              /* LDREXB / LDREXH */
             if (misaligned(c, c->r[n], op3 == 4 ? 1 : 2)) return 0;
@@ -1074,6 +1080,7 @@ static __attribute__((noinline)) unsigned branch_misc(core_t *c, uint32_t h1, ui
             uint32_t off = (BIT(h1, 10) << 20) | (BIT(h2, 11) << 19) | (BIT(h2, 13) << 18) |
                            (BITS(h1, 5, 0) << 12) | ((h2 & 0x7FF) << 1);
             if (cond_pass(c, BITS(h1, 9, 6))) { cpu_branch(c, c->insn_pc + 4 + sext(off, 21)); return 2; }
+            if (!c->fetch_wait) c->fev = FE_NOTTAKEN;   /* measured 2027-01: as the 16-bit form at 48 MHz, no fetch for nothing at 200 */
             return 1;
         }
         if ((op & 0x7E) == 0x38) {               /* MSR */
@@ -1158,7 +1165,7 @@ static __attribute__((noinline)) unsigned ldst_single(core_t *c, uint32_t h1, ui
         if (s) v = sext(v, 8u * (unsigned)bytes);
         if (wb) c->r[n] = wbaddr;
         wr_load(c, t, v);
-        if (t == 15) return 4;
+        if (t == 15) return 6 + in_code_bank(c, addr);   /* measured 2027-01: 8.12 / 10.13 with an ADDS, 9.13 / 11.25 from the code's bank */
         return ld_cost(c, t, addr, n == 15 ? 0xFF : n, regoff ? h2 & 0xF : 0xFF, wb);
     }
     if (t == 15) return undef(c);

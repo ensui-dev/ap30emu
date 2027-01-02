@@ -702,7 +702,7 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
             st(X2, i);
         }
         if (known) {
-            unsigned n = (pc ? 4 : 2) + d->cnt + (p->kind == LSK_NONE ? 1 : p->kind == LS_STORE_PEND);
+            unsigned n = (pc ? 5 : 2) + d->cnt + (p->kind == LSK_NONE ? 1 : p->kind == LS_STORE_PEND);
             const uint16_t v[4] = { FLAST(pc ? FE_TAKEN : FE_DATA, n), FLAST(pc ? FE_TAKEN : FE_DATA, n + 1),
                                     FLAST(pc ? FE_TAKEN + 1 : FE_LOADM, n), FLAST(pc ? FE_TAKEN + 1 : FE_LOADM, n + 1) };
             if (pc) {
@@ -723,7 +723,7 @@ static bool emit_multi(const struct ldst *d, uint32_t next, struct slow *sl, str
         cset(X15, EQ);
         patch(nd, bp);
         rrr(OP_ADD, X6, X6, X15, 0);             /* the wait once (burst) */
-        add_imm(false, false, X6, X6, (pc ? 4 : 2) + d->cnt);
+        add_imm(false, false, X6, X6, (pc ? 5 : 2) + d->cnt);
     timed:;
     } else {
         unsigned k = 0;
@@ -1632,8 +1632,11 @@ static struct jit_block *compile(core_t *c, struct dc_entry *e0, uint32_t idx)
                 continue;
             }
         }
+        /* a BX right behind the load of its register takes a cycle more: the handler, as if that isn't known here */
+        const bool bx_plain = pend.kind == LSK_NONE || (pend.kind == LS_MULTI ? BITS(h1, 6, 3) != 14 :
+                                                       pend.kind >= LS_LOAD ? pend.rt != (int)BITS(h1, 6, 3) : pend.kind >= 0);
         pend.kind = LSK_ANY;                     /* handlers, IT blocks */
-        if (is_bx(h1)) {                         /* BX Rm: inline, the handler for EXC_RETURN or a clear Thumb bit */
+        if (is_bx(h1) && bx_plain) {             /* BX Rm: inline, the handler for EXC_RETURN or a clear Thumb bit */
             uint8_t *slow2, *slow1 = emit_bx_fast(h1, &slow2);
             patch(slow1, bp);
             patch(slow2, bp);

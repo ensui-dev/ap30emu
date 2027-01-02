@@ -104,13 +104,13 @@ static unsigned finish(fu_t *f, unsigned ev, int n, int w)
         f->last = alone ? 0 : row ? 2 : 3;
         break;
     }
-    case FE_LOADM: {                             /* several words: not measured apart, as the first fit had it */
+    case FE_LOADM: {                             /* several words: 2 idle cycles before and 1 after, as a row of single ones (measured 2027-01) */
         int occ = max(n - 2, 1 + w), t = max(n - occ, 1);
         if (f->sb > t) { n += f->sb - t; t = f->sb; }
         run(f, t, w);
-        int s = max(f->end + f->ifetch, t + (f->end >= t && !f->ifetch ? 0 : 1 + w));
+        int s = max(f->end + 2 * f->ifetch, t + (f->end >= t && !f->ifetch ? 0 : 1 + w));
         n += s - t;
-        f->end = (int8_t)(s + occ);
+        f->end = (int8_t)(s + occ + 1);
         f->ifetch = 0;
         break;
     }
