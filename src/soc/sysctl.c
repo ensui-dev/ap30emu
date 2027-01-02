@@ -37,7 +37,7 @@ static void grf_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
     (void)c; (void)size;
     off &= ~3u;
     if (off >= 0x100 || off == 0xE0 || off == 0xE4 || off == 0xE8 || off == 0xFC) return;
-    if (off == 0xF8) { s->grf.reg[off / 4] = v; return; }
+    if (off == 0xF8 || off == 0x64) { s->grf.reg[off / 4] = v; return; }   /* 0x64 GRF_PVTM_CON1: 32 bits, no write enables [TRM] */
     uint32_t m = v >> 16, old = s->grf.reg[off / 4];
     uint32_t nv = (old & ~m) | (v & m & 0xFFFF);
     s->grf.reg[off / 4] = nv;

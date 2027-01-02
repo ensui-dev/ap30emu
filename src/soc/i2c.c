@@ -8,7 +8,11 @@
  * MRXCNT (writing starts the phase), IEN / IPD (write 1 to clear), FCNT,
  * TXDATA0-7, RXDATA0-7 (32 bytes each way, little-endian bytes in words).
  * Transmit mode sends TXDATA bytes as they are, so the first byte after a START
- * is the address byte. A transfer takes 9 SCL periods per byte.
+ * is the address byte. A transfer takes 9 SCL periods per byte, each longer than
+ * CLKDIV says by the time the clock line takes to rise (i2c.scl_rise, fitted).
+ * The receive modes with a register address (1, 3) send only the address with R when
+ * no register byte is valid [inferred: MUNIX T22's read takes 2 bytes' time, not the
+ * 3 the TRM's text means: 204.0 us computed, 204 measured].
  * Slaves (board devices) attach per bus with a 7-bit address.
  * After a NAK the controller completes no further phase (START, STOP, transmit,
  * receive: no IPD bit, so the driver times out; a hardware warning except for the
@@ -46,7 +50,7 @@ static emu_time_t byte_ps(i2c_t *b)
 {
     uint64_t pclk = b->soc->cru.pclk_hz ? b->soc->cru.pclk_hz : 24000000u;
     uint64_t scl_cycles = ((b->clkdiv >> 16) + 1 + (b->clkdiv & 0xFFFF) + 1) * 8ull;
-    return (emu_time_t)(9 * scl_cycles * PS_PER_S / pclk);
+    return (emu_time_t)(9 * scl_cycles * PS_PER_S / pclk) + 9 * TM_USE(b->soc->emu, I2C_RISE);
 }
 
 static void phase_done(emu_t *e, void *arg)
@@ -139,7 +143,10 @@ static void receive(i2c_t *b, core_t *c)
 {
     unsigned mode = (b->con >> 1) & 3, n = b->mrxcnt & 0x3F, wire = 0;
     if (n > 32) n = 32;
-    if (mode == 1 || mode == 3) {                /* device address (write), register address, restart, read */
+    if ((mode == 1 || mode == 3) && !(b->mrxraddr & (7u << 24))) {
+        if (!address(b, (uint8_t)(b->mrxaddr | 1))) { finish_in(b, c, IPD_NAK, 1); return; }
+        wire++;
+    } else if (mode == 1 || mode == 3) {                /* device address (write), register address, restart, read */
         uint8_t sa = (uint8_t)(b->mrxaddr & 0xFE);
         if (!address(b, mode == 3 ? (uint8_t)(sa | 1) : sa)) { finish_in(b, c, IPD_NAK, 1); return; }
         wire++;

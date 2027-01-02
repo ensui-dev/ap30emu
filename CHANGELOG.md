@@ -20,10 +20,18 @@ notes are the section of that version below. Until 1.0.0, a minor version may ch
   interrupt comes. Up to 0.5.0 the power went at once, with both interrupts; `--set usb.vbus_fall=0 --set usb.pull_suspend=3ms` is close to that.
 * The warning `loader-usb-off` (the PHY suspended from the GRF) comes after the clock unit's and the watchdog's reset too, and with `--loader` (MUNIX T40, inferred).
 * With `--emmc` and a loader, a warning says when the dump holds another firmware than the one on the command line, as the dump's starts.
-* Save states from 0.5.0 don't load.
+* The USB controller's DCTL and DSTS have an AP30's values after a reset of the block (MUNIX T40): DCTL 2, so a player isn't connected until its firmware says so.
+* I2C takes an AP30's time (MUNIX T22: 164 us for a write to a DAC register, 204 for a read; here 153 and 213): each bit takes 0.2 us longer than the divider says
+  (`i2c.scl_rise`), and a read without a register address sends the chip's address once, not twice (inferred from the time).
+* Save states from before don't load.
+
+### Added
+
+* With `--loader`, the boot ROM's time before the loader runs, 41 ms (MUNIX T38, T40): new timing `loader.boot_rom`.
 
 ### Fixed
 
+* GRF_PVTM_CON1 takes all 32 bits written to it; the upper half was taken for write enables (TRM).
 * `--emmc` with a dump of another firmware started the image given, which then read the rest of itself from the dump's firmware: a mix of both. Now the image takes the slot's
   place for the run. With the same firmware in the dump, the slots start, updates in them (`--persist`) included.
 

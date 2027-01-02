@@ -147,6 +147,11 @@ static void backlight(void)
     CHECK(board_backlight(s->board) == on, "backlight: the GPIO level doesn't matter then");
     cpu_write32(c, GRF + 0x40, 0x03000000);
     CHECK(board_backlight(s->board) == 0, "backlight: a GPIO again, low");
+    cpu_write32(c, GRF + 0x64, 0x12345678);
+    uint32_t v = 0;
+    CHECK(cpu_read32(c, GRF + 0x64, &v) && v == 0x12345678, "GRF_PVTM_CON1: 32 bits, no write enables");
+    cpu_write32(c, GRF + 0x60, 0x00000010);
+    CHECK(cpu_read32(c, GRF + 0x60, &v) && v == 0, "GRF_PVTM_CON0: nothing without its write enables");
     emu_free(e);
 }
 

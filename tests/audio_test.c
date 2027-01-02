@@ -91,6 +91,43 @@ static unsigned int_status1(uint8_t rp[5])
     return v;
 }
 
+/* how long the phase started by the last store takes until its IPD bit, in us */
+static double phase_us(uint32_t base, uint32_t bit)
+{
+    emu_time_t t0 = e->now;
+    while (!(rd(base + 0x1C) & bit) && e->now < t0 + PS_PER_S / 100) emu_run(e, e->now + PS_PER_US / 10);
+    wr(base + 0x1C, bit);
+    return (double)(e->now - t0) / (double)PS_PER_US;
+}
+
+static void i2c_times(void)
+{
+    const uint32_t d = rd(I2C1 + 0x04);
+    const double bit = ((d >> 16) + (d & 0xFFFF) + 2) * 8e6 / (double)s->cru.pclk_hz + 0.196;
+    wr(I2C1 + 0x00, 1);
+    wr(I2C1 + 0x00, 1 | 8);
+    double t = phase_us(I2C1, 16);
+    CHECK(fabs(t - bit) < 0.3, "I2C: a START takes one bit, with the clock line's rise");
+    wr(I2C1 + 0x100, 0x0B000166);                /* the DAC with W, register 01000B, one byte */
+    wr(I2C1 + 0x104, 0x00000001);
+    wr(I2C1 + 0x10, 5);
+    t = phase_us(I2C1, 4);
+    CHECK(fabs(t - 45 * bit) < 0.3, "I2C: 5 bytes take 45 bits");
+    wr(I2C1 + 0x00, 1 | 16);
+    (void)phase_us(I2C1, 32);
+    wr(I2C1 + 0x00, 1 | (1 << 1) | 8);           /* mode 1, no register byte valid */
+    (void)phase_us(I2C1, 16);
+    wr(I2C1 + 0x08, (1u << 24) | 0x66);
+    wr(I2C1 + 0x0C, 0);
+    wr(I2C1 + 0x14, 1);
+    t = phase_us(I2C1, 8);
+    CHECK(fabs(t - 18 * bit) < 0.3, "I2C: a read without a register address takes 2 bytes' time (MUNIX T22)");
+    CHECK((rd(I2C1 + 0x200) & 0xFF) == 1, "I2C: and gives the register's value");
+    wr(I2C1 + 0x00, 1 | 16);
+    (void)phase_us(I2C1, 32);
+    wr(I2C1 + 0x00, 1);
+}
+
 int main(void)
 {
     e = emu_new();
@@ -152,6 +189,7 @@ int main(void)
     dac_write(0x090001, 12);
     dac_write(0x090002, 12);
     dac_write(0x020000, 0x00);
+    i2c_times();
     wr(GPIO2 + 0x04, rd(GPIO2 + 0x04) | 2);      /* GPIO2_1 output, low = not muted */
     wr(GPIO2 + 0x00, rd(GPIO2 + 0x00) & ~2u);
     wr(GPIO1 + 0x04, rd(GPIO1 + 0x04) | 0x10);  /* GPIO1_4 output high: amp on (M7b) */

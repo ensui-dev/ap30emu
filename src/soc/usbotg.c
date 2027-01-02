@@ -118,8 +118,8 @@ typedef struct usbotg {
     unsigned np_words[NEP];                      /* FIFO 0 words held per endpoint */
 
     bool irq_level;
-    bool touched;                                /* the firmware has accessed the controller since reset */
     bool enumerated;                             /* bus reset done */
+    bool was_enum;                               /* at least once since the reset of the block */
     uint8_t enum_spd;                            /* DSTS.EnumSpd: 0 high speed, 1 / 3 full speed, 2 low speed */
     uint64_t t_enum;                             /* time of EnumDone (frame numbers count from here) */
     uint64_t sof_n;                              /* the last SOF GINTSTS.Sof was set for */
@@ -449,7 +449,6 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
 {
     usbotg_t *u = ctx;
     uint32_t r = 0, o = off & ~3u;
-    if (!(u->soc->cru.softrst[0] & 5)) u->touched = true;
     if (o >= 0x1000 && o < 0x11000) {            /* FIFO window: pops the receive FIFO */
         if (!u->rx_left) {
             emu_hwwarn(u->soc->emu, "usb-rx-underrun", "usb: receive FIFO read with no packet data popped "
@@ -492,7 +491,8 @@ static uint32_t usb_read(void *ctx, core_t *c, uint32_t off, int size)
     case 0x800: r = u->dcfg; break;
     case 0x804: r = u->dctl; break;
     case 0x808: {
-        r = (uint32_t)((frame_no(u, core_now(c)) & 0x3FFF) << 8) | ((uint32_t)u->enum_spd << 1);
+        /* before the first enumeration since its reset: 0x7FF02 [measured: T40] */
+        r = !u->was_enum ? 0x7FF02u : (uint32_t)((frame_no(u, core_now(c)) & 0x3FFF) << 8) | ((uint32_t)u->enum_spd << 1);
         break;
     }
     case 0x810: r = u->diepmsk; break;
@@ -530,7 +530,6 @@ static void usb_write(void *ctx, core_t *c, uint32_t off, uint32_t v, int size)
 {
     usbotg_t *u = ctx;
     uint32_t o = off & ~3u;
-    u->touched = true;
     if (size != 4) {
         emu_hwwarn(u->soc->emu, "usb-narrow-write", "usb: %d-bit write to +0x%x (pc 0x%08x): the controller takes "
                    "32-bit accesses", size * 8, off, c->insn_pc);
@@ -619,7 +618,7 @@ bool usbotg_pullup(soc_t *s)
 {
     usbotg_t *u = &g_usb;
     if (s->cru.softrst[0] & 7) return false;     /* controller, PHY or both held in reset */
-    return u->touched && !(u->dctl & 2) && !(u->pcgcctl & 1) && !host_role(u);
+    return !(u->dctl & 2) && !(u->pcgcctl & 1) && !host_role(u);
 }
 
 void usbotg_role_changed(soc_t *s)
@@ -646,7 +645,7 @@ void usbotg_bus_reset(soc_t *s, bool start)
     } else {
         static const uint8_t spd[4] = { 0, 1, 2, 3 };   /* DCFG.DevSpd: HS, FS (HS PHY), LS, FS (48 MHz) */
         u->enum_spd = spd[u->dcfg & 3];
-        u->enumerated = true;
+        u->enumerated = u->was_enum = true;
         u->t_enum = emu_now(s->emu);
         u->sof_n = 0;
         u->gintsts |= GI_ENUMDONE;
@@ -831,7 +830,7 @@ static void regs_reset(usbotg_t *u)
     u->kick_arg = ka;
     u->gusbcfg = 0x1400;                         /* reset values: RK312X TRM ch26 register summary */
     u->dcfg = 0x08200000;
-    u->dctl = 0x2000;
+    u->dctl = 2;                                 /* SftDiscon: no pull-up until the firmware connects [MUNIX T40, read after the block's own reset] */
     u->in[0].ctl = EP_ACTIVE;
 }
 

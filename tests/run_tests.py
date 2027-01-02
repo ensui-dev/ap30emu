@@ -3238,10 +3238,13 @@ go: ldr r5, =0x400B0000
             with open(code, "wb") as f:
                 f.write(mkfw.assemble_at(self.SRC % "L", 0x03000000))
             def go(*a):
-                p = subprocess.run([*EMU, fw, "--headless", "--until", "0.05s", *a], capture_output=True, text=True, timeout=120)
+                p = subprocess.run([*EMU, fw, "--headless", "--until", "0.05s", "--set", "loader.boot_rom=0", *a], capture_output=True, text=True, timeout=120)
                 return p.returncode, re.findall(r"uart1> (\w+)", p.stderr), p.stderr
             rc, said, log = go("--loader", code, "--export-emmc", out)
             self.assertEqual((rc, said), (0, ["L1", "L2"]), log)      # it runs again after its own soft reset
+            p = subprocess.run([*EMU, fw, "--headless", "--until", "0.1s", "--loader", code], capture_output=True, text=True, timeout=120)
+            at = [float(t) for t in re.findall(r"\[ *([\d.]+)\] info  uart1> L\d", p.stderr)]
+            self.assertEqual([round(t / 0.041) for t in at], [1, 2], p.stderr)   # each start after the boot ROM's 41 ms
             self.assertEqual(go("--loader", code, "--fw2")[1], ["L2"])
             self.assertEqual(go("--loader", "builtin")[1], [])
             rc, said, log = go("--emmc", out, "--loader", "flash")

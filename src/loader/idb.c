@@ -115,6 +115,10 @@ bool idb_start(soc_t *s)
         cpu_write32(a, LEFT_AT + 4, 2);          /* the boot source (2 = internal flash) */
         cpu_write32(a, LEFT_AT + 8, lba);        /* and the sector the loader area was found at */
         cpu_reset(a, LOAD_AT);
+        /* the ROM's own work isn't run: the core starts after the time it takes [fitted: a player needs 41 ms more from a reset to
+         * the firmware's start than the loader's code alone] */
+        a->time_base += TM_USE(e, BOOT_ROM);
+        a->syst_base_time = a->time_base;
         return true;
     }
     return false;
